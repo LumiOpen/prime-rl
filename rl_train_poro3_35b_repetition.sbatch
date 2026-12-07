@@ -315,6 +315,9 @@ project = "$WANDB_PROJECT"
 name = "${FULL_RUN_NAME}-orch"
 offline = false
 
+[wandb.log_extras]
+samples = false
+
 [train.sampling]
 temperature = $TEMPERATURE
 max_completion_tokens = $MAX_COMPLETION_TOKENS
@@ -471,6 +474,7 @@ export HOME=/tmp/home_\$(hostname)_\${SLURM_JOB_ID}
 mkdir -p \$TRITON_CACHE_DIR \$TORCHINDUCTOR_CACHE_DIR \$XDG_CACHE_HOME \$HOME
 
 export UV_PYTHON=$PRIME_RL_DIR/.venv/bin/python3
+export UV_CACHE_DIR=/shared_silo/scratch/mmelnik/uv_cache
 export PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.5
 export RCCL_NET_GDR_LEVEL=2
 export NCCL_SOCKET_IFNAME=eno0
@@ -489,7 +493,7 @@ SING="$SING -B /shared_silo/scratch:/shared_silo/scratch:rw"
 SING="$SING -B $HOME:$HOME:ro"
 SING="$SING -B /usr/local/lib/libbnxt_re-rdmav34.so:/usr/lib/x86_64-linux-gnu/libibverbs/libbnxt_re-rdmav34.so"
 SING="$SING -B /usr/share/libdrm:/usr/share/libdrm:ro"
-SING="$SING -B /opt/amdgpu/share/libdrm:/opt/amdgpu/share/libdrm:ro"
+[ -d /opt/amdgpu/share/libdrm ] && SING="$SING -B /opt/amdgpu/share/libdrm:/opt/amdgpu/share/libdrm:ro"
 SING="$SING -B /tmp:/tmp:rw"
 SING="$SING $CONTAINER"
 

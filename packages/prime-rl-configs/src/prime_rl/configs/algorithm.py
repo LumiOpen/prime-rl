@@ -105,6 +105,17 @@ class LinearLengthPenaltyConfig(BaseConfig):
     num_turns_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
     """Scale on the turns term (``pass_rate * (rollout num_turns / group's max num_turns)``). 0 disables the term."""
 
+    think_end_token_id: int | None = None
+    """When set, the output-token term counts only the tokens inside the
+    ``<think>...</think>`` reasoning block rather than the full completion.
+    Specifically: sampled tokens from the first sampled token up to and
+    including the first occurrence of this token ID in each branch.
+    Set to the model's ``</think>`` special token ID (look it up once with
+    ``tokenizer.convert_tokens_to_ids("</think>")``) and set
+    ``num_input_tokens_weight = 0`` and ``num_turns_weight = 0`` — the input
+    term becomes meaningless when output counts only think tokens.
+    None uses the full ``num_output_tokens`` as before."""
+
 
 LengthPenaltyConfig: TypeAlias = LinearLengthPenaltyConfig
 

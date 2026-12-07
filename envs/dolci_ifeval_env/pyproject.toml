@@ -17,4 +17,4 @@ dependencies = [
 ]
 
 [tool.hatch.build]
-include = ["ifeval_env/", "dolci_ifeval_env/", "dolci_ifeval_env/IFEvalG_fi/", "dolci_ifeval_env_fi/", "pyproject.toml"]
+include = ["ifeval_env/", "dolci_ifeval_env/", "dolci_ifeval_env/IFEvalG_fi/", "dolci_ifeval_env_fi/", "dolci_mtifeval_env/", "dolci_mtifeval_env_fi/", "pyproject.toml"]

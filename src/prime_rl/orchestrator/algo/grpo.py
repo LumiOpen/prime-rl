@@ -13,6 +13,28 @@ if TYPE_CHECKING:
     from prime_rl.utils.client import InferencePool
 
 
+def _count_think_tokens(rollout: Rollout, think_end_token_id: int) -> int:
+    """Count sampled tokens in the <think>...</think> block of a rollout.
+
+    Scans each branch's token stream for the first occurrence of
+    ``think_end_token_id`` among sampled tokens and returns the count of
+    sampled tokens up to and including that boundary. If ``</think>`` is
+    never found (e.g. the model skipped the block entirely or was truncated
+    before closing it), returns the total sampled token count — the same
+    value ``num_output_tokens`` would give, so the penalty degrades
+    gracefully rather than rewarding a missing think block.
+    """
+    total = 0
+    for branch in rollout.branches:
+        for tok_id, is_sampled in zip(branch.token_ids, branch.sampled_mask):
+            if not is_sampled:
+                continue
+            total += 1
+            if tok_id == think_end_token_id:
+                return total
+    return total
+
+
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
@@ -65,7 +87,15 @@ class GRPOAlgorithm(Algorithm):
         if length_penalty is None:
             advantages = rewards - rewards.mean()
         else:
-            output = torch.tensor([rollout.num_output_tokens for rollout in group], dtype=rewards.dtype)
+            if length_penalty.think_end_token_id is not None:
+                output = torch.tensor(
+                    [_count_think_tokens(r, length_penalty.think_end_token_id) for r in group],
+                    dtype=rewards.dtype,
+                )
+                for rollout, n in zip(group, output.tolist()):
+                    rollout.metrics["num_think_tokens"] = n
+            else:
+                output = torch.tensor([rollout.num_output_tokens for rollout in group], dtype=rewards.dtype)
             total = torch.tensor([rollout.num_total_tokens for rollout in group], dtype=rewards.dtype)
             turns = torch.tensor([rollout.num_turns for rollout in group], dtype=rewards.dtype)
             input = total - output
