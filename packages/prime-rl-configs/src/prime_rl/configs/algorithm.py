@@ -120,6 +120,50 @@ class LinearLengthPenaltyConfig(BaseConfig):
 LengthPenaltyConfig: TypeAlias = LinearLengthPenaltyConfig
 
 
+class ThinkFormatPenaltyConfig(BaseConfig):
+    """Universal ``<think>`` / ``</think>`` format guard evaluated per sampled
+    assistant turn before GRPO advantage calculation."""
+
+    mode: Literal["think", "no_think"] = "think"
+    """Expected reasoning mode: ``"think"`` requires a single well-formed
+    ``<think>...</think>`` block followed by an answer; ``"no_think"`` forbids
+    all ``<think>`` / ``</think>`` tags and non-empty ``reasoning_content``."""
+
+    think_start_token_id: int | None = None
+    """Special token ID for ``<think>`` (e.g. ``18`` for Prelude 9B). When set
+    together with ``think_end_token_id``, validation checks sampled token IDs
+    directly (immune to reasoning-parser stripping) in addition to literal tag
+    checks on message text."""
+
+    think_end_token_id: int | None = None
+    """Special token ID for ``</think>`` (e.g. ``17`` for Prelude 9B)."""
+
+    eos_token_ids: list[int] = Field(default_factory=list)
+    """Optional EOS token IDs ignored when checking ``require_non_empty_answer``
+    in token mode (e.g. ``[4]`` for Prelude 9B)."""
+
+    prefill_think: bool = False
+    """In ``mode="think"``, set True when the chat template pre-fills
+    ``<think>`` in the prompt so sampled assistant tokens begin inside the
+    reasoning block (expect 0 ``<think>`` and 1 ``</think>``). Leave False when
+    the model itself emits the opening ``<think>`` token (expect 1 ``<think>``
+    at the start of each turn and 1 ``</think>`` after it)."""
+
+    require_non_empty_answer: bool = True
+    """Require non-empty visible answer content after ``</think>`` (in
+    ``"think"`` mode) or overall (in ``"no_think"`` mode)."""
+
+    zero_reward_on_violation: bool = True
+    """When True (default), any format violation overrides the rollout's reward
+    to ``0.0`` before GRPO baseline subtraction, preventing high-scoring
+    format hacks from retaining positive advantage. When False, ``penalty`` is
+    subtracted from the rollout's reward instead."""
+
+    penalty: float = Field(1.0, ge=0.0, allow_inf_nan=False)
+    """Amount subtracted from reward on violation when
+    ``zero_reward_on_violation=False``."""
+
+
 class EchoRoleConfig(BaseConfig):
     """Echo CE supervision for one message role."""
 
@@ -209,6 +253,9 @@ class GRPOAlgoConfig(BaseAlgoConfig):
 
     length_penalty: LengthPenaltyConfig | None = None
     """Linear length penalty subtracted from each reward before the GRPO baseline (see ``LinearLengthPenaltyConfig``): a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max for that quantity. None disables it."""
+
+    think_format_penalty: ThinkFormatPenaltyConfig | None = None
+    """Optional universal ``<think>`` / ``</think>`` format guard applied per sampled assistant turn before group reward filtering and GRPO baseline subtraction. None disables it."""
 
     min_group_reward: float | None = None
     """Drop groups whose mean reward is below this threshold (too hard — model cannot yet satisfy
