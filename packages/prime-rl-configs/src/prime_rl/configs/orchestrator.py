@@ -329,6 +329,25 @@ class EvalConfig(BaseConfig):
         return self
 
 
+class SampleMixerConfig(BaseConfig):
+    """Per-environment batch balancing and inflight quota controls for
+    heterogeneous multi-environment RL runs."""
+
+    enabled: bool = True
+    """Enable per-environment inflight caps and proportional batch quotas."""
+
+    inflight_headroom: float = Field(1.5, ge=1.0)
+    """Multiplier on each env's proportional share of inflight capacity for its
+    per-env inflight + buffered cap. Prevents fast environments from consuming
+    all permits while slower environments are still generating."""
+
+    batch_slack: float = Field(0.25, ge=0.0)
+    """Allowed relative surplus above an env's proportional batch quota
+    (``max_quota = ceil(base_quota * (1 + batch_slack))``). Set ``0.0`` for
+    strict proportional quotas; higher values trade tighter balance for lower
+    straggler wait."""
+
+
 class CheckpointConfig(BaseConfig):
     interval: int | None = Field(None, ge=1)
     """Step interval at which to save the orchestrator checkpoint."""
@@ -546,6 +565,9 @@ class OrchestratorConfig(BaseConfig):
 
     exclude_tasks_path: Path | None = None
     """Optional path to a JSON file mapping ``env_name -> [task_idx, ...]`` of task indices to skip during the first epoch (e.g. prompts already trained on in a prior run when restarting from weights). Once all remaining unseen tasks in a finite env are exhausted, reshuffling resumes over the full pool."""
+
+    sample_mixer: SampleMixerConfig | None = None
+    """Optional per-environment sample mixer that enforces proportional per-env inflight caps and batch quotas across heterogeneous environments. When None (default), rollouts are dispatched and batched strictly FIFO."""
 
     bench: bool = False
     """Benchmark mode. Sets ``max_steps`` to 5 and disables W&B."""

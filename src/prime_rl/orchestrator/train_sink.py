@@ -17,10 +17,11 @@ save_rollouts, monitor.log) live on the orchestrator.
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from collections import defaultdict
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.orchestrator import OrchestratorConfig, SampleMixerConfig
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.filters import RolloutFilter, apply_filters
 from prime_rl.orchestrator.metrics import TrainRollouts
@@ -41,6 +42,29 @@ def payload_tokens(rollout: Rollout) -> int:
     stream then ships empty batches and trips the orchestrator's
     consecutive-empty-batch abort instead of stalling the readiness check."""
     return sum(len(sample.token_ids) for sample in rollout.samples) or rollout.num_total_tokens
+
+
+def allocate_env_quotas(total: int, ratios: dict[str, float]) -> dict[str, int]:
+    """Allocate ``total`` units proportionally across environments using the
+    largest-remainder (Hamilton) method so quotas sum exactly to ``total``."""
+    ratio_sum = sum(ratios.values())
+    if ratio_sum <= 0 or not ratios:
+        return {name: 0 for name in ratios}
+    raw = {name: total * (r / ratio_sum) for name, r in ratios.items()}
+    floors = {name: math.floor(v) for name, v in raw.items()}
+    remainder = total - sum(floors.values())
+    order = sorted(ratios.keys(), key=lambda n: (-(raw[n] - floors[n]), n))
+    for name in order[:remainder]:
+        floors[name] += 1
+    return floors
+
+
+def compute_env_max_quotas(base_quotas: dict[str, int], total: int, batch_slack: float) -> dict[str, int]:
+    """Compute per-env upper bounds for a single batch from proportional base
+    quotas and relative ``batch_slack`` (``0.0`` enforces strict exact quotas)."""
+    if batch_slack == 0.0:
+        return dict(base_quotas)
+    return {name: min(total, max(q, math.ceil(q * (1.0 + batch_slack)))) for name, q in base_quotas.items()}
 
 
 class TrainSink:
@@ -89,6 +113,20 @@ class TrainSink:
         self.pre_filter_dropped = 0
         self.pre_filter_dropped_by_name: dict[str, int] = {}
 
+        # Optional per-env Sample Mixer quotas (enabled only when configured
+        # and there are multiple train environments).
+        sample_mixer: SampleMixerConfig | None = getattr(config, "sample_mixer", None)
+        envs = list(train_envs)
+        self.mixer_enabled: bool = sample_mixer is not None and sample_mixer.enabled and len(envs) > 1
+        self.env_base_quotas: dict[str, int] = {}
+        self.env_max_quotas: dict[str, int] = {}
+        if self.mixer_enabled:
+            assert sample_mixer is not None
+            ratios = {e.name: float(e.config.ratio) for e in envs}
+            target_total = batch_size if batch_size is not None else (token_batch_size or 0)
+            self.env_base_quotas = allocate_env_quotas(target_total, ratios)
+            self.env_max_quotas = compute_env_max_quotas(self.env_base_quotas, target_total, sample_mixer.batch_slack)
+
     def group_size_for(self, env_name: str) -> int:
         return self.train_envs.get(env_name).config.group_size
 
@@ -108,15 +146,30 @@ class TrainSink:
             out.append(rollouts)
         return out
 
+    def usable_progress(self) -> int:
+        """Progress toward shipping the next batch, respecting per-env upper
+        quotas when the sample mixer is active."""
+        if not self.mixer_enabled:
+            return len(self.pending_batch) if self.batch_size is not None else self.pending_tokens
+        if self.batch_size is not None:
+            counts = self.pending_batch_by_env()
+            return sum(min(counts.get(env_name, 0), max_q) for env_name, max_q in self.env_max_quotas.items())
+        tokens_by_env: dict[str, int] = defaultdict(int)
+        for r in self.pending_batch:
+            tokens_by_env[r.env_name] += payload_tokens(r)
+        return sum(min(tokens_by_env.get(env_name, 0), max_q) for env_name, max_q in self.env_max_quotas.items())
+
     def batch_progress(self) -> tuple[int, int, str]:
         """``(current, target, unit)`` for the train batch — counts only
         ``pending_batch`` (survivors of finalized groups, queued for the
         trainer), so it's an honest 0→target fill. Partial-group arrivals are
         reported separately by ``buffered_count()``."""
         if self.batch_size is not None:
-            return len(self.pending_batch), self.batch_size, "rollouts"
+            current = min(self.usable_progress(), self.batch_size) if self.mixer_enabled else len(self.pending_batch)
+            return current, self.batch_size, "rollouts"
         assert self.token_batch_size is not None
-        return self.pending_tokens, self.token_batch_size, "tokens"
+        current = min(self.usable_progress(), self.token_batch_size) if self.mixer_enabled else self.pending_tokens
+        return current, self.token_batch_size, "tokens"
 
     def buffered_count(self) -> int:
         """Rollouts that have arrived but sit in not-yet-complete groups
@@ -129,6 +182,18 @@ class TrainSink:
         counts: dict[str, int] = defaultdict(int)
         for r in self.pending_batch:
             counts[r.env_name] += 1
+        return dict(counts)
+
+    def buffered_and_pending_by_env(self) -> dict[str, int]:
+        """Per-env total of rollouts sitting in ``pending_batch`` plus
+        incomplete ``pending_groups`` (used by the dispatcher's sample-mixer
+        inflight cap so fast envs don't over-produce while waiting)."""
+        counts: dict[str, int] = defaultdict(int)
+        for r in self.pending_batch:
+            counts[r.env_name] += 1
+        for group in self.pending_groups.values():
+            for r in group:
+                counts[r.env_name] += 1
         return dict(counts)
 
     async def add(self, rollout: Rollout) -> TrainBatch | None:
@@ -146,9 +211,9 @@ class TrainSink:
         # only re-checked here — the window of a shipped batch then always
         # contains at least the group that finalized it.
         ready = (
-            len(self.pending_batch) >= self.batch_size
+            self.usable_progress() >= self.batch_size
             if self.batch_size is not None
-            else self.pending_tokens >= (self.token_batch_size or 0)
+            else self.usable_progress() >= (self.token_batch_size or 0)
         )
         if ready:
             return self.process_batch()
@@ -251,13 +316,81 @@ class TrainSink:
             f"reward={avg_reward:.4f} | filters: {filter_str}"
         )
 
+    def _pop_mixed_rollout_cohort(self) -> list[Rollout]:
+        """Select ``batch_size`` rollouts respecting per-env base/max quotas
+        while preserving FIFO order within each environment."""
+        assert self.batch_size is not None
+        selected: set[int] = set()
+        taken: dict[str, int] = defaultdict(int)
+
+        # Pass 1: grant each env up to its proportional base quota in FIFO order
+        for i, r in enumerate(self.pending_batch):
+            base_q = self.env_base_quotas.get(r.env_name, 0)
+            if taken[r.env_name] < base_q:
+                selected.add(i)
+                taken[r.env_name] += 1
+
+        # Pass 2: fill any remaining slots in global FIFO order up to max_quota
+        if len(selected) < self.batch_size:
+            for i, r in enumerate(self.pending_batch):
+                if i in selected:
+                    continue
+                max_q = self.env_max_quotas.get(r.env_name, self.batch_size)
+                if taken[r.env_name] < max_q:
+                    selected.add(i)
+                    taken[r.env_name] += 1
+                    if len(selected) >= self.batch_size:
+                        break
+
+        cohort = [r for i, r in enumerate(self.pending_batch) if i in selected]
+        self.pending_batch = [r for i, r in enumerate(self.pending_batch) if i not in selected]
+        return cohort
+
+    def _pop_mixed_token_cohort(self) -> list[Rollout]:
+        """Select rollouts summing to at least ``token_batch_size`` tokens
+        while respecting per-env base/max token quotas in FIFO order."""
+        assert self.token_batch_size is not None
+        selected: set[int] = set()
+        taken_tokens: dict[str, int] = defaultdict(int)
+        total_selected_tokens = 0
+
+        # Pass 1: grant each env up to its proportional base token quota
+        for i, r in enumerate(self.pending_batch):
+            base_q = self.env_base_quotas.get(r.env_name, 0)
+            if taken_tokens[r.env_name] < base_q:
+                tok = payload_tokens(r)
+                selected.add(i)
+                taken_tokens[r.env_name] += tok
+                total_selected_tokens += tok
+
+        # Pass 2: fill remaining token budget in global FIFO order up to max_quota
+        if total_selected_tokens < self.token_batch_size:
+            for i, r in enumerate(self.pending_batch):
+                if i in selected:
+                    continue
+                max_q = self.env_max_quotas.get(r.env_name, self.token_batch_size)
+                if taken_tokens[r.env_name] < max_q:
+                    tok = payload_tokens(r)
+                    selected.add(i)
+                    taken_tokens[r.env_name] += tok
+                    total_selected_tokens += tok
+                    if total_selected_tokens >= self.token_batch_size:
+                        break
+
+        cohort = [r for i, r in enumerate(self.pending_batch) if i in selected]
+        self.pending_batch = [r for i, r in enumerate(self.pending_batch) if i not in selected]
+        self.pending_tokens -= total_selected_tokens
+        return cohort
+
     def process_batch(self) -> TrainBatch:
         """Pop a cohort off ``pending_batch`` (by rollout count when
         ``batch_size`` is set, by token count when ``token_batch_size`` is
         set), apply post-batch filter annotations, and assemble the
         trainer-bound ``TrainingSample`` list. Overflow stays for the next
         batch."""
-        if self.batch_size is not None:
+        if self.mixer_enabled:
+            cohort = self._pop_mixed_rollout_cohort() if self.batch_size is not None else self._pop_mixed_token_cohort()
+        elif self.batch_size is not None:
             cohort = self.pending_batch[: self.batch_size]
             self.pending_batch = self.pending_batch[self.batch_size :]
         else:

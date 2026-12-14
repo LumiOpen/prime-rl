@@ -25,8 +25,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Literal
@@ -34,6 +36,7 @@ from typing import Literal
 import verifiers.v1 as vf
 from aiolimiter import AsyncLimiter
 
+from prime_rl.configs.orchestrator import SampleMixerConfig
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.train_source import TrainSource
@@ -132,6 +135,9 @@ class RolloutDispatcher:
         max_inflight_rollouts: int,
         tasks_per_minute: float | None,
         max_off_policy_steps: int,
+        sample_mixer: SampleMixerConfig | None = None,
+        batch_size: int | None = None,
+        pending_by_env_fn: Callable[[], dict[str, int]] | None = None,
     ) -> None:
         self.policy = policy
         self.train_envs = train_envs
@@ -142,8 +148,16 @@ class RolloutDispatcher:
         self.train_source = train_source
         self.eval_source = eval_source
         self.max_off_policy_steps = max_off_policy_steps
+        self.sample_mixer = sample_mixer
+        self.pending_by_env_fn = pending_by_env_fn
 
         self.max_inflight = max_inflight_rollouts
+        self.env_inflight_caps: dict[str, int] | None = self._compute_env_inflight_caps(
+            train_envs=train_envs,
+            max_inflight=max_inflight_rollouts,
+            batch_size=batch_size,
+            sample_mixer=sample_mixer,
+        )
         self.inflight_permits = 0
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(tasks_per_minute, time_period=60) if tasks_per_minute else None
@@ -365,16 +379,59 @@ class RolloutDispatcher:
         self.groups[gid] = fresh
         return await self.schedule_group_rollout(gid, fresh)
 
+    @staticmethod
+    def _compute_env_inflight_caps(
+        *,
+        train_envs: TrainEnvs,
+        max_inflight: int,
+        batch_size: int | None,
+        sample_mixer: SampleMixerConfig | None,
+    ) -> dict[str, int] | None:
+        envs = list(train_envs)
+        if sample_mixer is None or not sample_mixer.enabled or len(envs) <= 1:
+            return None
+        total_ratio = sum(float(e.config.ratio) for e in envs)
+        if total_ratio <= 0:
+            return None
+        # Floor capacity reference by batch_size so even when oversampling_factor < 1.0
+        # every env can accumulate at least its target quota in the sink without stalling.
+        capacity_ref = max(max_inflight, batch_size or 0)
+        caps: dict[str, int] = {}
+        for e in envs:
+            share = float(e.config.ratio) / total_ratio
+            headroom_cap = math.ceil(capacity_ref * share * sample_mixer.inflight_headroom)
+            caps[e.name] = max(e.config.group_size, headroom_cap)
+        return caps
+
+    def _eligible_train_envs(self) -> set[str] | None:
+        """Return train env names currently below their per-env inflight + pending cap,
+        or ``None`` when sample-mixer inflight capping is disabled."""
+        if self.env_inflight_caps is None:
+            return None
+        occupancy: dict[str, int] = defaultdict(int)
+        for meta in self.inflight.values():
+            if meta.kind == "train":
+                occupancy[meta.env_name] += meta.rollout_count
+        for group in self.groups.values():
+            if group.kind == "train" and group.rollouts_to_schedule > 0:
+                occupancy[group.env_name] += group.rollouts_to_schedule
+        if self.pending_by_env_fn is not None:
+            for env_name, count in self.pending_by_env_fn().items():
+                occupancy[env_name] += count
+        return {env_name for env_name, cap in self.env_inflight_caps.items() if occupancy[env_name] < cap}
+
     def next_fresh_group(self, kind: RolloutKind, envs) -> GroupState | None:
         """Pop the next example from the corresponding source and wrap it in
         a ``GroupState``. Returns ``None`` if the source is empty or the
         picked env's permit cost doesn't fit."""
         if kind == "train":
-            source = self.train_source
+            example = self.train_source.next_example(
+                self.available_permits,
+                eligible_envs=self._eligible_train_envs(),
+            )
         else:
             assert self.eval_source is not None
-            source = self.eval_source
-        example = source.next_example(self.available_permits)
+            example = self.eval_source.next_example(self.available_permits)
         if example is None:
             return None
 
