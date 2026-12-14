@@ -52,7 +52,7 @@ from prime_rl.orchestrator.patches import (
 )
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.train_sink import TrainSink
-from prime_rl.orchestrator.train_source import TrainSource
+from prime_rl.orchestrator.train_source import TrainSource, load_exclude_tasks
 from prime_rl.orchestrator.types import (
     EvalBatch,
     Policy,
@@ -314,8 +314,9 @@ class Orchestrator:
 
         self.lora_name = config.model.lora.name if config.model.lora else None
 
+        loaded_train_source_state: dict | None = None
         if self.resume_step is not None and self.ckpt_manager is not None:
-            self.ckpt_manager.load(self.progress, step=self.resume_step)
+            loaded_train_source_state = self.ckpt_manager.load(self.progress, step=self.resume_step)
             # The checkpoint finished step ``resume_step``; resume at the next step. Derive the step
             # from ``resume_step`` (not the loaded progress.step) so it stays coordinated with the
             # trainer even when ``ckpt.skip_progress`` left the counter unrestored.
@@ -342,7 +343,11 @@ class Orchestrator:
                 self.policy.model_name = self.lora_name
             self.policy.version = sync_version
 
-        self.train_source = TrainSource(self.train_envs, seed=42)
+        exclude_tasks = load_exclude_tasks(config.exclude_tasks_path) if config.exclude_tasks_path is not None else None
+        self.train_source = TrainSource(self.train_envs, seed=config.seed, exclude_tasks=exclude_tasks)
+        if loaded_train_source_state is not None:
+            self.train_source.load_state_dict(loaded_train_source_state)
+            get_logger().info("Restored TrainSource cursors and RNG state from checkpoint")
         self.eval_source: EvalSource | None = (
             EvalSource(
                 self.eval_envs,
@@ -457,7 +462,11 @@ class Orchestrator:
             if self.ckpt_manager is not None and self.progress.step > 1:
                 self.progress.step -= 1
                 get_logger().info("Writing final checkpoint")
-                self.ckpt_manager.save(self.progress, step=self.progress.step)
+                self.ckpt_manager.save(
+                    self.progress,
+                    step=self.progress.step,
+                    train_source_state=self.train_source.state_dict(),
+                )
             await self.stop()
             if clean_exit:
                 get_logger().success("Orchestrator finished.")
@@ -831,7 +840,12 @@ class Orchestrator:
             return 0.0
         get_logger().info(f"Saving checkpoint at step {step}")
         t = time.perf_counter()
-        await asyncio.to_thread(self.ckpt_manager.save, self.progress, step)
+        await asyncio.to_thread(
+            self.ckpt_manager.save,
+            self.progress,
+            step,
+            self.train_source.state_dict(),
+        )
         return time.perf_counter() - t
 
     def update_dispatch_gate(self) -> None:
