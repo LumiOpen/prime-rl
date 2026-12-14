@@ -209,10 +209,26 @@ class TrainSource:
                 self.cursors[env_name] = max(0, min(cursor, len(saved_order)))
                 self.epochs[env_name] = int(saved_epochs.get(env_name, 0))
 
-    def next_example(self, available_permits: int) -> dict | None:
-        env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
-        if self.env_costs[env_name] > available_permits:
-            return None
+    def next_example(
+        self,
+        available_permits: int,
+        *,
+        eligible_envs: set[str] | None = None,
+    ) -> dict | None:
+        if eligible_envs is None:
+            env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
+            if self.env_costs[env_name] > available_permits:
+                return None
+        else:
+            candidates = [
+                (name, weight)
+                for name, weight in zip(self.env_names, self.weights)
+                if name in eligible_envs and self.env_costs[name] <= available_permits
+            ]
+            if not candidates:
+                return None
+            cand_names, cand_weights = zip(*candidates)
+            env_name = self.rng.choices(cand_names, weights=cand_weights, k=1)[0]
         rows = self.examples[env_name]
         cursor = self.cursors[env_name]
         if rows is None:  # infinite env: the cursor is the task_idx
