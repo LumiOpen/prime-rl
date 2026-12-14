@@ -6,6 +6,7 @@ import torch
 
 from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.orchestrator.algo.think_format import check_rollout_think_format
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -43,12 +44,28 @@ class GRPOAlgorithm(Algorithm):
     def __init__(self, config: GRPOAlgoConfig, policy_pool: InferencePool):
         super().__init__(config, policy_pool)
         self.length_penalty = config.length_penalty
+        self.think_format_penalty = config.think_format_penalty
         self.min_group_reward = config.min_group_reward
         self.max_group_reward = config.max_group_reward
         self.min_group_reward_std = config.min_group_reward_std
 
     async def score_group(self, group: list[Rollout]) -> None:
-        rewards = torch.tensor([rollout.reward for rollout in group], dtype=torch.float32)
+        raw_rewards = [rollout.reward for rollout in group]
+        if self.think_format_penalty is not None:
+            fmt_cfg = self.think_format_penalty
+            adjusted_rewards: list[float] = []
+            for rollout, rew in zip(group, raw_rewards, strict=True):
+                res = check_rollout_think_format(rollout, fmt_cfg)
+                rollout.metrics["think_format_valid"] = 1.0 if res.valid else 0.0
+                if res.valid:
+                    adjusted_rewards.append(rew)
+                elif fmt_cfg.zero_reward_on_violation:
+                    adjusted_rewards.append(0.0)
+                else:
+                    adjusted_rewards.append(rew - fmt_cfg.penalty)
+            rewards = torch.tensor(adjusted_rewards, dtype=torch.float32)
+        else:
+            rewards = torch.tensor(raw_rewards, dtype=torch.float32)
         mean_reward = rewards.mean().item()
         std_reward = rewards.std().item()
 
@@ -77,7 +94,9 @@ class GRPOAlgorithm(Algorithm):
                 rollout.assign_advantages(0.0)
             return
         if self.min_group_reward_std is not None and std_reward < self.min_group_reward_std:
-            get_logger().debug(f"Dropping group (std={std_reward:.3f} < min_group_reward_std={self.min_group_reward_std})")
+            get_logger().debug(
+                f"Dropping group (std={std_reward:.3f} < min_group_reward_std={self.min_group_reward_std})"
+            )
             for rollout in group:
                 rollout.metrics["group_dropped_low_std"] = 1.0
                 rollout.assign_advantages(0.0)
