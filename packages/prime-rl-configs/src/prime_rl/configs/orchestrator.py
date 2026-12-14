@@ -541,6 +541,12 @@ class OrchestratorConfig(BaseConfig):
     max_off_policy_steps: int = Field(8, ge=0)
     """Maximum policies allowed to generate a single rollout. Rollouts generated more than ``max_off_policy_steps`` ahead of training are discarded. Higher values yield better throughput at the cost of off-policy noise."""
 
+    seed: int = 42
+    """Random seed for ``TrainSource`` task shuffling and weighted environment sampling."""
+
+    exclude_tasks_path: Path | None = None
+    """Optional path to a JSON file mapping ``env_name -> [task_idx, ...]`` of task indices to skip during the first epoch (e.g. prompts already trained on in a prior run when restarting from weights). Once all remaining unseen tasks in a finite env are exhausted, reshuffling resumes over the full pool."""
+
     bench: bool = False
     """Benchmark mode. Sets ``max_steps`` to 5 and disables W&B."""
 

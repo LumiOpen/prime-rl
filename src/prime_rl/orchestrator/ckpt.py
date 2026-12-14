@@ -1,4 +1,4 @@
-"""Checkpoint manager for ``Progress``. Layout:
+"""Checkpoint manager for ``Progress`` and ``TrainSource`` state. Layout:
 ``<output_dir>/checkpoints/step_N/orchestrator/progress.pt``."""
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -26,16 +27,24 @@ class CheckpointManager:
     def get_ckpt_path(self, step: int) -> Path:
         return get_step_path(self.ckpt_dir, step) / "orchestrator"
 
-    def save(self, progress: Progress, step: int) -> None:
+    def save(
+        self,
+        progress: Progress,
+        step: int,
+        train_source_state: dict[str, Any] | None = None,
+    ) -> None:
         ckpt_path = self.get_ckpt_path(step)
         ckpt_path.mkdir(parents=True, exist_ok=True)
         start = time.perf_counter()
+        payload: dict[str, Any] = {"progress": progress}
+        if train_source_state is not None:
+            payload["train_source"] = train_source_state
         # Save to a temporary file and do an atomic rename, to avoid corrupting the last
         # file if the process gets killed while writing
         fd, tmp_name = tempfile.mkstemp(dir=ckpt_path, prefix="progress.pt.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
-                torch.save({"progress": progress}, f)
+                torch.save(payload, f)
             os.replace(tmp_name, ckpt_path / "progress.pt")
         except BaseException:
             with contextlib.suppress(OSError):
@@ -45,13 +54,14 @@ class CheckpointManager:
             f"Orchestrator checkpoint saved to {ckpt_path} in {format_time(time.perf_counter() - start)}"
         )
 
-    def load(self, progress: Progress, step: int) -> None:
+    def load(self, progress: Progress, step: int) -> dict[str, Any] | None:
         ckpt_path = self.get_ckpt_path(step)
         state_file = ckpt_path / "progress.pt"
         if not state_file.exists():
             raise FileNotFoundError(f"Orchestrator checkpoint not found at {state_file}")
         get_logger().debug(f"Loading checkpoint from {state_file}")
         start = time.perf_counter()
+        train_source_state: dict[str, Any] | None = None
         if self.config.skip_progress:
             get_logger().info("Skipping progress loading from checkpoint")
         else:
@@ -61,7 +71,9 @@ class CheckpointManager:
             for key, value in asdict(saved).items():
                 if hasattr(progress, key):
                     setattr(progress, key, value)
+            train_source_state = state.get("train_source")
         get_logger().debug(f"Orchestrator checkpoint loaded in {format_time(time.perf_counter() - start)}")
+        return train_source_state
 
 
 def setup_ckpt_manager(output_dir: Path, config: CheckpointConfig | None) -> CheckpointManager | None:
