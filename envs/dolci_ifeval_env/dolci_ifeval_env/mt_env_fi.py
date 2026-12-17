@@ -26,7 +26,7 @@ from language_reward import (
 from verifiers.types import Messages, State
 
 from dolci_ifeval_env.IFEvalG_fi import instructions_registry_fi
-from dolci_ifeval_env.utils import strip_think_blocks
+from dolci_ifeval_env.utils import require_ifeval_tokenizers, strip_think_blocks
 
 INSTRUCTION_DICT_FI = instructions_registry_fi.INSTRUCTION_DICT
 
@@ -211,6 +211,7 @@ def load_environment(
             Finnish env defaults to "full" (trace + answer).
         **kwargs: Forwarded to MTIFEvalEnvFi.
     """
+    require_ifeval_tokenizers()
     system_prompt = system_prompt or None
     language_reward_scope = resolve_language_reward(
         language_reward_weight, language_reward_scope, finnish=True

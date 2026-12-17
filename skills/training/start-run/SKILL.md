@@ -44,6 +44,10 @@ uv run rl @ examples/basic/reverse-text/rl.toml --dry-run                       
   (`state.json` plus Arrow files) from a dataset repository containing Parquet
   shards. The loader accepts both. Check `env.get_dataset(n=1)` before launching
   workers; importing the package alone does not exercise input loading.
+- The four Dolci EN/FI single- and multi-turn loaders also check their NLTK
+  sentence/word tokenizers during construction. Provision pinned Punkt assets in
+  the runtime image or through `NLTK_DATA`; missing or corrupt assets fail before
+  sampling, and loaders never download them automatically.
 
 ## `sft` — SFT training
 

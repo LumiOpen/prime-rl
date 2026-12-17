@@ -22,7 +22,7 @@ from language_reward import (
 )
 
 from dolci_ifeval_env.IFEvalG_fi import instructions_registry_fi
-from dolci_ifeval_env.utils import strip_think_blocks
+from dolci_ifeval_env.utils import require_ifeval_tokenizers, strip_think_blocks
 
 INSTRUCTION_DICT = instructions_registry_fi.INSTRUCTION_DICT
 
@@ -45,8 +45,8 @@ def _remove_thinking_section(text: str) -> str:
 def _check_constraints_fi(response: str, label: str) -> float:
     """Return the fraction of IFEval constraints satisfied by *response*.
 
-    Identical logic to the English version but uses the Finnish INSTRUCTION_DICT
-    and the Finnish sentence tokenizer via instructions_util_fi.
+    Uses the Finnish INSTRUCTION_DICT. Its registered sentence-count checker
+    inherits the English tokenizer, matching the English environment.
     """
     try:
         constraint_dict = ast.literal_eval(label)
@@ -133,6 +133,7 @@ def load_environment(
             the Finnish judge arm. Pass "answer" to grade the final answer only.
         **kwargs: Forwarded to SingleTurnEnv.
     """
+    require_ifeval_tokenizers()
     system_prompt = system_prompt or None
     language_reward_scope = resolve_language_reward(
         language_reward_weight, language_reward_scope, finnish=True

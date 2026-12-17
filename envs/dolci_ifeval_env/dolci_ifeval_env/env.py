@@ -28,7 +28,7 @@ from language_reward import (
     select_text,
 )
 
-from dolci_ifeval_env.utils import strip_think_blocks
+from dolci_ifeval_env.utils import require_ifeval_tokenizers, strip_think_blocks
 
 logger = logging.getLogger("verifiers.v1")
 _LOG_SAMPLE_RATE = 0.01
@@ -82,6 +82,7 @@ def load_environment(
             defaults to "answer"; pass "full" to grade the reasoning trace too.
         **kwargs: Forwarded to SingleTurnEnv.
     """
+    require_ifeval_tokenizers()
     system_prompt = system_prompt or None
     language_reward_scope = resolve_language_reward(language_reward_weight, language_reward_scope)
 
