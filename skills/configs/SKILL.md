@@ -28,6 +28,22 @@ uv run rl --help                                  # all fields and defaults
 uv run rl @ rl.toml --dry-run --output-dir /tmp/x # write resolved TOML to /tmp/x/configs
 ```
 
+For separately launched trainer/orchestrator configs with explicit transport,
+validate and bind them without assembling an `RLConfig`:
+
+```bash
+uv run python -m prime_rl.utils.prepare_components \
+  --trainer trainer.template.toml --orchestrator orchestrator.template.toml \
+  --bindings /private/paths.json --output /private/new-preparation
+```
+
+The JSON maps complete `${NAME}` string leaves to values. Preparation preserves
+native transport, writes authored and effective TOMLs, and refuses an existing
+output directory. It reads no model/data inputs and starts no processes. Its
+report covers configuration only; inference/judge endpoints, checkpoint/data
+identities and the execution environment still need validation. Full-state
+resume uses the native existing-run workflow, not this fresh-run preparer.
+
 ## Validators
 
 Incompatible combinations (e.g. CP requires flash attention) must raise in a `model_validator` at resolve time, not at runtime. When renaming a field, emit a deprecation warning with a migration hint — never silently drop.
