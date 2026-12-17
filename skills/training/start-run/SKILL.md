@@ -40,6 +40,10 @@ uv run rl @ examples/basic/reverse-text/rl.toml --dry-run                       
   `deps/verifiers/environments/` but does not import, install the env workspace
   members with `uv sync --all-packages` (all) or `uv sync --package prime-rl
   --package <env>` (one) — they're auto-discovered, no `pyproject.toml` edit needed.
+- For local Dolci IFEval inputs, distinguish a `save_to_disk` directory
+  (`state.json` plus Arrow files) from a dataset repository containing Parquet
+  shards. The loader accepts both. Check `env.get_dataset(n=1)` before launching
+  workers; importing the package alone does not exercise input loading.
 
 ## `sft` — SFT training
 

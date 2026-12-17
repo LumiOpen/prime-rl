@@ -92,8 +92,9 @@ def load_environment(
 
         # save_to_disk output carries a state file; a plain HF repo snapshot
         # (README.md + data/*.parquet) does not and must go through load_dataset.
-        saved = os.path.exists(os.path.join(dataset_name, "dataset_state.json")) or os.path.exists(
-            os.path.join(dataset_name, "dataset_dict.json")
+        saved = any(
+            os.path.exists(os.path.join(dataset_name, marker))
+            for marker in ("state.json", "dataset_state.json", "dataset_dict.json")
         )
         if os.path.isdir(dataset_name) and saved:
             ds = load_from_disk(dataset_name)
