@@ -78,7 +78,11 @@ def test_added_special_token_metadata_survives_export(tmp_path):
     exported_config = json.loads((exported / "tokenizer_config.json").read_text())
     assert "pad_token" in source_config
     assert "eos_token" in source_config
-    assert "added_tokens_decoder" in source_config
+    source_tokens = json.loads((source / "tokenizer.json").read_text())["added_tokens"]
+    exported_tokens = json.loads((exported / "tokenizer.json").read_text())["added_tokens"]
+    assert exported_tokens == source_tokens
+    for token in ("<pad>", "<|im_end|>"):
+        assert any(entry["content"] == token and entry["special"] for entry in source_tokens)
     for key in ("pad_token", "eos_token", "added_tokens_decoder", "chat_template"):
         assert exported_config.get(key) == source_config.get(key)
     special_map = source / "special_tokens_map.json"
