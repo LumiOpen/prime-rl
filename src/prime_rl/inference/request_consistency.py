@@ -6,8 +6,12 @@ from pathlib import Path
 
 from prime_rl.utils.request_consistency import ReloadRequest
 from prime_rl.utils.rl_observation import (
-    audit, checkpoint_manifest, emit, require_request_consistency_observation,
-    unchanged_manifest, validate_workers,
+    audit,
+    checkpoint_manifest,
+    emit,
+    require_request_consistency_observation,
+    unchanged_manifest,
+    validate_workers,
 )
 
 
@@ -37,12 +41,20 @@ def validate_worker_support(worker):
     model = config.model_config
     hf = model.hf_config
     dense_types = {"qwen3", "qwen2", "llama", "mistral", "gemma", "gemma2"}
-    if (parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1
-            or config.lora_config or config.speculative_config or config.kv_transfer_config
-            or model.quantization or getattr(hf, "quantization_config", None)
-            or hf.model_type not in dense_types
-            or any(getattr(hf, field, 0) for field in ("num_experts", "num_local_experts", "n_routed_experts"))):
-        raise ValueError("request_drain requires an unquantized dense text model, DP1/PP1, without LoRA/speculation/KV transfer")
+    if (
+        parallel.data_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or config.lora_config
+        or config.speculative_config
+        or config.kv_transfer_config
+        or model.quantization
+        or getattr(hf, "quantization_config", None)
+        or hf.model_type not in dense_types
+        or any(getattr(hf, field, 0) for field in ("num_experts", "num_local_experts", "n_routed_experts"))
+    ):
+        raise ValueError(
+            "request_drain requires an unquantized dense text model, DP1/PP1, without LoRA/speculation/KV transfer"
+        )
 
 
 def worker_consistency_state(worker):
@@ -121,9 +133,12 @@ def validate_worker_states(states, *, generation, request=None, owner=None):
     if owner is not None and any(row["owner"] != owner for row in states):
         raise ValueError("Workers belong to a different API lifetime")
     if request is not None:
-        if any(row["checkpoint_sha256"] != request.checkpoint_sha256
-               or row["weight_dir"] != str(Path(request.weight_dir).resolve())
-               or row["reload_id"] != request.reload_id for row in states):
+        if any(
+            row["checkpoint_sha256"] != request.checkpoint_sha256
+            or row["weight_dir"] != str(Path(request.weight_dir).resolve())
+            or row["reload_id"] != request.reload_id
+            for row in states
+        ):
             raise ValueError("Physical completion states do not bind this reload")
     return generation
 
@@ -139,10 +154,15 @@ class VllmReloadPort:
         validate_worker_states(states, generation=0, owner=self.owner)
         self._require_empty_frontend()
         observed = await self._observed_workers(states)
-        self.previous_reload_receipt = audit(lambda: emit(
-            "request_consistency_initialized", weight_update_consistency="request_drain",
-            engine_id=self.owner, workers=states, observed_workers=observed,
-        ))
+        self.previous_reload_receipt = audit(
+            lambda: emit(
+                "request_consistency_initialized",
+                weight_update_consistency="request_drain",
+                engine_id=self.owner,
+                workers=states,
+                observed_workers=observed,
+            )
+        )
 
     async def _observed_workers(self, physical):
         observed = await self.engine.collective_rpc("rl_observation_state")
@@ -151,9 +171,12 @@ class VllmReloadPort:
         by_rank = {worker["rank"]: worker for worker in physical}
         for worker in observed:
             bound = by_rank[worker["rank"]]
-            if (worker["generation"] != bound["generation"]
-                    or worker["checkpoint"]["content_sha256"] != bound["checkpoint_sha256"]
-                    or worker["checkpoint"]["directory"] != bound["weight_dir"] or not worker.get("receipt")):
+            if (
+                worker["generation"] != bound["generation"]
+                or worker["checkpoint"]["content_sha256"] != bound["checkpoint_sha256"]
+                or worker["checkpoint"]["directory"] != bound["weight_dir"]
+                or not worker.get("receipt")
+            ):
                 raise ValueError("Observed worker does not bind the completed physical state")
         return observed
 
@@ -168,11 +191,19 @@ class VllmReloadPort:
         self._require_empty_frontend()
 
     async def load(self, request):
-        states = await self.engine.collective_rpc("request_consistent_update_weights", args=(asdict(request), self.owner))
-        generation = validate_worker_states(states, generation=request.expected_generation + 1, request=request, owner=self.owner)
+        states = await self.engine.collective_rpc(
+            "request_consistent_update_weights", args=(asdict(request), self.owner)
+        )
+        generation = validate_worker_states(
+            states, generation=request.expected_generation + 1, request=request, owner=self.owner
+        )
         observed = await self._observed_workers(states)
-        self.completed_load = {"request": asdict(request), "workers": states, "observed_workers": observed,
-                               "generation": generation}
+        self.completed_load = {
+            "request": asdict(request),
+            "workers": states,
+            "observed_workers": observed,
+            "generation": generation,
+        }
         return generation
 
     async def reset_cache(self):
@@ -181,16 +212,25 @@ class VllmReloadPort:
 
     async def resume(self):
         await self.engine.resume_generation()
-        self.previous_reload_receipt = audit(lambda: emit(
-            "request_consistent_reload_completed", weight_update_consistency="request_drain",
-            engine_id=self.owner, previous_reload_receipt=self.previous_reload_receipt,
-            cache_reset=self.cache_reset_ack, **self.completed_load,
-        ))
+        self.previous_reload_receipt = audit(
+            lambda: emit(
+                "request_consistent_reload_completed",
+                weight_update_consistency="request_drain",
+                engine_id=self.owner,
+                previous_reload_receipt=self.previous_reload_receipt,
+                cache_reset=self.cache_reset_ack,
+                **self.completed_load,
+            )
+        )
 
 
 def validate_token_request(request, lora_request=None):
-    if (request.stream or request.features or lora_request is not None
-            or getattr(request, "kv_transfer_params", None) is not None):
+    if (
+        request.stream
+        or request.features
+        or lora_request is not None
+        or getattr(request, "kv_transfer_params", None) is not None
+    ):
         raise ValueError("request_drain supports only nonstreaming text requests without LoRA or KV transfer")
 
 
@@ -198,9 +238,13 @@ class RequestConsistencyRoutes:
     """Default-deny prevents upstream generating/admin routes bypassing the gate."""
 
     ALLOWED = {
-        ("GET", "/health"), ("GET", "/liveness"), ("GET", "/v1/models"),
-        ("GET", "/metrics"), ("GET", "/consistent/status"),
-        ("POST", "/inference/v1/generate"), ("POST", "/consistent/reload"),
+        ("GET", "/health"),
+        ("GET", "/liveness"),
+        ("GET", "/v1/models"),
+        ("GET", "/metrics"),
+        ("GET", "/consistent/status"),
+        ("POST", "/inference/v1/generate"),
+        ("POST", "/consistent/reload"),
     }
 
     def __init__(self, app):
@@ -212,8 +256,9 @@ class RequestConsistencyRoutes:
             return
         if scope["type"] == "http" and (scope["method"], scope["path"]) not in self.ALLOWED:
             body = json.dumps({"error": "Endpoint is unsupported with request_drain consistency"}).encode()
-            await send({"type": "http.response.start", "status": 409,
-                        "headers": [(b"content-type", b"application/json")]})
+            await send(
+                {"type": "http.response.start", "status": 409, "headers": [(b"content-type", b"application/json")]}
+            )
             await send({"type": "http.response.body", "body": body})
             return
         await self.app(scope, receive, send)

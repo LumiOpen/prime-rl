@@ -541,19 +541,41 @@ def test_previous_run_cannot_verify_as_new_or_unspecified_run(observed, monkeypa
         obs.verify(observed)
 
 
-@pytest.mark.parametrize("defect", [None, "missing_initial", "cache_false", "wrong_owner", "missing_completion",
-                                    "unstable", "missing_mode", "wrong_worker_binding", "reload_gap",
-                                    "orphan_completion", "failed_load", "orphan_start"])
+@pytest.mark.parametrize(
+    "defect",
+    [
+        None,
+        "missing_initial",
+        "cache_false",
+        "wrong_owner",
+        "missing_completion",
+        "unstable",
+        "missing_mode",
+        "wrong_worker_binding",
+        "reload_gap",
+        "orphan_completion",
+        "failed_load",
+        "orphan_start",
+    ],
+)
 def test_strict_observer_requires_closed_acknowledged_engine_chain(observed, tmp_path, monkeypatch, defect):
     monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
     worker, model, _ = model_worker(tmp_path)
     engine = str(uuid.uuid4())
     initial = copy.deepcopy(obs.worker_state(worker))
+
     def physical(state, reload_id):
-        return {"rank": state["rank"], "tensor_parallel_size": 1, "generation": state["generation"],
-                "checkpoint_sha256": state["checkpoint"]["content_sha256"],
-                "weight_dir": state["checkpoint"]["directory"], "reload_id": reload_id,
-                "complete": True, "owner": engine}
+        return {
+            "rank": state["rank"],
+            "tensor_parallel_size": 1,
+            "generation": state["generation"],
+            "checkpoint_sha256": state["checkpoint"]["content_sha256"],
+            "weight_dir": state["checkpoint"]["directory"],
+            "reload_id": reload_id,
+            "complete": True,
+            "owner": engine,
+        }
+
     bound = physical(initial, None)
     if defect == "wrong_owner":
         bound["owner"] = str(uuid.uuid4())
@@ -562,36 +584,60 @@ def test_strict_observer_requires_closed_acknowledged_engine_chain(observed, tmp
         observed_initial["receipt"] = "unknown"
     previous = "missing"
     if defect != "missing_initial":
-        previous = obs.emit("request_consistency_initialized", engine_id=engine,
-                            weight_update_consistency="request_drain", workers=[bound],
-                            observed_workers=[observed_initial])
+        previous = obs.emit(
+            "request_consistency_initialized",
+            engine_id=engine,
+            weight_update_consistency="request_drain",
+            workers=[bound],
+            observed_workers=[observed_initial],
+        )
     reload_broadcast(worker, model, 1)
     loaded = copy.deepcopy(obs.worker_state(worker))
-    reload_receipt = obs.emit("request_consistent_reload_completed", engine_id=engine,
-             weight_update_consistency="request_drain", previous_reload_receipt=previous,
-             generation=2 if defect == "reload_gap" else 1, cache_reset=defect != "cache_false",
-             workers=[physical(loaded, "load1")], observed_workers=[loaded],
-             request={"reload_id": "load1", "expected_generation": 0, "step": 1,
-                      "weight_dir": loaded["checkpoint"]["directory"],
-                      "checkpoint_sha256": loaded["checkpoint"]["content_sha256"]})
-    consistency = {"weight_update_consistency": "request_drain", "consistency_generation": 1,
-                   "consistency_engine_id": engine}
+    reload_receipt = obs.emit(
+        "request_consistent_reload_completed",
+        engine_id=engine,
+        weight_update_consistency="request_drain",
+        previous_reload_receipt=previous,
+        generation=2 if defect == "reload_gap" else 1,
+        cache_reset=defect != "cache_false",
+        workers=[physical(loaded, "load1")],
+        observed_workers=[loaded],
+        request={
+            "reload_id": "load1",
+            "expected_generation": 0,
+            "step": 1,
+            "weight_dir": loaded["checkpoint"]["directory"],
+            "checkpoint_sha256": loaded["checkpoint"]["content_sha256"],
+        },
+    )
+    consistency = {
+        "weight_update_consistency": "request_drain",
+        "consistency_generation": 1,
+        "consistency_engine_id": engine,
+    }
     s = sample()
     record_request(worker, s, consistency=None if defect == "missing_mode" else consistency)
     record_batch(1, [s])
     if defect in {"missing_completion", "unstable"}:
-        start = obs.emit("request_started", request_id="unshipped", workers=[loaded],
-                         tensor_parallel_size=1, **consistency)
+        start = obs.emit(
+            "request_started", request_id="unshipped", workers=[loaded], tensor_parallel_size=1, **consistency
+        )
         if defect == "unstable":
-            obs.emit("request_completed", request_id="unshipped", start_receipt=start,
-                     workers=[loaded], samples=[], stable_worker_generations=False, **consistency)
+            obs.emit(
+                "request_completed",
+                request_id="unshipped",
+                start_receipt=start,
+                workers=[loaded],
+                samples=[],
+                stable_worker_generations=False,
+                **consistency,
+            )
     if defect == "orphan_completion":
         reload_broadcast(worker, model, 2)
     if defect == "failed_load":
         obs.emit("worker_load_failed", rank=0, nonce="failed", error="partial_load")
     if defect == "orphan_start":
-        obs.emit("worker_load_started", rank=0, nonce="incomplete", previous=loaded,
-                 checkpoint=loaded["checkpoint"])
+        obs.emit("worker_load_started", rank=0, nonce="incomplete", previous=loaded, checkpoint=loaded["checkpoint"])
     if defect is None:
         result = obs.verify(observed)
         assert result["samples_from_observed_trainer_reload"] == 1

@@ -164,8 +164,13 @@ class ClientConfig(BaseConfig):
     def validate_request_consistency(self) -> None:
         if self.weight_update_consistency != "request_drain":
             return
-        if (self.is_elastic or self.router_url or self.dp_rank_count != 1 or len(self.base_url) != 1
-                or (self.admin_base_url is not None and len(self.admin_base_url) != 1)):
+        if (
+            self.is_elastic
+            or self.router_url
+            or self.dp_rank_count != 1
+            or len(self.base_url) != 1
+            or (self.admin_base_url is not None and len(self.admin_base_url) != 1)
+        ):
             raise ValueError("request_drain requires one direct static inference endpoint")
         if self.admin_base_url is not None:
             normalize = lambda url: url.rstrip("/").removesuffix("/v1")

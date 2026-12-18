@@ -144,9 +144,14 @@ class StaticInferencePool:
             client_config.validate_request_consistency()
             from prime_rl.utils.request_consistency_client import RequestConsistencyClient
 
-            if (client_config.is_elastic or client_config.router_url or client_config.dp_rank_count != 1
-                    or len(client_config.base_url) != 1 or len(self._admin_clients) != 1
-                    or train_client_type != "renderer"):
+            if (
+                client_config.is_elastic
+                or client_config.router_url
+                or client_config.dp_rank_count != 1
+                or len(client_config.base_url) != 1
+                or len(self._admin_clients) != 1
+                or train_client_type != "renderer"
+            ):
                 raise ValueError("request_drain requires one static token-generation client and one admin endpoint")
             self._consistency = RequestConsistencyClient(self._admin_clients[0])
         self._skip_model_check = client_config.skip_model_check

@@ -17,8 +17,10 @@ class RequestConsistencyClient:
     def __init__(self, client, timeout_s=720.0, reconciliation_timeout_s=300.0):
         self.client = client
         self.timeout_s = timeout_s
-        if any(isinstance(value, bool) or not math.isfinite(value) or value <= 0
-               for value in (timeout_s, reconciliation_timeout_s)):
+        if any(
+            isinstance(value, bool) or not math.isfinite(value) or value <= 0
+            for value in (timeout_s, reconciliation_timeout_s)
+        ):
             raise ValueError("Reload and reconciliation timeouts must be positive")
         self.reconciliation_timeout_s = reconciliation_timeout_s
         self.engine_id = None
@@ -39,7 +41,9 @@ class RequestConsistencyClient:
         if self.engine_id is None:
             raise RuntimeError("Request-consistent server readiness was not checked")
         source = await asyncio.to_thread(checkpoint_manifest, weight_dir)
-        request = ReloadRequest(uuid.uuid4().hex, str(Path(weight_dir).resolve()), source["content_sha256"], step, self.generation)
+        request = ReloadRequest(
+            uuid.uuid4().hex, str(Path(weight_dir).resolve()), source["content_sha256"], step, self.generation
+        )
         payload = {**asdict(request), "engine_id": self.engine_id}
         self.last_reload = dict(payload)
         try:
@@ -52,16 +56,23 @@ class RequestConsistencyClient:
                 async with asyncio.timeout(self.reconciliation_timeout_s):
                     result = await self._wait_for_result(request, time.monotonic() + self.reconciliation_timeout_s)
             except TimeoutError as error:
-                raise TimeoutError(f"Unresolved reload {request.reload_id} on engine {self.engine_id}; "
-                                   f"inspect /consistent/status?reload_id={request.reload_id}") from error
+                raise TimeoutError(
+                    f"Unresolved reload {request.reload_id} on engine {self.engine_id}; "
+                    f"inspect /consistent/status?reload_id={request.reload_id}"
+                ) from error
         except httpx.HTTPStatusError as error:
-            raise RuntimeError(f"Reload {request.reload_id} on engine {self.engine_id} failed: {error.response.text}") from error
-        if (result.get("engine_id") != self.engine_id or result.get("mode") != "request_drain"
-                or result.get("state") != "open"
-                or any(result.get(key) != value for key, value in asdict(request).items())
-                or result.get("status") != "completed"
-                or result.get("generation_after") != self.generation + 1
-                or result.get("current_generation") != self.generation + 1):
+            raise RuntimeError(
+                f"Reload {request.reload_id} on engine {self.engine_id} failed: {error.response.text}"
+            ) from error
+        if (
+            result.get("engine_id") != self.engine_id
+            or result.get("mode") != "request_drain"
+            or result.get("state") != "open"
+            or any(result.get(key) != value for key, value in asdict(request).items())
+            or result.get("status") != "completed"
+            or result.get("generation_after") != self.generation + 1
+            or result.get("current_generation") != self.generation + 1
+        ):
             raise RuntimeError(f"Request-consistent reload did not complete for this identity: {result}")
         self.generation += 1
 
@@ -72,7 +83,9 @@ class RequestConsistencyClient:
             if remaining <= 0:
                 raise TimeoutError(f"Unresolved {identity}; inspect /consistent/status?reload_id={request.reload_id}")
             try:
-                response = await self.client.get("/consistent/status", params={"reload_id": request.reload_id}, timeout=min(30.0, remaining))
+                response = await self.client.get(
+                    "/consistent/status", params={"reload_id": request.reload_id}, timeout=min(30.0, remaining)
+                )
             except httpx.TransportError:
                 await asyncio.sleep(min(0.2, max(0, deadline - time.monotonic())))
                 continue
@@ -89,8 +102,13 @@ class RequestConsistencyClient:
             if operation.get("request") != asdict(request):
                 raise RuntimeError("Reload status belongs to another operation")
             if operation["result"] is not None:
-                return {**operation["result"], "current_generation": state["current_generation"],
-                        "engine_id": state["engine_id"], "mode": state["mode"], "state": state["state"]}
+                return {
+                    **operation["result"],
+                    "current_generation": state["current_generation"],
+                    "engine_id": state["engine_id"],
+                    "mode": state["mode"],
+                    "state": state["state"],
+                }
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Unresolved {identity}; inspect /consistent/status?reload_id={request.reload_id}")
             await asyncio.sleep(0.2)

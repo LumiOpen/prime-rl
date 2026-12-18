@@ -344,8 +344,9 @@ async def request_started(engine, request, request_id, lora_request=None, *, con
             "cache_salt": request.cache_salt,
         }
         if consistency is not None:
-            if (consistency["weight_update_consistency"] != "request_drain"
-                    or any(w["generation"] != consistency["consistency_generation"] for w in workers)):
+            if consistency["weight_update_consistency"] != "request_drain" or any(
+                w["generation"] != consistency["consistency_generation"] for w in workers
+            ):
                 raise ValueError("Request consistency lease differs from physical worker generations")
             context.update(consistency)
         context["receipt"] = emit("request_started", **context)
@@ -382,9 +383,11 @@ async def request_completed(engine, context, output):
             workers=workers,
             stable_worker_generations=stable,
             samples=samples,
-            **{key: context[key] for key in (
-                "weight_update_consistency", "consistency_generation", "consistency_engine_id"
-            ) if key in context},
+            **{
+                key: context[key]
+                for key in ("weight_update_consistency", "consistency_generation", "consistency_engine_id")
+                if key in context
+            },
         )
     except Exception as error:
         audit(lambda error=error: _raise(error))
@@ -429,29 +432,43 @@ def verify_consistency_chain(rows):
         raise ValueError("Initial engine binding has a different consistency mode")
     states = first["payload"]["workers"]
     size = validate_workers(states)
-    if (any(w.get("complete") is not True or w["generation"] != 0 or w.get("owner") != engine_id for w in states)
-            or len({w["checkpoint_sha256"] for w in states}) != 1):
+    if (
+        any(w.get("complete") is not True or w["generation"] != 0 or w.get("owner") != engine_id for w in states)
+        or len({w["checkpoint_sha256"] for w in states}) != 1
+    ):
         raise ValueError("Initial physical workers disagree on generation, owner or checkpoint")
     generations = {0: (first, {w["rank"]: w for w in states})}
-    reloads = sorted((row for row in rows if row["event"] == "request_consistent_reload_completed"),
-                     key=lambda row: row["payload"]["generation"])
+    reloads = sorted(
+        (row for row in rows if row["event"] == "request_consistent_reload_completed"),
+        key=lambda row: row["payload"]["generation"],
+    )
     previous, reload_ids = first, set()
     for generation, row in enumerate(reloads, 1):
         payload = row["payload"]
         request = payload["request"]
         workers = payload["workers"]
-        if (payload.get("engine_id") != engine_id or payload.get("weight_update_consistency") != "request_drain"
-                or payload.get("previous_reload_receipt") != previous["receipt"]
-                or payload.get("cache_reset") is not True or payload["generation"] != generation
-                or request["expected_generation"] != generation - 1 or request["reload_id"] in reload_ids
-                or (row["host"], row["pid"]) != (first["host"], first["pid"])
-                or row["sequence"] <= previous["sequence"] or validate_workers(workers) != size):
+        if (
+            payload.get("engine_id") != engine_id
+            or payload.get("weight_update_consistency") != "request_drain"
+            or payload.get("previous_reload_receipt") != previous["receipt"]
+            or payload.get("cache_reset") is not True
+            or payload["generation"] != generation
+            or request["expected_generation"] != generation - 1
+            or request["reload_id"] in reload_ids
+            or (row["host"], row["pid"]) != (first["host"], first["pid"])
+            or row["sequence"] <= previous["sequence"]
+            or validate_workers(workers) != size
+        ):
             raise ValueError("Incomplete or inconsistent request_drain reload/cache chain")
         for worker in workers:
-            if (worker.get("complete") is not True or worker["generation"] != generation
-                    or worker.get("owner") != engine_id or worker["reload_id"] != request["reload_id"]
-                    or worker["checkpoint_sha256"] != request["checkpoint_sha256"]
-                    or Path(worker["weight_dir"]) != Path(request["weight_dir"]).resolve()):
+            if (
+                worker.get("complete") is not True
+                or worker["generation"] != generation
+                or worker.get("owner") != engine_id
+                or worker["reload_id"] != request["reload_id"]
+                or worker["checkpoint_sha256"] != request["checkpoint_sha256"]
+                or Path(worker["weight_dir"]) != Path(request["weight_dir"]).resolve()
+            ):
                 raise ValueError("Physical worker does not bind its completed reload")
         generations[generation] = row, {w["rank"]: w for w in workers}
         reload_ids.add(request["reload_id"])
@@ -467,18 +484,24 @@ def verify_consistency_chain(rows):
             event = "worker_initial_state" if generation == 0 else "worker_load_completed"
             state = observed_generations[generation][rank]
             match = by_receipt.get(state.get("receipt"))
-            if (match is None or match["event"] != event or state["generation"] != generation
-                    or state["checkpoint"]["content_sha256"] != physical["checkpoint_sha256"]
-                    or Path(state["checkpoint"]["directory"]) != Path(physical["weight_dir"])
-                    or any(match["payload"].get(key) != value for key, value in state.items() if key != "receipt")):
+            if (
+                match is None
+                or match["event"] != event
+                or state["generation"] != generation
+                or state["checkpoint"]["content_sha256"] != physical["checkpoint_sha256"]
+                or Path(state["checkpoint"]["directory"]) != Path(physical["weight_dir"])
+                or any(match["payload"].get(key) != value for key, value in state.items() if key != "receipt")
+            ):
                 raise ValueError("Physical reload chain lacks matching observed worker load evidence")
     if any(row["event"] == "worker_load_failed" for row in rows):
         raise ValueError("request_drain retains a failed physical load")
     expected_initial = {w["receipt"] for w in observed_generations[0].values()}
-    expected_loads = {w["receipt"] for generation, workers in observed_generations.items() if generation > 0
-                      for w in workers.values()}
-    if ({row["receipt"] for row in rows if row["event"] == "worker_initial_state"} != expected_initial
-            or {row["receipt"] for row in rows if row["event"] == "worker_load_completed"} != expected_loads):
+    expected_loads = {
+        w["receipt"] for generation, workers in observed_generations.items() if generation > 0 for w in workers.values()
+    }
+    if {row["receipt"] for row in rows if row["event"] == "worker_initial_state"} != expected_initial or {
+        row["receipt"] for row in rows if row["event"] == "worker_load_completed"
+    } != expected_loads:
         raise ValueError("request_drain retains orphan or unacknowledged physical worker states")
     starts_by_nonce = {}
     for row in rows:
@@ -492,9 +515,12 @@ def verify_consistency_chain(rows):
         payload = by_receipt[receipt]["payload"]
         key = payload["rank"], payload["nonce"]
         start = starts_by_nonce.get(key)
-        if (key in completed_nonces or start is None
-                or start["payload"]["previous"] != observed_generations[payload["generation"] - 1][payload["rank"]]
-                or start["payload"]["checkpoint"] != payload["checkpoint"]):
+        if (
+            key in completed_nonces
+            or start is None
+            or start["payload"]["previous"] != observed_generations[payload["generation"] - 1][payload["rank"]]
+            or start["payload"]["checkpoint"] != payload["checkpoint"]
+        ):
             raise ValueError("Physical load completion does not join its predecessor and start nonce")
         completed_nonces.add(key)
     if completed_nonces != starts_by_nonce.keys():
@@ -507,24 +533,33 @@ def verify_consistency_chain(rows):
         payload = row["payload"]
         start = starts[payload["start_receipt"]]
         generation = payload.get("consistency_generation")
-        if (payload.get("stable_worker_generations") is not True or start["payload"]["workers"] != payload["workers"]
-                or type(generation) is not int or generation not in generations):
+        if (
+            payload.get("stable_worker_generations") is not True
+            or start["payload"]["workers"] != payload["workers"]
+            or type(generation) is not int
+            or generation not in generations
+        ):
             raise ValueError("request_drain request crossed or lacks a physical generation")
         phase, physical = generations[generation]
         for candidate in (start, row):
-            if ((candidate["host"], candidate["pid"]) != (first["host"], first["pid"])
-                    or candidate["sequence"] <= phase["sequence"]
-                    or candidate["payload"].get("consistency_engine_id") != engine_id
-                    or candidate["payload"].get("weight_update_consistency") != "request_drain"
-                    or candidate["payload"].get("consistency_generation") != generation):
+            if (
+                (candidate["host"], candidate["pid"]) != (first["host"], first["pid"])
+                or candidate["sequence"] <= phase["sequence"]
+                or candidate["payload"].get("consistency_engine_id") != engine_id
+                or candidate["payload"].get("weight_update_consistency") != "request_drain"
+                or candidate["payload"].get("consistency_generation") != generation
+            ):
                 raise ValueError("Request does not follow its acknowledged engine generation")
         if generation + 1 in generations and row["sequence"] >= generations[generation + 1][0]["sequence"]:
             raise ValueError("Request completion crosses an acknowledged reload")
         for worker in payload["workers"]:
             expected = physical.get(worker["rank"])
-            if (expected is None or worker["generation"] != generation
-                    or worker["checkpoint"]["content_sha256"] != expected["checkpoint_sha256"]
-                    or worker != observed_generations[generation][worker["rank"]]):
+            if (
+                expected is None
+                or worker["generation"] != generation
+                or worker["checkpoint"]["content_sha256"] != expected["checkpoint_sha256"]
+                or worker != observed_generations[generation][worker["rank"]]
+            ):
                 raise ValueError("Request snapshot differs from its acknowledged physical generation")
     return {
         "engine_id": engine_id,
@@ -548,18 +583,19 @@ def verify(directory, observation_id=None):
     requests, sent, received, consumed = defaultdict(list), {}, {}, defaultdict(Counter)
     run_ids, request_ids, completed_starts, exported_sequences = set(), set(), set(), set()
     broadcasts = {}
-    modes = {row["payload"].get("weight_update_consistency", "async")
-             for row in rows if row["event"] == "request_started"}
+    modes = {
+        row["payload"].get("weight_update_consistency", "async") for row in rows if row["event"] == "request_started"
+    }
     if len(modes) > 1 or not modes <= {"async", "request_drain"}:
         raise ValueError("Observation journals mix request consistency modes")
-    strict_events = any(row["event"] in {"request_consistency_initialized", "request_consistent_reload_completed"}
-                        for row in rows)
+    strict_events = any(
+        row["event"] in {"request_consistency_initialized", "request_consistent_reload_completed"} for row in rows
+    )
     consistency_summary = None
     if strict_events and modes - {"request_drain"}:
         raise ValueError("Observation journals mix request consistency modes")
     if modes == {"request_drain"} or strict_events:
-        engines = {row["payload"].get("consistency_engine_id")
-                   for row in rows if row["event"] == "request_started"}
+        engines = {row["payload"].get("consistency_engine_id") for row in rows if row["event"] == "request_started"}
         if len(engines) > 1 or not all(isinstance(value, str) and value for value in engines):
             raise ValueError("Observation journals mix request consistency engine lifetimes")
         consistency_summary = verify_consistency_chain(rows)

@@ -293,11 +293,15 @@ class PrimeRlServingTokens(ServingTokens):
 
         try:
             async with gate.request() if gate is not None else nullcontext(None) as lease:
-                consistency = None if gate is None else {
-                    "weight_update_consistency": "request_drain",
-                    "consistency_generation": gate.status()["current_generation"],
-                    "consistency_engine_id": self.consistency_engine_id,
-                }
+                consistency = (
+                    None
+                    if gate is None
+                    else {
+                        "weight_update_consistency": "request_drain",
+                        "consistency_generation": gate.status()["current_generation"],
+                        "consistency_engine_id": self.consistency_engine_id,
+                    }
+                )
                 observation_context = await request_started(
                     self.engine_client, request, request_id, lora_request, consistency=consistency
                 )
@@ -378,8 +382,11 @@ class PrimeRlServingTokens(ServingTokens):
             request, result_generator, request_id, model_name, request_metadata
         )
 
-        if (request_lease is not None and final_capture.final_res is not None
-                and final_capture.final_res.finished is True):
+        if (
+            request_lease is not None
+            and final_capture.final_res is not None
+            and final_capture.final_res.finished is True
+        ):
             request_lease.mark_terminal()
 
         if not isinstance(response, GenerateResponse):

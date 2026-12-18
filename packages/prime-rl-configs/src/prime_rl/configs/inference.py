@@ -586,12 +586,23 @@ class InferenceConfig(BaseConfig):
     def validate_request_consistency(self):
         if self.weight_update_consistency != "request_drain":
             return self
-        if (self.weight_broadcast.type != "filesystem" or self.parallel.dp != 1
-                or self.api_server_count != 1 or self.data_parallel_size_local not in (None, 1)
-                or self.deployment.type != "single_node" or self.enable_lora or self.quantization
-                or self.enable_expert_parallel or self.enable_eplb or self.enable_dbo
-                or self.use_pd_kv_transfer or self.kv_cache_offload):
-            raise ValueError("request_drain requires one API/replica, DP1, filesystem full weights, unquantized dense text, without LoRA or KV transfer")
+        if (
+            self.weight_broadcast.type != "filesystem"
+            or self.parallel.dp != 1
+            or self.api_server_count != 1
+            or self.data_parallel_size_local not in (None, 1)
+            or self.deployment.type != "single_node"
+            or self.enable_lora
+            or self.quantization
+            or self.enable_expert_parallel
+            or self.enable_eplb
+            or self.enable_dbo
+            or self.use_pd_kv_transfer
+            or self.kv_cache_offload
+        ):
+            raise ValueError(
+                "request_drain requires one API/replica, DP1, filesystem full weights, unquantized dense text, without LoRA or KV transfer"
+            )
         validate_request_drain_args(self.to_vllm(), self.vllm_extra)
         return self
 
@@ -702,9 +713,20 @@ def validate_request_drain_args(namespace: Namespace, overrides: dict | None = N
             raise ValueError(f"request_drain requires {field}={expected}")
     if values.get("data_parallel_size_local") not in (None, 1):
         raise ValueError("request_drain requires a single local replica")
-    forbidden = ("headless", "enable_lora", "quantization", "speculative_config", "kv_transfer_config",
-                 "enable_expert_parallel", "enable_eplb", "enable_dbo", "enable_return_routed_experts",
-                 "enable_sleep_mode", "enable_prompt_embeds", "enable_mm_embeds")
+    forbidden = (
+        "headless",
+        "enable_lora",
+        "quantization",
+        "speculative_config",
+        "kv_transfer_config",
+        "enable_expert_parallel",
+        "enable_eplb",
+        "enable_dbo",
+        "enable_return_routed_experts",
+        "enable_sleep_mode",
+        "enable_prompt_embeds",
+        "enable_mm_embeds",
+    )
     for field in forbidden:
         if values.get(field):
             raise ValueError(f"request_drain does not support {field}")

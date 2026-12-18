@@ -78,8 +78,12 @@ async def consistent_reload(request: Request):
         raise HTTPException(409, "Reload targets a different engine lifetime")
     try:
         result = await gate.reload(ReloadRequest(**data))
-        return {**result, "mode": "request_drain", "state": gate.status()["state"],
-                "engine_id": request.app.state.consistency_engine_id}
+        return {
+            **result,
+            "mode": "request_drain",
+            "state": gate.status()["state"],
+            "engine_id": request.app.state.consistency_engine_id,
+        }
     except (InvalidReload, TypeError) as error:
         raise HTTPException(422, str(error)) from error
     except ReloadConflict as error:
@@ -132,7 +136,9 @@ async def update_weights(request: Request):
 async def parity_update_weights(request: Request):
     selected = settings()
     data = await request.json()
-    require(selected is not None and data.get("plan") == digest(selected[0]), "weight update belongs to another parity plan")
+    require(
+        selected is not None and data.get("plan") == digest(selected[0]), "weight update belongs to another parity plan"
+    )
     return await update_weights(request)
 
 
@@ -284,8 +290,10 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
     if vllm_extra:
         for key, value in vllm_extra.items():
             if key == "additional_config" and (config.enable_hf_qwen3_rms_norm or config.preserve_hf_qwen3_ops):
-                for name, enabled in (("hf_qwen3_rms_norm", config.enable_hf_qwen3_rms_norm),
-                                      ("preserve_hf_qwen3_ops", config.preserve_hf_qwen3_ops)):
+                for name, enabled in (
+                    ("hf_qwen3_rms_norm", config.enable_hf_qwen3_rms_norm),
+                    ("preserve_hf_qwen3_ops", config.preserve_hf_qwen3_ops),
+                ):
                     if enabled and value.get(name, True) is not True:
                         raise ValueError(f"vllm_extra cannot disable {name}")
                 value = {**getattr(namespace, "additional_config", {}), **value}

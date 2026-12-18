@@ -349,8 +349,11 @@ class RLConfig(BaseConfig):
         server is configured (NCCL requires a running inference pool).
         """
         if self.weight_broadcast is None:
-            if (self.trainer.model.lora is not None or self.inference is None
-                    or self.inference.weight_update_consistency == "request_drain"):
+            if (
+                self.trainer.model.lora is not None
+                or self.inference is None
+                or self.inference.weight_update_consistency == "request_drain"
+            ):
                 self.weight_broadcast = SharedWeightBroadcastConfig(type="filesystem")
             else:
                 self.weight_broadcast = SharedWeightBroadcastConfig()
@@ -777,12 +780,19 @@ class RLConfig(BaseConfig):
             self.inference.validate_request_consistency()
         if client.weight_update_consistency == "request_drain":
             client.validate_request_consistency()
-            if (client.is_elastic or client.router_url or len(client.base_url) != 1 or client.dp_rank_count != 1
-                    or (client.admin_base_url is not None and len(client.admin_base_url) != 1)
-                    or self.orchestrator.weight_broadcast.type != "filesystem"
-                    or self.trainer.model.lora is not None
-                    or (self.deployment.type == "multi_node" and self.deployment.num_infer_replicas != 1)):
+            if (
+                client.is_elastic
+                or client.router_url
+                or len(client.base_url) != 1
+                or client.dp_rank_count != 1
+                or (client.admin_base_url is not None and len(client.admin_base_url) != 1)
+                or self.orchestrator.weight_broadcast.type != "filesystem"
+                or self.trainer.model.lora is not None
+                or (self.deployment.type == "multi_node" and self.deployment.num_infer_replicas != 1)
+            ):
                 raise ValueError("request_drain requires one static filesystem inference replica without LoRA")
             if self.orchestrator.eval is not None:
-                raise ValueError("request_drain supports token training requests; use a separate frozen endpoint for chat evaluation")
+                raise ValueError(
+                    "request_drain supports token training requests; use a separate frozen endpoint for chat evaluation"
+                )
         return self
