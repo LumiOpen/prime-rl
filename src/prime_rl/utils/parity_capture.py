@@ -256,6 +256,7 @@ async def sampler_hidden_context(engine, journal, *, clear=False):
             "not all sampler workers acknowledged the same hidden context")
     journal.emit("hidden_context_cleared" if clear else "hidden_context_bound", {"workers": observed})
     if clear:
+        require(journal._hidden_context is context, "sampler hidden context changed during cleanup")
         journal._hidden_context = None
 
 
@@ -316,7 +317,7 @@ class Journal:
     def begin(self, operation, payload):
         with self.lock:
             require(
-                not self.failed and self.active is None,
+                not self.failed and self.active is None and getattr(self, "_hidden_context", None) is None,
                 "concurrent or previously failed operation; use an isolated process",
             )
             self.active = self.emit(operation + "_start", payload)
@@ -659,6 +660,7 @@ def trainer_forward_start(journal, step, micro_step, sequence_lengths):
 def trainer_forward_end(journal):
     if journal is None:
         return None
+    require(journal.active and journal.active["event"] == "forward_start", "forward completion without start")
     observer = getattr(journal, "_hidden_observer", None)
     if observer is not None:
         observer.clear_context(journal.active["receipt"])

@@ -378,14 +378,30 @@ def test_native_sampler_attach_reload_disable_and_failure_state(tmp_path, monkey
             kv_transfer_config=None,
         ),
     )
-    before = capture.worker_load_start(str(checkpoint), "fixed", "sha256:load-fixture")
     for generation in (1, 2):
+        journal = capture.Journal(plan, "fixed", "sampler", f"sampler-fixture-{generation}")
+        started = journal.begin("load", {"path": str(checkpoint)})
+        before = capture.worker_load_start(str(checkpoint), "fixed", started["receipt"])
         result = capture.worker_load_complete(worker, str(checkpoint), before)
-        context = {key: result[key] for key in ("phase", "checkpoint", "policy_version", "plan")}
-        context.update(forward_start_receipt=f"sha256:request-{generation}", case_id="fixture")
+        journal.loaded(before["checkpoint"], {"workers": [result]})
+        journal.start_forward({"case_id": "fixture"})
+        context = capture.forward_observation_context(journal, case_id="fixture", mode="fixed_score")
+        journal._hidden_context = context
         assert capture.worker_hidden_context(worker, context)["forward_context"] == context
         model(input_ids=torch.tensor([1, 2]), positions=torch.tensor([1024, 1025]))
-        assert capture.worker_hidden_context(worker, context, clear=True)["forward_context"] is None
+        journal.end_forward()
+        with pytest.raises(ValueError, match="concurrent or previously failed"):
+            journal.start_forward({"case_id": "too-early"})
+
+        async def rpc(method, args):
+            assert method == "parity_hidden_context"
+            return [capture.worker_hidden_context(worker, *args)]
+
+        asyncio.run(capture.sampler_cleanup(NS(collective_rpc=rpc), journal))
+        assert worker._prime_hidden_observer.context is None and journal._hidden_context is None
+        journal.start_forward({"case_id": "next-request"})
+        journal.end_forward()
+        journal.file.close()
         record, _ = read_capture(tmp_path / f"output/hidden/fixed/sampler-0/generation-{generation}")
         assert record["identity"]["generation"] == generation
         assert record["forward_context"] == context
