@@ -27,6 +27,7 @@ delegates to upstream so we track future vLLM changes for free.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterable
+from contextlib import nullcontext
 from functools import cached_property
 from typing import Any
 
@@ -192,6 +193,14 @@ class PrimeRlServingTokens(ServingTokens):
 
         lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
         model_name = self.models.model_name(lora_request)
+        gate = getattr(self, "request_consistency", None)
+        if gate is not None:
+            from prime_rl.inference.request_consistency import validate_token_request
+
+            try:
+                validate_token_request(request, lora_request)
+            except ValueError as error:
+                return self.create_error_response(str(error))
 
         request_id = f"generate-tokens-{self._base_request_id(raw_request, request.request_id)}"
         request_metadata = RequestResponseMetadata(request_id=request_id)
@@ -283,38 +292,49 @@ class PrimeRlServingTokens(ServingTokens):
         parity_journal = await sampler_begin(self.engine_client, request, raw_request, sampling_params, lora_request)
 
         try:
-            observation_context = await request_started(self.engine_client, request, request_id, lora_request)
-            result_generator = self.engine_client.generate(
-                engine_input,
-                sampling_params,
-                request_id,
-                lora_request=lora_request,
-                trace_headers=trace_headers,
-                priority=request.priority,
-                data_parallel_rank=self._get_data_parallel_rank(raw_request),
-            )
+            async with gate.request() if gate is not None else nullcontext(None) as lease:
+                consistency = None if gate is None else {
+                    "weight_update_consistency": "request_drain",
+                    "consistency_generation": gate.status()["current_generation"],
+                    "consistency_engine_id": self.consistency_engine_id,
+                }
+                observation_context = await request_started(
+                    self.engine_client, request, request_id, lora_request, consistency=consistency
+                )
+                result_generator = self.engine_client.generate(
+                    engine_input,
+                    sampling_params,
+                    request_id,
+                    lora_request=lora_request,
+                    trace_headers=trace_headers,
+                    priority=request.priority,
+                    data_parallel_rank=self._get_data_parallel_rank(raw_request),
+                )
 
-            if request.stream:
-                # Streaming path: defer to upstream — prime-RL's renderer client
-                # only consumes the full response, so adding routed_experts to the
-                # streaming choice schema is unnecessary churn.
-                return self.serve_tokens_stream_generator(
+                if request.stream:
+                    # Streaming path: defer to upstream — prime-RL's renderer client
+                    # only consumes the full response, so adding routed_experts to the
+                    # streaming choice schema is unnecessary churn.
+                    return self.serve_tokens_stream_generator(
+                        request,
+                        result_generator,
+                        request_id,
+                        model_name,
+                        request_metadata,
+                    )
+
+                if lease is not None:
+                    lease.mark_submitted()
+                return await self.serve_tokens_full_generator(
                     request,
                     result_generator,
                     request_id,
                     model_name,
                     request_metadata,
+                    parity_journal=parity_journal,
+                    observation_context=observation_context,
+                    request_lease=lease,
                 )
-
-            return await self.serve_tokens_full_generator(
-                request,
-                result_generator,
-                request_id,
-                model_name,
-                request_metadata,
-                parity_journal=parity_journal,
-                observation_context=observation_context,
-            )
         except BaseException as error:
             if parity_journal is not None:
                 parity_journal.fail(error)
@@ -333,6 +353,7 @@ class PrimeRlServingTokens(ServingTokens):
         request_metadata: RequestResponseMetadata,
         parity_journal=None,
         observation_context=None,
+        request_lease=None,
     ) -> ErrorResponse | GenerateResponse:
         # Capture routed_experts as vLLM streams request outputs, then post-process
         # the final response into our GenerateResponse subclass so the encoded
@@ -356,6 +377,10 @@ class PrimeRlServingTokens(ServingTokens):
         response = await super().serve_tokens_full_generator(
             request, result_generator, request_id, model_name, request_metadata
         )
+
+        if (request_lease is not None and final_capture.final_res is not None
+                and final_capture.final_res.finished is True):
+            request_lease.mark_terminal()
 
         if not isinstance(response, GenerateResponse):
             if parity_journal is not None:

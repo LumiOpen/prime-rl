@@ -166,3 +166,76 @@ For expert mismatch investigation—not normal training—an opt-in fixed-forwar
 The driver remains separate from ordinary parity capture. Start with the [request example](../examples/diagnostics/matched-attention-request.json), replacing its paths, source commit, plan hash, seed and allocated device IDs with those of a fresh enriched-observer parity capture. Clear `PRIME_RL_PARITY_PLAN`, `PRIME_RL_PARITY_OUTPUT`, and `PRIME_RL_PARITY_PHASE`, then run `prime_rl.utils.matched_attention_driver` (`prepare`, `run`, or `collect`; `trainer`/`sampler` are internal child modes) with a new output directory. Historical captures lack execution-context and decoder-layer-one fields, blocking attribution; leave them untouched.
 
 CPU tests exercise the diagnostic contracts; native GPU dispatch remains unvalidated. `controls_stable` confirms repeatability only, `original_pipeline_interpretation_qualified` gates original-path attribution, and TensorWave full-model gates remain failed—none of this qualifies optimizers or ordinary RL.
+
+## Request-Consistent Filesystem Reloads
+
+Use this opt-in mode when a diagnostic requires each complete generation request
+to use one physical weight generation:
+
+```toml
+[inference]
+weight_update_consistency = "request_drain"
+request_drain_timeout_s = 300
+```
+
+The RL entrypoint derives the orchestrator client protocol from this one setting
+and selects filesystem broadcast when none is specified. Conflicting client or
+broadcast settings fail validation. For separately launched components, explicitly
+set the same mode on the server and `model.client.weight_update_consistency` in
+the orchestrator. The client checks server mode and engine lifetime before use.
+
+Requests remain concurrent. A reload closes admission, lets admitted requests
+finish while the engine continues running, pauses the empty engine, loads the
+checkpoint, validates every worker's completion, clears the prefix cache with an
+acknowledgment, and resumes. `GET /consistent/status` reports the engine lifetime,
+generation, active operation and any terminal failure. The client uses the atomic
+`POST /consistent/reload` protocol; it never falls back to legacy pause/resume.
+
+Initial support is one static inference replica and API frontend, DP1/PP1,
+filesystem full weights from a local checkpoint, and unquantized dense Qwen2,
+Qwen3, Llama, Mistral, Gemma or Gemma2 text models. Token generation must be
+nonstreaming. LoRA, speculation, KV transfer/offload, elastic pools, chat
+completion/evaluation and prefill scoring are rejected. Use a separate frozen
+endpoint for evaluation. Other generating/admin routes and websocket requests
+are blocked so they cannot bypass the request gate.
+
+Keep the initial model directory immutable from engine construction onward and
+each broadcast directory immutable for its entire load. Workers compare target
+tensor keys/shapes with the initial checkpoint, hash the source files, synchronize
+their device before acknowledging completion, and recheck the source bytes.
+These receipts identify completed load operations; they are not full
+tensor-equality measurements.
+Every TP worker currently hashes the full shared checkpoint around validation
+and loading, and the client hashes it too. This favors diagnostic verification
+over reload throughput; its filesystem cost has not been measured. Preserve the
+byte checks until any optimization is separately measured and reviewed.
+
+If an admitted request exits without terminal engine output, or a load/cache
+reset fails, the server closes admission permanently. Restart the **full engine**
+from a known complete checkpoint with a new run identity; restarting only the API
+frontend is rejected by worker ownership checks. A drain timeout before any engine
+mutation returns `not_started`; the client fails that attempt without changing its
+mode or replaying an ambiguous mutation.
+Choose environment/request deadlines that allow generation and the measured drain
+and reload time. Ordinary rollout cancellation, timeout or shutdown can therefore
+stop this diagnostic. The client reconciles a lost POST response in a separate
+bounded read-only window, including a request not yet registered by the server;
+it retains the engine/reload identity and never resends that mutation.
+
+This mode adds drain-tail latency and changes batching, RNG scheduling and rollout
+trajectories. The asynchronous default remains available. The mode appears in
+resolved configs, request observation receipts and reload receipts. Per-request
+consistency does not imply multi-turn consistency, numerical parity, successful
+training or release eligibility. Preserve the independent numerical guards and
+qualification evidence. CPU tests cover the native protocol with simulated
+engines; physical GPU/cache behavior still needs validation in a separately
+authorized GPU diagnostic. That diagnostic supplies the runtime evidence.
+The runtime requires retained observation journals with
+`PRIME_RL_OBSERVATION_DIR`, a fresh UUID in `PRIME_RL_OBSERVATION_ID`, and
+`PRIME_RL_OBSERVATION_REQUIRED=1`. Config authoring and dry-run preparation remain
+independent of those runtime variables. The final observer audit verifies the
+initial engine binding, every physical load and cache acknowledgment, and every
+started/completed request. Finish admitted requests before this final audit;
+an actively generating prefix is not closed evidence. Keep the separate live
+generation-crossing guard active during sampling. Never drop unfinished or failed
+observations to make the final audit pass.

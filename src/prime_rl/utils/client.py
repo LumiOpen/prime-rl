@@ -139,6 +139,16 @@ class StaticInferencePool:
         )
         self._eval_clients = setup_clients(client_config, client_type=eval_client_type)
         self._admin_clients = setup_admin_clients(client_config)
+        self._consistency = None
+        if client_config.weight_update_consistency == "request_drain":
+            client_config.validate_request_consistency()
+            from prime_rl.utils.request_consistency_client import RequestConsistencyClient
+
+            if (client_config.is_elastic or client_config.router_url or client_config.dp_rank_count != 1
+                    or len(client_config.base_url) != 1 or len(self._admin_clients) != 1
+                    or train_client_type != "renderer"):
+                raise ValueError("request_drain requires one static token-generation client and one admin endpoint")
+            self._consistency = RequestConsistencyClient(self._admin_clients[0])
         self._skip_model_check = client_config.skip_model_check
         self._wait_for_ready_timeout = client_config.wait_for_ready_timeout
         self._eval_cycle = cycle(self._eval_clients)
@@ -161,6 +171,8 @@ class StaticInferencePool:
         return self._eval_clients
 
     async def get_eval_client(self) -> vf.ClientConfig:
+        if self._consistency is not None:
+            raise ValueError("request_drain does not serve chat evaluation; use a separate frozen endpoint")
         return next(self._eval_cycle)
 
     async def select_train_client(self, load: Mapping[ClientIdentity, int]) -> vf.ClientConfig:
@@ -173,13 +185,22 @@ class StaticInferencePool:
             self._admin_clients, timeout=timeout if timeout is not None else self._wait_for_ready_timeout
         )
         await maybe_check_has_model(self._admin_clients, model_name, skip_model_check=self._skip_model_check)
+        if self._consistency is not None:
+            await self._consistency.initialize()
 
     async def update_weights(self, weight_dir: Path | None, lora_name: str | None = None, step: int = 0) -> None:
+        if self._consistency is not None:
+            if weight_dir is None or lora_name is not None:
+                raise ValueError("request_drain requires a complete filesystem checkpoint without LoRA")
+            await self._consistency.reload(weight_dir, step)
+            return
         await update_weights(self._admin_clients, weight_dir, lora_name=lora_name, step=step)
 
     async def score(self, token_ids: list[int]) -> list[float]:
         """Prefill-score ``token_ids`` under this pool's model (one logprob per
         token, 0.0 for the leading token). Delegates to the shared scorer."""
+        if self._consistency is not None:
+            raise ValueError("request_drain does not serve prefill scoring; use a separate frozen endpoint")
         return await self._scorer.score(self.train_clients, self.model_name, token_ids)
 
     async def stop(self) -> None:
@@ -196,6 +217,8 @@ async def setup_inference_pool(
 ) -> InferencePool:
     """Create an inference pool from config (static or elastic)."""
     if client_config.is_elastic:
+        if client_config.weight_update_consistency == "request_drain":
+            raise ValueError("request_drain does not support elastic inference pools")
         from prime_rl.utils.elastic import ElasticInferencePool
 
         return await ElasticInferencePool.from_config(
@@ -348,8 +371,8 @@ def _is_retryable_admin_error(exception: BaseException) -> bool:
 # Per-attempt read timeout for admin ops, overridable per call. The admin
 # AsyncClient uses `timeout=None`, so without this a stuck server would hang the
 # weight update forever: the read timeout converts a hang into a TimeoutException
-# that tenacity retries. Sized for `/pause`, which drains in-flight requests
-# (mode="keep") and so can legitimately take a while.
+# that tenacity retries. `/pause` freezes requests using mode="keep";
+# it waits for in-flight engine work, not whole-request completion.
 ADMIN_TIMEOUT_S = 300.0
 # `/update_weights` runs a collective NCCL receive across all DP workers, which
 # can take longer than the other admin ops.
@@ -377,7 +400,7 @@ async def _admin_post(client: AsyncClient, path: str, *, timeout_s: float = ADMI
 
 
 async def _pause_engines(admin_clients: list[AsyncClient], *, step: int) -> None:
-    """Pause all inference engines, waiting for in-flight requests to drain."""
+    """Freeze inference requests while in-flight engine work settles."""
     logger = get_logger()
     logger.info(f"Updating policy in-flight to v{step}")
     await asyncio.gather(
@@ -405,7 +428,7 @@ async def update_weights(
 ) -> None:
     """Update weights on static inference servers.
 
-    Pauses all engines first to drain in-flight requests, then performs the
+    Freezes requests on all engines, then performs the
     weight update, then resumes. This ensures all DP workers are idle and can
     participate in the collective weight transfer.
 

@@ -34,6 +34,26 @@ class FileSystemWeightUpdateWorker(Worker):
         """No-op RPC used by the API server liveness endpoint."""
         return None
 
+    def request_consistency_state(self) -> dict:
+        from prime_rl.inference.request_consistency import worker_consistency_state
+
+        return worker_consistency_state(self)
+
+    def request_consistency_synchronize(self) -> None:
+        import torch
+
+        torch.cuda.synchronize(self.device)
+
+    def request_consistency_bind(self, owner: str) -> dict:
+        from prime_rl.inference.request_consistency import bind_worker
+
+        return bind_worker(self, owner)
+
+    def request_consistent_update_weights(self, payload: dict, owner: str) -> dict:
+        from prime_rl.inference.request_consistency import reload_worker
+
+        return reload_worker(self, payload, owner)
+
     def update_weights_from_path(
         self, weight_path: str, capture_phase: str | None = None, load_nonce: str | None = None
     ) -> dict | None:

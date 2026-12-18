@@ -76,6 +76,19 @@ uv run sft @ examples/basic/reverse-text/sft.toml --dry-run
 
 ## `inference` — vLLM server
 
+For a filesystem diagnostic that requires one physical weight generation per
+request, set `inference.weight_update_consistency = "request_drain"` in the RL
+config. The combined config derives the client protocol and rejects conflicting
+settings. Read the [request-consistent reload contract](../../../docs/advanced.md#request-consistent-filesystem-reloads)
+before using it: support is deliberately restricted, cancellation without terminal
+output requires a fresh full engine, and passing this protocol does not establish
+numerical parity. Do not repair a failed attempt by relaxing its generation guard
+or changing dtypes. Preserve failed evidence and start a new engine/run identity.
+The runtime requires a writable `PRIME_RL_OBSERVATION_DIR`, fresh UUID
+`PRIME_RL_OBSERVATION_ID`, and `PRIME_RL_OBSERVATION_REQUIRED=1`; config authoring
+does not. Finish admitted requests before the strict final observer audit. Its
+closed-evidence checks must not replace the separate live crossing guard.
+
 OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly.
 
 ```bash

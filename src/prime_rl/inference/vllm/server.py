@@ -3,7 +3,7 @@ from argparse import Namespace
 from typing import Any
 
 import uvloop
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import State
 from vllm.engine.protocol import EngineClient
@@ -15,7 +15,7 @@ from vllm.entrypoints.serve.lora.protocol import LoadLoRAAdapterRequest
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.inference import InferenceConfig, validate_request_drain_args
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.parity_capture import digest, reload_sampler, require, settings
 
@@ -56,6 +56,36 @@ logger = init_logger("vllm.entrypoints.openai.api_server")
 
 # Create our own router for custom endpoints
 router = APIRouter()
+
+
+@router.get("/consistent/status")
+async def consistency_status(request: Request, reload_id: str | None = None):
+    gate = getattr(request.app.state, "request_consistency", None)
+    if gate is None:
+        return {"mode": "async"}
+    return {**gate.status(reload_id), "engine_id": request.app.state.consistency_engine_id}
+
+
+@router.post("/consistent/reload")
+async def consistent_reload(request: Request):
+    from prime_rl.utils.request_consistency import ConsistencyPoisoned, InvalidReload, ReloadConflict, ReloadRequest
+
+    gate = getattr(request.app.state, "request_consistency", None)
+    if gate is None:
+        raise HTTPException(409, "Server is not configured for request_drain")
+    data = await request.json()
+    if not isinstance(data, dict) or data.pop("engine_id", None) != request.app.state.consistency_engine_id:
+        raise HTTPException(409, "Reload targets a different engine lifetime")
+    try:
+        result = await gate.reload(ReloadRequest(**data))
+        return {**result, "mode": "request_drain", "state": gate.status()["state"],
+                "engine_id": request.app.state.consistency_engine_id}
+    except (InvalidReload, TypeError) as error:
+        raise HTTPException(422, str(error)) from error
+    except ReloadConflict as error:
+        raise HTTPException(409, str(error)) from error
+    except ConsistencyPoisoned as error:
+        raise HTTPException(503, str(error)) from error
 
 
 def engine_client(request: Request) -> EngineClient:
@@ -183,6 +213,19 @@ async def custom_init_app_state(
     await init_app_state(engine_client, state, args, supported_tasks)
 
     state.liveness_timeout_seconds = args.liveness_timeout_seconds
+    if getattr(args, "weight_update_consistency", "async") == "request_drain":
+        import uuid
+
+        from prime_rl.inference.request_consistency import VllmReloadPort
+        from prime_rl.utils.request_consistency import RequestConsistency
+
+        if settings() is not None:
+            raise ValueError("request_drain cannot share an engine with isolated parity capture")
+        state.consistency_engine_id = str(uuid.uuid4())
+        port = VllmReloadPort(engine_client, state.consistency_engine_id)
+        await port.initialize()
+        state.request_consistency = RequestConsistency(port, args.request_drain_timeout_s)
+        logger.info("Request-consistent inference engine initialized: %s", state.consistency_engine_id)
 
     # Swap in our ServingTokens subclass for /inference/v1/generate so the
     # X-data-parallel-rank header and routed_experts response field — both
@@ -193,6 +236,8 @@ async def custom_init_app_state(
         upstream = state.serving_tokens
         prime_serving = object.__new__(PrimeRlServingTokens)
         prime_serving.__dict__.update(upstream.__dict__)
+        prime_serving.request_consistency = getattr(state, "request_consistency", None)
+        prime_serving.consistency_engine_id = getattr(state, "consistency_engine_id", None)
         state.serving_tokens = prime_serving
 
 
@@ -208,6 +253,10 @@ def custom_build_app(args: Namespace, supported_tasks: tuple, model_config=None)
     """
     app = _original_build_app(args, supported_tasks, model_config)
     app.include_router(router)
+    if getattr(args, "weight_update_consistency", "async") == "request_drain":
+        from prime_rl.inference.request_consistency import RequestConsistencyRoutes
+
+        app.add_middleware(RequestConsistencyRoutes)
     return app
 
 
@@ -247,6 +296,10 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
     args = parser.parse_args(args=[], namespace=namespace)
     assert args is not None
     validate_parsed_serve_args(args)
+    if config.weight_update_consistency == "request_drain":
+        validate_request_drain_args(args)
+    elif getattr(args, "weight_update_consistency", "async") != "async":
+        raise ValueError("Select request_drain in native configuration, not vllm_extra")
 
     # Set the worker extension class based on the broadcast backend
     args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]

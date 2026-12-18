@@ -120,6 +120,9 @@ class ElasticConfig(BaseConfig):
 
 
 class ClientConfig(BaseConfig):
+    weight_update_consistency: Literal["async", "request_drain"] | None = None
+    """Derived from inference.weight_update_consistency by RLConfig. Set explicitly for a separately launched request-consistent server."""
+
     wait_for_ready_timeout: int = 1800
     """Seconds to wait at startup for the inference pool to become ready. Applies to both the static health check and elastic DNS-based discovery."""
 
@@ -157,6 +160,17 @@ class ClientConfig(BaseConfig):
     def is_elastic(self) -> bool:
         """Check if elastic mode is enabled."""
         return self.elastic is not None
+
+    def validate_request_consistency(self) -> None:
+        if self.weight_update_consistency != "request_drain":
+            return
+        if (self.is_elastic or self.router_url or self.dp_rank_count != 1 or len(self.base_url) != 1
+                or (self.admin_base_url is not None and len(self.admin_base_url) != 1)):
+            raise ValueError("request_drain requires one direct static inference endpoint")
+        if self.admin_base_url is not None:
+            normalize = lambda url: url.rstrip("/").removesuffix("/v1")
+            if normalize(self.admin_base_url[0]) != normalize(self.base_url[0]):
+                raise ValueError("request_drain generation and admin URLs must address the same direct endpoint")
 
 
 class LogConfig(BaseConfig):

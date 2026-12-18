@@ -398,6 +398,12 @@ class InferenceConfig(BaseConfig):
 
     weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
 
+    weight_update_consistency: Literal["async", "request_drain"] = "async"
+    """Keep asynchronous reloads, or drain complete requests before an atomic filesystem reload. Request draining changes scheduling; it does not establish numerical parity."""
+
+    request_drain_timeout_s: float = Field(300.0, gt=0)
+    """Maximum time to drain admitted requests before a request-consistent reload."""
+
     kv_cache_offload: KVCacheOffloadConfig | None = None
     """KV cache offload for inference workers, as composable CPU/disk tiers. Discriminated on ``type``: ``native`` (vLLM ``OffloadingConnector``/``TieringOffloadingSpec``, self-contained) or ``mooncake`` (per-node Mooncake distributed store). Disaggregated P/D combines the chosen connector with NIXL through ``MultiConnector``."""
 
@@ -576,6 +582,19 @@ class InferenceConfig(BaseConfig):
             "kv_connector_extra_config": {"connectors": connectors},
         }
 
+    @model_validator(mode="after")
+    def validate_request_consistency(self):
+        if self.weight_update_consistency != "request_drain":
+            return self
+        if (self.weight_broadcast.type != "filesystem" or self.parallel.dp != 1
+                or self.api_server_count != 1 or self.data_parallel_size_local not in (None, 1)
+                or self.deployment.type != "single_node" or self.enable_lora or self.quantization
+                or self.enable_expert_parallel or self.enable_eplb or self.enable_dbo
+                or self.use_pd_kv_transfer or self.kv_cache_offload):
+            raise ValueError("request_drain requires one API/replica, DP1, filesystem full weights, unquantized dense text, without LoRA or KV transfer")
+        validate_request_drain_args(self.to_vllm(), self.vllm_extra)
+        return self
+
     def to_vllm(self) -> Namespace:
         """Convert InferenceConfig to vLLM-compatible Namespace."""
         namespace = Namespace()
@@ -611,6 +630,8 @@ class InferenceConfig(BaseConfig):
             "enable_eplb": "enable_eplb",
             "enable_dbo": "enable_dbo",
             "seed": "seed",
+            "weight_update_consistency": "weight_update_consistency",
+            "request_drain_timeout_s": "request_drain_timeout_s",
         }
 
         for config_key, vllm_key in to_vllm.items():
@@ -671,3 +692,21 @@ class InferenceConfig(BaseConfig):
                 delattr(namespace, "rope_scaling")
 
         return namespace
+
+
+def validate_request_drain_args(namespace: Namespace, overrides: dict | None = None) -> None:
+    """Validate final engine arguments as well as the authored native configuration."""
+    values = {**vars(namespace), **(overrides or {})}
+    for field, expected in (("data_parallel_size", 1), ("pipeline_parallel_size", 1), ("api_server_count", 1)):
+        if values.get(field, expected) != expected:
+            raise ValueError(f"request_drain requires {field}={expected}")
+    if values.get("data_parallel_size_local") not in (None, 1):
+        raise ValueError("request_drain requires a single local replica")
+    forbidden = ("headless", "enable_lora", "quantization", "speculative_config", "kv_transfer_config",
+                 "enable_expert_parallel", "enable_eplb", "enable_dbo", "enable_return_routed_experts",
+                 "enable_sleep_mode", "enable_prompt_embeds", "enable_mm_embeds")
+    for field in forbidden:
+        if values.get(field):
+            raise ValueError(f"request_drain does not support {field}")
+    if values.get("weight_update_consistency", "request_drain") != "request_drain":
+        raise ValueError("vLLM overrides cannot change native weight_update_consistency")
