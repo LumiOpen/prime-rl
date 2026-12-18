@@ -211,7 +211,7 @@ def test_hidden_observer_is_disabled_by_default():
 
 
 def test_native_qwen3_bf16_hooks_preserve_logits_gradients_and_rng(tmp_path):
-    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from transformers import AutoModelForCausalLM, Qwen3Config
 
     torch.manual_seed(1256)
     config = Qwen3Config(
@@ -228,7 +228,9 @@ def test_native_qwen3_bf16_hooks_preserve_logits_gradients_and_rng(tmp_path):
         rope_parameters={"rope_type": "default", "rope_theta": 20000000},
     )
     config._attn_implementation = "eager"
-    model = Qwen3ForCausalLM(config).to(dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    expected_inv_freq = 1.0 / (20000000 ** (torch.arange(0, 16, 2, dtype=torch.float32) / 16))
+    assert torch.equal(model.model.rotary_emb.inv_freq, expected_inv_freq)
     ids = torch.tensor([[1, 4, 9, 252, 6, 7, 256, 124]])
     positions = torch.arange(ids.shape[1]).unsqueeze(0) + 1090
     baseline = model(ids, position_ids=positions).logits

@@ -143,6 +143,26 @@ def test_invalid_request_fails_before_writing(request_data, tmp_path, change):
     assert not (tmp_path / "out").exists()
 
 
+def test_hidden_observer_request_is_propagated_without_changing_science(request_data, tmp_path):
+    request = copy.deepcopy(request_data)
+    request["capture_hidden_vectors"] = True
+    plan = smoke.prepare(request, tmp_path / "observed")
+    assert plan["capture_hidden_vectors"] is True
+    assert all(
+        phase["tolerance"] == request["tolerances"]["rollout" if key == "rollout" else "fixed"]
+        for key, phase in plan["phases"].items()
+    )
+
+
+@pytest.mark.parametrize("value", [None, 1, "true"])
+def test_hidden_observer_request_requires_boolean_before_writes(request_data, tmp_path, value):
+    request = copy.deepcopy(request_data)
+    request["capture_hidden_vectors"] = value
+    with pytest.raises(ValueError, match="must be boolean"):
+        smoke.prepare(request, tmp_path / "invalid-hidden")
+    assert not (tmp_path / "invalid-hidden").exists()
+
+
 @pytest.mark.parametrize("change", ["short", "duplicate", "count", "budget", "empty_continuation"])
 def test_probe_coverage_and_single_sequence_packing(request_data, change):
     cases = request_data["cases"]

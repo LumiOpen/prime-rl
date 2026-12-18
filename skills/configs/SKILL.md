@@ -121,7 +121,7 @@ Token-chunk intermediates and backend workspace add to these figures. FP32
 backward GEMMs may substantially slow training; measure peak memory and step
 time on the real model before scaling.
 
-For a bounded parity diagnosis, the parity plan can set
+For a bounded parity diagnosis, the parity request can set
 `"capture_hidden_vectors": true`. The default is false. This requires eager
 sampler execution with compilation mode NONE, an uncompiled trainer, explicit token positions and a model
 with `model.model.norm`. Every observed root forward writes CPU copies of the

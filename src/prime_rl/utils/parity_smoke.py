@@ -258,6 +258,7 @@ def runtime_profiles(provenance, trainer, inference, devices):
 
 
 def validate_request(request):
+    capture.hidden_vectors_enabled(request)
     capture.require(request["profile"] in ("smoke", "verification"), "profile must be smoke or verification")
     capture.require(
         request["schema_version"] == 1 and type(request["simulation"]) is bool,
@@ -353,6 +354,8 @@ def prepare(request, output):
         "chat_template": capture.digest(template),
         "phases": {},
     }
+    if capture.hidden_vectors_enabled(request):
+        plan["capture_hidden_vectors"] = True
     for phase in ("fixed", "reloaded", "rollout"):
         plan["phases"][phase] = {
             "checkpoint": "A" if phase == "fixed" else "B",
