@@ -7,6 +7,12 @@ description: How to launch prime-rl training runs — the `rl`, `sft`, and `infe
 
 All entrypoints run via `uv run <command>` and accept TOML configs via `@ path/to.toml` plus CLI overrides.
 
+For the opt-in fixed-forward attention diagnostic, use the separate
+[`matched_attention_driver` guide](../../../docs/advanced.md#matched-attention-diagnostic-core).
+It consumes a fresh ordinary parity capture with execution context and decoder
+boundaries. Keep its output in a new attempt, clear inherited `PRIME_RL_PARITY_*`
+activation, and retain failed captures. Stable controls do not qualify RL training.
+
 ## Config system at a glance
 
 [`pydantic-config`](https://github.com/PrimeIntellect-ai/pydantic-config) — Pydantic-based TOML + CLI loader. Highlights (see the `configs` skill for full mechanics):

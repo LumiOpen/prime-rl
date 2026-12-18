@@ -378,6 +378,12 @@ def test_native_sampler_attach_reload_disable_and_failure_state(tmp_path, monkey
             kv_transfer_config=None,
         ),
     )
+    with monkeypatch.context() as isolated:
+        isolated.delenv(capture.ENV)
+        assert capture.settings() is None
+        native = capture.validate_worker_runtime(worker, plan, require_eager=True)
+        assert native["compilation_mode"] == 0 and native["tp_size"] == 1
+        assert not hasattr(worker, "_prime_parity_generation")
     for generation in (1, 2):
         journal = capture.Journal(plan, "fixed", "sampler", f"sampler-fixture-{generation}")
         started = journal.begin("load", {"path": str(checkpoint)})

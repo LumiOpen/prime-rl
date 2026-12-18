@@ -1,6 +1,7 @@
 """Opt-in final-norm tensors for parity diagnosis; hooks never replace model values."""
 
 import hashlib
+import inspect
 import json
 from pathlib import Path
 
@@ -24,6 +25,17 @@ def _layout(value):
         "dtype": str(value.dtype),
         "device": str(value.device),
     }
+
+
+def decoder_inputs(module, args, kwargs):
+    target = module
+    while hasattr(target, "_checkpoint_wrapped_module"):
+        target = target._checkpoint_wrapped_module
+    bound = inspect.signature(target.forward).bind_partial(*args, **kwargs).arguments
+    hidden = bound.get("hidden_states", bound.get("x"))
+    if not isinstance(hidden, torch.Tensor):
+        raise ValueError("Decoder boundary requires explicitly named hidden_states or x")
+    return hidden, bound.get("residual")
 
 
 class HiddenObserver:
@@ -60,13 +72,22 @@ class HiddenObserver:
         self.active_context = None
         self.active = None
         self.source_layout = None
+        self.execution_context = None
+        self.requires_grad = None
         self.sequence = 0
-        self.handles = [
-            model.register_forward_pre_hook(self._begin, with_kwargs=True),
-            norm.register_forward_pre_hook(self._before_norm, with_kwargs=True),
-            norm.register_forward_hook(self._after_norm, with_kwargs=True),
-            model.register_forward_hook(self._finish, with_kwargs=True, always_call=True),
-        ]
+        layers = getattr(model.model, "layers", ())
+        self.decoder_layers = {id(layers[i]): i for i in range(min(2, len(layers)))}
+        self.handles = []
+        try:
+            self.handles.append(model.register_forward_pre_hook(self._begin, with_kwargs=True))
+            self.handles.append(norm.register_forward_pre_hook(self._before_norm, with_kwargs=True))
+            self.handles.append(norm.register_forward_hook(self._after_norm, with_kwargs=True))
+            self.handles.append(model.register_forward_hook(self._finish, with_kwargs=True, always_call=True))
+            for index in self.decoder_layers.values():
+                self.handles.append(layers[index].register_forward_pre_hook(self._before_decoder, with_kwargs=True))
+        except BaseException:
+            self.close()
+            raise
 
     def close(self):
         attention = getattr(self, "attention_observer", None)
@@ -108,11 +129,43 @@ class HiddenObserver:
             positions = positions.expand_as(ids).clone().contiguous()
         self.active = {"input_ids": ids, "positions": positions}
         self.source_layout = source_layout
+        self.requires_grad = {"input_ids": False, "positions": False}
+        checkpointing = getattr(module, "is_activation_checkpointing", None)
+        if checkpointing is None:
+            checkpointing = getattr(module, "is_gradient_checkpointing", None)
+        self.execution_context = {
+            "model_training": module.training,
+            "grad_enabled": torch.is_grad_enabled(),
+            "inference_mode": torch.is_inference_mode_enabled(),
+            "hf_gradient_checkpointing": checkpointing,
+            "checkpoint_wrappers": {
+                name: {
+                    "class": type(child).__module__ + "." + type(child).__qualname__,
+                    "implementation": str(getattr(child, "checkpoint_impl", "unknown")),
+                }
+                for name, child in module.named_modules()
+                if hasattr(child, "_checkpoint_wrapped_module")
+            },
+            "decoder_layers_observed": list(self.decoder_layers.values()),
+        }
         self.active_context = json.loads(json.dumps(self.context, allow_nan=False))
 
     def _capture(self, name, value):
         self.source_layout[name] = _layout(value)
+        self.requires_grad[name] = value.requires_grad
         self.active[name] = _snapshot(value)
+
+    def _before_decoder(self, module, args, kwargs):
+        if self.active is None:
+            return  # Checkpoint recomputation is outside the original observed forward.
+        index = self.decoder_layers[id(module)]
+        name = f"decoder{index}_input"
+        if name in self.active:
+            raise ValueError("Decoder boundary was called twice in one observed forward")
+        hidden, residual = decoder_inputs(module, args, kwargs)
+        self._capture(name, hidden)
+        if residual is not None:
+            self._capture(f"decoder{index}_residual", residual)
 
     def _before_norm(self, module, args, kwargs):
         if self.active is None or "norm_input" in self.active:
@@ -135,6 +188,8 @@ class HiddenObserver:
         tensors, self.active = self.active, None
         context, self.active_context = self.active_context, None
         source_layout, self.source_layout = self.source_layout, None
+        execution_context, self.execution_context = self.execution_context, None
+        requires_grad, self.requires_grad = self.requires_grad, None
         if tensors is None:
             return
         self.sequence += 1
@@ -183,9 +238,12 @@ class HiddenObserver:
             "tensor_sha256": hashlib.sha256(payload).hexdigest(),
             "tensors": {key: {"shape": list(value.shape), "dtype": str(value.dtype)} for key, value in tensors.items()},
             "source_layout": source_layout,
+            "requires_grad": requires_grad,
+            "execution_context": execution_context,
             "row_layout": row_layout,
             "layout_scope": "Original tensor layout before snapshot, position-row broadcast or copied ID/position singleton-batch promotion; serialized tensors are contiguous CPU copies. Layout alone does not identify the executed kernel.",
             "semantics": "Input-token row positions, before next-token shift. Delta, residual, returned residual and normalized output remain separate. A fused norm may normalize a higher-precision sum than its returned residual; no sum or norm is recomputed.",
+            "decoder_boundary_semantics": "decoderN_input is the raw hidden_states/x at decoder-layer entry before its input norm; decoderN_residual is retained separately when explicitly supplied. No addition or normalization is recomputed.",
             "scope": "Diagnostic only; match observed token IDs/positions to a unique retained probe before comparing vectors.",
             "completion_scope": "Model returned and observed rows align; does not certify subsequent hooks, backward, optimizer or step completion.",
         }

@@ -252,7 +252,11 @@ class AttentionObserver:
         require(index not in self.pending, "Nested attention observation")
         value = kwargs.get("hidden_states", args[0] if args else None)
         require(self.hidden.active_context is not None, "Missing native forward-start receipt")
-        self.pending[index] = {"projection_input": _snapshot(value), "projection_input_layout": layout(value)}
+        self.pending[index] = {
+            "projection_input": _snapshot(value),
+            "projection_input_layout": layout(value),
+            "projection_input_requires_grad": value.requires_grad,
+        }
 
     def _base(self, index, original):
         require(
@@ -272,6 +276,7 @@ class AttentionObserver:
             "layer": index,
             "identity": self.hidden.identity,
             "forward_context": self.hidden.active_context,
+            "execution_context": self.hidden.execution_context,
             "hidden_forward_record": f"forward-{self.hidden.sequence + 1:06d}.json",
             "observer_sha256": self.observer_pin,
             "native_attention": source_pin(original),
@@ -312,6 +317,9 @@ class AttentionObserver:
             event["layout"] = {
                 name: layout(tensor) for name, tensor in (("query", query), ("key", key), ("value", value))
             }
+            event["requires_grad"] = {
+                name: tensor.requires_grad for name, tensor in (("query", query), ("key", key), ("value", value))
+            }
             for name, tensor in (("query", query), ("key", key), ("value", value)):
                 tensors[name] = _snapshot(tensor)
             event["module_options"] = {
@@ -337,86 +345,104 @@ class AttentionObserver:
             output = original(module, query, key, value, attention_mask, **kwargs)
             tensors["output"] = _snapshot(output[0])
             event["layout"]["output"] = layout(output[0])
+            event["requires_grad"]["output"] = output[0].requires_grad
             self._write(event, tensors)
             return output
 
         return forward
+
+    def _sampler_operands(self, index, original, layer, query, key, value, kv_cache, attn_metadata, output, kwargs):
+        event, tensors = self._base(index, original)
+        from vllm.v1.attention.backend import AttentionType
+        from vllm.v1.kv_cache_interface import KVQuantMode
+
+        impl = layer.impl
+        require(
+            impl._kv_quant_mode == KVQuantMode.NONE
+            and not impl._is_per_token_head_quant
+            and kv_cache.dtype == query.dtype
+            and impl.kv_cache_dtype in ("auto", "bfloat16", "float16"),
+            "Replay requires unquantized native KV cache",
+        )
+        require(
+            not attn_metadata.use_cascade
+            and impl.alibi_slopes is None
+            and impl.sinks is None
+            and not impl.use_alibi_sqrt
+            and all(value is None for value in kwargs.values())
+            and attn_metadata.mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and attn_metadata.rswa_window is None
+            and impl.chunk_lookback == -1
+            and not getattr(layer, "mm_prefix_clamp_sliding_window", False)
+            and impl.attn_type == AttentionType.DECODER,
+            "Replay excludes altered masks, encoder attention and output quantization",
+        )
+        size = attn_metadata.num_actual_tokens
+        event["requires_grad"] = {
+            name: tensor.requires_grad
+            for name, tensor in (
+                ("query", query),
+                ("key", key),
+                ("value", value),
+                ("kv_cache", kv_cache),
+                ("output", output),
+            )
+        }
+        event["layout"] = {
+            name: layout(tensor)
+            for name, tensor in (
+                ("query", query),
+                ("key", key),
+                ("value", value),
+                ("kv_cache", kv_cache),
+                ("output", output),
+            )
+        }
+        event["kernel_options"] = {
+            "causal": attn_metadata.causal,
+            "scale": impl.scale,
+            "sliding_window": list(impl.sliding_window),
+            "softcap": impl.logits_soft_cap,
+            "cache_dtype": impl.kv_cache_dtype,
+            "use_td": impl.use_td,
+            "max_query_len": attn_metadata.max_query_len,
+            "max_seq_len": attn_metadata.max_seq_len,
+            "num_actual_tokens": size,
+            "seq_threshold_3D": attn_metadata.seq_threshold_3D,
+            "num_par_softmax_segments": attn_metadata.num_par_softmax_segments,
+            "segment_buffers": {
+                name: layout(getattr(attn_metadata, name)) if getattr(attn_metadata, name) is not None else None
+                for name in ("softmax_segm_output", "softmax_segm_max", "softmax_segm_expsum")
+            },
+        }
+        require(type(attn_metadata.causal) is bool, "Per-sequence dynamic causal metadata not supported")
+        for name, tensor in (("query", query[:size]), ("key", key[:size]), ("value", value[:size])):
+            tensors[name] = _snapshot(tensor)
+        for name in ("query_start_loc", "seq_lens", "slot_mapping", "block_table"):
+            tensor = getattr(attn_metadata, name)
+            tensors[name], event["layout"][name] = _snapshot(tensor), layout(tensor)
+        for name in ("k_scale", "v_scale"):
+            tensor = getattr(layer, "_" + name).expand(len(attn_metadata.seq_lens), kv_cache.shape[1])
+            tensors[name], event["layout"][name] = _snapshot(tensor), layout(tensor)
+        compact, remapped, physical = compact_blocks(kv_cache, attn_metadata.block_table, attn_metadata.seq_lens)
+        tensors.update(kv_cache=compact, compact_block_table=remapped)
+        event["original_physical_blocks"] = physical
+        event["cache_copy_scope"] = (
+            "Referenced native blocks after cache update, including unused tail. Original layout/alignment retained; replay must reproduce native output exactly."
+        )
+        validate_sampler_rows(tensors, size)
+        return event, tensors
 
     def _sampler_forward(self, index, original):
         @wraps(original)
         def forward(layer, query, key, value, kv_cache, attn_metadata, output, **kwargs):
             if self.hidden.active is None or attn_metadata is None:
                 return original(layer, query, key, value, kv_cache, attn_metadata, output=output, **kwargs)
-            event, tensors = self._base(index, original)
-            from vllm.v1.attention.backend import AttentionType
-            from vllm.v1.kv_cache_interface import KVQuantMode
-
-            impl = layer.impl
-            require(
-                impl._kv_quant_mode == KVQuantMode.NONE
-                and not impl._is_per_token_head_quant
-                and kv_cache.dtype == query.dtype
-                and impl.kv_cache_dtype in ("auto", "bfloat16", "float16"),
-                "Replay requires unquantized native KV cache",
-            )
-            require(
-                not attn_metadata.use_cascade
-                and impl.alibi_slopes is None
-                and impl.sinks is None
-                and not impl.use_alibi_sqrt
-                and all(value is None for value in kwargs.values())
-                and attn_metadata.mm_prefix_range_tensor is None
-                and attn_metadata.rswa_prefix_lens is None
-                and attn_metadata.rswa_window is None
-                and impl.chunk_lookback == -1
-                and not getattr(layer, "mm_prefix_clamp_sliding_window", False)
-                and impl.attn_type == AttentionType.DECODER,
-                "Replay excludes altered masks, encoder attention and output quantization",
+            event, tensors = self._sampler_operands(
+                index, original, layer, query, key, value, kv_cache, attn_metadata, output, kwargs
             )
             size = attn_metadata.num_actual_tokens
-            event["layout"] = {
-                name: layout(tensor)
-                for name, tensor in (
-                    ("query", query),
-                    ("key", key),
-                    ("value", value),
-                    ("kv_cache", kv_cache),
-                    ("output", output),
-                )
-            }
-            event["kernel_options"] = {
-                "causal": attn_metadata.causal,
-                "scale": impl.scale,
-                "sliding_window": list(impl.sliding_window),
-                "softcap": impl.logits_soft_cap,
-                "cache_dtype": impl.kv_cache_dtype,
-                "use_td": impl.use_td,
-                "max_query_len": attn_metadata.max_query_len,
-                "max_seq_len": attn_metadata.max_seq_len,
-                "num_actual_tokens": size,
-                "seq_threshold_3D": attn_metadata.seq_threshold_3D,
-                "num_par_softmax_segments": attn_metadata.num_par_softmax_segments,
-                "segment_buffers": {
-                    name: layout(getattr(attn_metadata, name)) if getattr(attn_metadata, name) is not None else None
-                    for name in ("softmax_segm_output", "softmax_segm_max", "softmax_segm_expsum")
-                },
-            }
-            require(type(attn_metadata.causal) is bool, "Per-sequence dynamic causal metadata not supported")
-            for name, tensor in (("query", query[:size]), ("key", key[:size]), ("value", value[:size])):
-                tensors[name] = _snapshot(tensor)
-            for name in ("query_start_loc", "seq_lens", "slot_mapping", "block_table"):
-                tensor = getattr(attn_metadata, name)
-                tensors[name], event["layout"][name] = _snapshot(tensor), layout(tensor)
-            for name in ("k_scale", "v_scale"):
-                tensor = getattr(layer, "_" + name).expand(len(attn_metadata.seq_lens), kv_cache.shape[1])
-                tensors[name], event["layout"][name] = _snapshot(tensor), layout(tensor)
-            compact, remapped, physical = compact_blocks(kv_cache, attn_metadata.block_table, attn_metadata.seq_lens)
-            tensors.update(kv_cache=compact, compact_block_table=remapped)
-            event["original_physical_blocks"] = physical
-            event["cache_copy_scope"] = (
-                "Referenced native blocks after cache update, including unused tail. Original layout/alignment retained; replay must reproduce native output exactly."
-            )
-            validate_sampler_rows(tensors, size)
             result = original(layer, query, key, value, kv_cache, attn_metadata, output=output, **kwargs)
             tensors["output"] = _snapshot(output[:size])
             self._write(event, tensors)

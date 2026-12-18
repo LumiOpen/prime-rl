@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "prime_rl_matched_attention_request",
+  "session": "2026-12-18-attention-control",
+  "original_capture": "/path/to/fresh-ordinary-capture",
+  "original_plan_sha256": "sha256:REPLACE_WITH_PLAN_JSON_SHA256",
+  "original_source": "/path/to/prime-rl",
+  "original_source_revision": "REPLACE_WITH_ORIGINAL_40_CHARACTER_COMMIT",
+  "trainer_config": "/path/to/fresh-ordinary-capture/fixed.trainer.toml",
+  "sampler_config": "/path/to/fresh-ordinary-capture/inference.toml",
+  "devices": {
+    "trainer": [0, 1, 2, 3],
+    "sampler": [4]
+  },
+  "timeout_seconds": 1800,
+  "seed": 42
+}

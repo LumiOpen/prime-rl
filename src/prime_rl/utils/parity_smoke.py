@@ -18,7 +18,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from prime_rl.utils import parity_capture as capture
@@ -484,12 +484,65 @@ def deadline_expired(signum, frame):
 
 @contextmanager
 def blocked_shutdown_signals():
-    """Keep ownership registration and cleanup atomic against handled shutdowns."""
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGALRM})
+    """Defer shutdown until ownership or cleanup is recorded, including with threads.
+
+    Use on the main thread; do not replace handlers inside the protected section.
+    A thread mask alone cannot defer Python handlers for process-directed signals
+    delivered to another, unmasked thread.
+    """
+    pending = []
+    handlers = {}
+
+    def defer(signum, frame):
+        pending.append((signum, frame))
+
     try:
-        yield
+        with ExitStack() as restore:
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
+                handlers[signum] = signal.getsignal(signum)
+                if handlers[signum] != signal.SIG_IGN:
+                    restore.callback(signal.signal, signum, handlers[signum])
+                    signal.signal(signum, defer)
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, set(handlers))
+            # Unmask while deferring handlers still own any pending delivery.
+            restore.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous)
+            yield
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        for signum, frame in pending:
+            handler = handlers[signum]
+            if callable(handler):
+                handler(signum, frame)
+            elif handler == signal.SIG_DFL:
+                os.kill(os.getpid(), signum)
+
+
+def start_owned(name, argv, role, environment, root, processes, receipts):
+    """Register a new process group before shutdown handlers can run.
+
+    Keep its leader unreaped with ``wait_owned`` until ``stop`` cleans the group.
+    """
+    log = (Path(root) / (name + ".log")).open("xb")
+    command = [
+        sys.executable,
+        "-c",
+        "import os,signal,sys; signal.pthread_sigmask(signal.SIG_SETMASK, []); os.execv(sys.argv[1],sys.argv[1:])",
+        *argv,
+    ]
+    with blocked_shutdown_signals():
+        try:
+            process = subprocess.Popen(
+                command,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            processes.append(process)
+            receipts.append({"name": name, "argv": argv, "pid": process.pid, "role": role, "returncode": None})
+        finally:
+            log.close()
+    return process
 
 
 def run(request, root, plan):
@@ -508,29 +561,15 @@ def run(request, root, plan):
     processes, receipts, cleanup_errors = [], [], []
 
     def launch(name, argv, role, extra):
-        log = (root / (name + ".log")).open("xb")
-        # The child inherits our brief signal mask; clear it before native exec.
-        command = [
-            sys.executable,
-            "-c",
-            "import os,signal,sys; signal.pthread_sigmask(signal.SIG_SETMASK, []); os.execv(sys.argv[1],sys.argv[1:])",
-            *argv,
-        ]
-        with blocked_shutdown_signals():
-            try:
-                process = subprocess.Popen(
-                    command,
-                    env={**devices_environment(request["devices"][role]), **environment, **extra},
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            finally:
-                log.close()
-            processes.append(process)
-            receipts.append({"name": name, "argv": argv, "pid": process.pid, "role": role, "returncode": None})
-        return process
+        return start_owned(
+            name,
+            argv,
+            role,
+            {**devices_environment(request["devices"][role]), **environment, **extra},
+            root,
+            processes,
+            receipts,
+        )
 
     result = {
         "status": "failed",
@@ -633,21 +672,23 @@ def run(request, root, plan):
         result["error"] = {"type": type(error).__name__, "message": str(error)}
         raise
     finally:
-        with blocked_shutdown_signals():
-            signal.setitimer(signal.ITIMER_REAL, 0)
+        try:
+            with blocked_shutdown_signals():
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                for process, receipt in zip(processes, receipts):
+                    try:
+                        stop(process)
+                    except (OSError, subprocess.TimeoutExpired) as error:
+                        receipt["cleanup_error"] = str(error)
+                        cleanup_errors.append(receipt["name"])
+                    receipt["returncode"] = process.returncode
+                    receipt["log_sha256"] = capture.file_digest(root / (receipt["name"] + ".log"))
+                if cleanup_errors:
+                    result["status"] = "cleanup_failed"
+                result["elapsed_seconds"] = time.monotonic() - started
+                write_json(root / "processes.json", result)
+        finally:
             signal.signal(signal.SIGALRM, previous_alarm)
-            for process, receipt in zip(processes, receipts):
-                try:
-                    stop(process)
-                except (OSError, subprocess.TimeoutExpired) as error:
-                    receipt["cleanup_error"] = str(error)
-                    cleanup_errors.append(receipt["name"])
-                receipt["returncode"] = process.returncode
-                receipt["log_sha256"] = capture.file_digest(root / (receipt["name"] + ".log"))
-            if cleanup_errors:
-                result["status"] = "cleanup_failed"
-            result["elapsed_seconds"] = time.monotonic() - started
-            write_json(root / "processes.json", result)
     capture.require(not cleanup_errors, "owned process cleanup failed; inspect processes.json")
     return result
 

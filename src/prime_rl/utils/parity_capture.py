@@ -119,15 +119,8 @@ def worker_invalidate_capture(worker):
     worker._prime_parity_state = None
 
 
-def worker_load_complete(worker, path, before):
-    worker_invalidate_capture(worker)
-    if before is None:
-        return None
-    plan, _ = settings()
-    phase = before["phase"]
-    require(
-        verified_checkpoint(plan, phase, path) == before["checkpoint"], "checkpoint changed during native worker load"
-    )
+def validate_worker_runtime(worker, plan, *, require_eager=False):
+    """Check actual worker settings without selecting a plan from environment."""
     require(type(worker.rank) is int, "worker must expose its actual global rank")
     config = worker.vllm_config
     verify_tokenizer(plan, config.model_config.tokenizer)
@@ -162,6 +155,24 @@ def worker_load_complete(worker, path, before):
         and native["tp_size"] == len(plan["sampler_worker_ranks"]),
         "native sampler runtime differs from reviewed plan",
     )
+    if require_eager:
+        require(native["enforce_eager"], "hidden-vector observation requires the reviewed eager sampler path")
+        mode = getattr(getattr(config, "compilation_config", None), "mode", None)
+        native["compilation_mode"] = getattr(mode, "value", mode)
+        require(native["compilation_mode"] == 0, "hidden-vector observation requires sampler compilation mode NONE")
+    return native
+
+
+def worker_load_complete(worker, path, before):
+    worker_invalidate_capture(worker)
+    if before is None:
+        return None
+    plan, _ = settings()
+    phase = before["phase"]
+    require(
+        verified_checkpoint(plan, phase, path) == before["checkpoint"], "checkpoint changed during native worker load"
+    )
+    native = validate_worker_runtime(worker, plan, require_eager=hidden_vectors_enabled(plan))
     worker._prime_parity_generation = getattr(worker, "_prime_parity_generation", 0) + 1
     result = {
         "kind": "prime_rl_parity_worker_loaded",
@@ -179,10 +190,6 @@ def worker_load_complete(worker, path, before):
     }
     observer = None
     if hidden_vectors_enabled(plan):
-        require(native["enforce_eager"], "hidden-vector observation requires the reviewed eager sampler path")
-        mode = getattr(getattr(config, "compilation_config", None), "mode", None)
-        native["compilation_mode"] = getattr(mode, "value", mode)
-        require(native["compilation_mode"] == 0, "hidden-vector observation requires sampler compilation mode NONE")
         from prime_rl.utils.hidden_observer import HiddenObserver
 
         model = worker.model_runner.model
@@ -301,13 +308,13 @@ async def sampler_cleanup(engine, journal):
 
 
 class Journal:
-    def __init__(self, plan, phase, role, engine, prior_phase=None):
+    def __init__(self, plan, phase, role, engine, prior_phase=None, *, root=None):
         self.plan, self.phase, self.role, self.engine = plan, phase, role, engine
         self.spec = plan["phases"][phase]
         self.sequence, self.previous, self.ack, self.active = 0, None, None, None
         self.failed = False
         self.lock = threading.Lock()
-        root = Path(os.environ["PRIME_RL_PARITY_OUTPUT"])
+        root = Path(os.environ["PRIME_RL_PARITY_OUTPUT"] if root is None else root)
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / f"{phase}.{role}.{engine}.jsonl"
         self.file = self.path.open("x", encoding="utf-8")

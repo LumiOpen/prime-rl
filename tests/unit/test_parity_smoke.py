@@ -415,6 +415,138 @@ def test_actual_owned_process_is_not_reaped_before_cleanup():
     smoke.stop(process)
 
 
+@pytest.mark.parametrize("signum", [smoke.signal.SIGINT, smoke.signal.SIGTERM, smoke.signal.SIGALRM])
+def test_owned_spawn_registers_before_pending_shutdown(tmp_path, monkeypatch, signum):
+    import threading
+
+    processes, receipts = [], []
+    log_streams = []
+    ready, finished = threading.Event(), threading.Event()
+
+    def receiver():
+        smoke.signal.pthread_sigmask(smoke.signal.SIG_UNBLOCK, {signum})
+        ready.set()
+        finished.wait(5)
+
+    thread = threading.Thread(target=receiver)
+    thread.start()
+    assert ready.wait(5)
+
+    class Shutdown(BaseException):
+        pass
+
+    def handler(received, frame):
+        assert received == signum and len(processes) == len(receipts) == 1
+        assert receipts[0]["pid"] == processes[0].pid and log_streams[0].closed
+        raise Shutdown
+
+    def spawn(argv, **kwargs):
+        log_streams.append(kwargs["stdout"])
+        assert signum in smoke.signal.pthread_sigmask(smoke.signal.SIG_BLOCK, [])
+        os.kill(os.getpid(), signum)
+        return NS(pid=12345)
+
+    monkeypatch.setattr(smoke.subprocess, "Popen", spawn)
+    previous = smoke.signal.signal(signum, handler)
+    try:
+        with pytest.raises(Shutdown):
+            smoke.start_owned("worker", ["/unused"], "sampler", {}, tmp_path, processes, receipts)
+    finally:
+        smoke.signal.signal(signum, previous)
+        finished.set()
+        thread.join(5)
+
+
+def test_shutdown_deferral_nests_and_restores_on_exception():
+    signal = smoke.signal
+    seen = []
+    original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    handler = lambda signum, frame: seen.append(signum)
+    original = signal.signal(signal.SIGTERM, handler)
+    try:
+        with pytest.raises(ValueError, match="body failure"):
+            with smoke.blocked_shutdown_signals():
+                with smoke.blocked_shutdown_signals():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                assert not seen
+                raise ValueError("body failure")
+        assert seen == [signal.SIGTERM]
+        assert signal.getsignal(signal.SIGTERM) is handler
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == original_mask
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
+def test_shutdown_deferral_restores_all_handlers_when_replay_raises():
+    signal = smoke.signal
+
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+
+    original = signal.signal(signal.SIGINT, handler)
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
+    original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with smoke.blocked_shutdown_signals():
+                os.kill(os.getpid(), signal.SIGINT)
+        assert {sig: signal.getsignal(sig) for sig in before} == before
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == original_mask
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+@pytest.mark.parametrize("disposition", ["SIG_DFL", "SIG_IGN"])
+def test_shutdown_deferral_preserves_default_and_ignored_signals(tmp_path, disposition):
+    import sys
+
+    marker = tmp_path / "cleanup.txt"
+    script = (
+        "import os,signal,sys; from pathlib import Path; "
+        "from prime_rl.utils.parity_smoke import blocked_shutdown_signals\n"
+        f"signal.signal(signal.SIGTERM, signal.{disposition})\n"
+        "with blocked_shutdown_signals():\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    Path(sys.argv[1]).write_text('cleanup completed')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script, str(marker)], capture_output=True, timeout=10)
+    assert result.returncode == (-smoke.signal.SIGTERM if disposition == "SIG_DFL" else 0), result.stderr
+    assert marker.read_text() == "cleanup completed"
+
+
+def test_owned_child_has_own_group_and_unblocked_signals(tmp_path):
+    import sys
+
+    processes, receipts = [], []
+    script = (
+        "import json,os,signal; print(json.dumps({"
+        "'own_group':os.getpgrp()==os.getpid(),"
+        "'signals':list(signal.pthread_sigmask(signal.SIG_BLOCK, []))}))"
+    )
+    process = smoke.start_owned(
+        "worker", [sys.executable, "-c", script], "sampler", os.environ.copy(), tmp_path, processes, receipts
+    )
+    try:
+        assert smoke.wait_owned(process, 5) == 0 and process.returncode is None
+    finally:
+        smoke.stop(process)
+    assert json.loads((tmp_path / "worker.log").read_text()) == {"own_group": True, "signals": []}
+    assert processes == [process] and receipts[0]["pid"] == process.pid
+
+
+def test_explicit_journal_root_does_not_enable_parity(tmp_path, monkeypatch):
+    monkeypatch.delenv(smoke.capture.ENV, raising=False)
+    monkeypatch.setenv("PRIME_RL_PARITY_OUTPUT", str(tmp_path / "unused"))
+    plan = {"kind": "prime_rl_matched_attention_plan", "simulation": True, "phases": {"fixed": {"policy_version": 0}}}
+    journal = smoke.capture.Journal(plan, "fixed", "sampler", "sampler-0", root=tmp_path / "explicit")
+    try:
+        assert journal.path.parent == tmp_path / "explicit"
+        assert smoke.capture.settings() is None and not (tmp_path / "unused").exists()
+        assert json.loads(journal.path.read_text())["payload"]["plan"] == smoke.capture.digest(plan)
+    finally:
+        journal.file.close()
+
+
 def test_actual_owned_process_timeout_and_signal_status():
     import sys
 
@@ -485,6 +617,45 @@ def test_plan_bound_native_http_endpoints(monkeypatch):
 
     assert asyncio.run(scope["parity_update_weights"](NS(json=correct))) == {"status": "ok"}
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("setting", ["enable_hf_qwen3_rms_norm", "preserve_hf_qwen3_ops"])
+def test_shared_server_argument_translation_preserves_enabled_model_operations(setting):
+    """Exercise argument translation; the installed vLLM parser is a runtime check."""
+    import ast
+    from typing import Any
+
+    source = Path(smoke.__file__).parents[1] / "inference/vllm/server.py"
+    node = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "resolve_server_args"
+    )
+    validated = []
+    parser = NS(parse_args=lambda args, namespace: namespace)
+    scope = {
+        "InferenceConfig": NS,
+        "Any": Any,
+        "FlexibleArgumentParser": lambda **kwargs: parser,
+        "make_arg_parser": lambda value: value,
+        "validate_parsed_serve_args": validated.append,
+        "WORKER_EXTENSION_CLS": {"filesystem": "native.filesystem.Worker"},
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), scope)
+    feature = "hf_qwen3_rms_norm" if setting == "enable_hf_qwen3_rms_norm" else "preserve_hf_qwen3_ops"
+    config = NS(
+        enable_hf_qwen3_rms_norm=setting == "enable_hf_qwen3_rms_norm",
+        preserve_hf_qwen3_ops=setting == "preserve_hf_qwen3_ops",
+        weight_broadcast=NS(type="filesystem"),
+        to_vllm=lambda: NS(additional_config={feature: True}, model="parent"),
+    )
+    resolve = scope["resolve_server_args"]
+    args = resolve(config, {"additional_config": {"retained_option": 7}, "model": "explicit-parent"})
+    assert args.model == "explicit-parent" and args.additional_config == {feature: True, "retained_option": 7}
+    assert args.worker_extension_cls == "native.filesystem.Worker" and validated == [args]
+    with pytest.raises(ValueError, match="cannot disable"):
+        resolve(config, {"additional_config": {feature: False}})
+    assert resolve(config).additional_config == {feature: True}
 
 
 def test_main_and_template_in_tokenizer_config(request_data, tmp_path, monkeypatch):
