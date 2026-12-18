@@ -69,7 +69,7 @@ from prime_rl.orchestrator.utils import (
     trim_process_memory,
 )
 from prime_rl.orchestrator.watcher import WeightWatcher
-from prime_rl.trainer.model import setup_tokenizer
+from prime_rl.trainer.tokenizer import setup_tokenizer
 from prime_rl.transport import TrainingBatch, setup_training_batch_sender
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
 from prime_rl.utils.client import init_nccl_broadcast

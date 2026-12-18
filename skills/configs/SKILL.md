@@ -91,6 +91,11 @@ In TOML, an empty section header (`[ckpt]`) does the same.
 
 ## Trainer LM-head precision
 
+Native tokenizer setup preserves an existing padding token when saving training
+exports. If no padding token exists, it uses the existing EOS token; missing both
+is an error. Explicit chat-template overrides are still honored. Compare exported
+special-token metadata with the identified parent during checkpoint validation.
+
 For a separate eager diagnostic using HF model operations in vLLM, set
 `inference.preserve_hf_qwen3_ops = true`, `inference.model.enforce_eager = true`,
 and `inference.vllm_extra.model_impl = "transformers"`. Keep

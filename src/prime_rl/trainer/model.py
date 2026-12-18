@@ -22,8 +22,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, OffloadPolicy, fully_shard
 from torch.distributed.tensor.parallel import parallelize_module
 from torchtitan.distributed.expert_parallel import ExpertParallel
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GenerationConfig, PretrainedConfig
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig, PretrainedConfig
 from transformers.utils.import_utils import is_flash_attn_3_available
 
 from prime_rl.configs.trainer import (
@@ -32,7 +31,6 @@ from prime_rl.configs.trainer import (
     FP8Config,
     ModelConfig,
     MXFP8Config,
-    TokenizerConfig,
 )
 from prime_rl.trainer.distributed import DeepEPExpertParallel, MXFP8AllToAllExpertParallel
 from prime_rl.trainer.lora import apply_lora_to_model, freeze_all_except_lora_and_specified, strip_lora_from_state_dict
@@ -60,6 +58,7 @@ from prime_rl.trainer.models.layers.moe import LatentMoE, MoE, TokenChoiceTopKRo
 from prime_rl.trainer.models.layers.mxfp8_grouped_gemm import apply_mxfp8_moe_grouped_gemm
 from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
 from prime_rl.trainer.parallel_dims import ParallelDims
+from prime_rl.trainer.tokenizer import setup_tokenizer as setup_tokenizer
 from prime_rl.trainer.weights import (
     load_state_dict,
     load_state_dict_keys,
@@ -730,23 +729,6 @@ def get_model(
         f"LM head dtype wasnt loaded correctly {model.lm_head.weight.dtype} != {dtype}"
     )
     return model
-
-
-def setup_tokenizer(config: TokenizerConfig) -> PreTrainedTokenizer:
-    logger = get_logger()
-    tokenizer = AutoTokenizer.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
-    if config.chat_template is not None:
-        path = Path(config.chat_template)
-        if path.is_file():
-            logger.info(f"Loading custom chat template from file: {path}")
-            tokenizer.chat_template = path.read_text()
-            logger.debug(f"Chat template content:\n{tokenizer.chat_template}")
-        else:
-            logger.info("Using inline custom chat template")
-            tokenizer.chat_template = config.chat_template
-    tokenizer.pad_token_id = tokenizer.eos_token_id
-
-    return tokenizer
 
 
 def setup_processor(config: ModelConfig):
