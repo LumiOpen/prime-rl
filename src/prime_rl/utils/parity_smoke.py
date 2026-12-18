@@ -7,6 +7,7 @@ transport, trainer, and inference server own all framework behavior.
 import argparse
 import asyncio
 import copy
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -124,7 +125,7 @@ def devices_environment(devices):
         selected = [allowed[index] for index in devices]
     else:
         selected = list(map(str, devices))
-    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
         if key in env:
             capture.require(
                 allowed is not None and env[key] == ",".join(map(str, range(len(allowed)))),
@@ -473,6 +474,16 @@ def deadline_expired(signum, frame):
     raise TimeoutError("native smoke execution budget expired")
 
 
+@contextmanager
+def blocked_shutdown_signals():
+    """Keep ownership registration and cleanup atomic against handled shutdowns."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGALRM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def run(request, root, plan):
     require_rocm()
     capture.require(
@@ -490,19 +501,20 @@ def run(request, root, plan):
 
     def launch(name, argv, role, extra):
         log = (root / (name + ".log")).open("xb")
-        try:
-            process = subprocess.Popen(
-                argv,
-                env={**devices_environment(request["devices"][role]), **environment, **extra},
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        finally:
-            log.close()
-        processes.append(process)
-        receipts.append({"name": name, "argv": argv, "pid": process.pid, "role": role, "returncode": None})
+        with blocked_shutdown_signals():
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    env={**devices_environment(request["devices"][role]), **environment, **extra},
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            finally:
+                log.close()
+            processes.append(process)
+            receipts.append({"name": name, "argv": argv, "pid": process.pid, "role": role, "returncode": None})
         return process
 
     result = {
@@ -513,8 +525,8 @@ def run(request, root, plan):
         "cleanup_allowance_seconds_per_live_group": 40,
     }
     previous_alarm = signal.signal(signal.SIGALRM, deadline_expired)
-    signal.setitimer(signal.ITIMER_REAL, request["timeout_seconds"])
     try:
+        signal.setitimer(signal.ITIMER_REAL, request["timeout_seconds"])
         sampler = launch(
             "sampler",
             [sys.executable, "-m", "prime_rl.entrypoints.inference", "@", str(root / "inference.toml")],
@@ -606,20 +618,21 @@ def run(request, root, plan):
         result["error"] = {"type": type(error).__name__, "message": str(error)}
         raise
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous_alarm)
-        for process, receipt in zip(processes, receipts):
-            try:
-                stop(process)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                receipt["cleanup_error"] = str(error)
-                cleanup_errors.append(receipt["name"])
-            receipt["returncode"] = process.returncode
-            receipt["log_sha256"] = capture.file_digest(root / (receipt["name"] + ".log"))
-        if cleanup_errors:
-            result["status"] = "cleanup_failed"
-        result["elapsed_seconds"] = time.monotonic() - started
-        write_json(root / "processes.json", result)
+        with blocked_shutdown_signals():
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_alarm)
+            for process, receipt in zip(processes, receipts):
+                try:
+                    stop(process)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    receipt["cleanup_error"] = str(error)
+                    cleanup_errors.append(receipt["name"])
+                receipt["returncode"] = process.returncode
+                receipt["log_sha256"] = capture.file_digest(root / (receipt["name"] + ".log"))
+            if cleanup_errors:
+                result["status"] = "cleanup_failed"
+            result["elapsed_seconds"] = time.monotonic() - started
+            write_json(root / "processes.json", result)
     capture.require(not cleanup_errors, "owned process cleanup failed; inspect processes.json")
     return result
 
