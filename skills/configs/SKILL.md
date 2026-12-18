@@ -254,6 +254,40 @@ Keep repeated forwards and cache suffixes distinct when joining observations.
 and device before copying. Saved tensors are contiguous CPU values; their layout
 must not be used to infer the original layout or which kernel executed.
 
+
+For attention diagnosis, also set `"capture_attention_layers": [0, 1]` in the
+parity request. Only the fixed phase is observed. The sampler must use TP1 and
+`TRITON_ATTN`; trainer attention must be FA2 with no dropout. Captures under each
+hidden observer's `attention/` directory include projection inputs, actual
+post-QK-normalization/RoPE Q/K/V, pre-output-projection attention output, and
+referenced native cache blocks after their update. One active request is
+supported, including chunked prefill and cached prefixes. Quantized KV, altered
+multimodal masks, sinks and cascade attention are rejected.
+
+Replay a capture inside the same frozen GPU runtime, with the original plan and
+matching native journal:
+
+```bash
+uv run python -m prime_rl.utils.attention_replay observation.json \
+  --plan plan.json --journal journals/fixed.sampler.sampler-0.jsonl \
+  --output fresh-replay.json
+```
+
+Replay must reproduce the original native output exactly before it compares
+FA2 and Triton on identical logical operands in that runtime. This is an explicit
+kernel counterfactual, not the opposite engine's native dispatch or layout.
+Optionally pass `--peer-observation` and `--peer-journal` to record both runtimes
+and compare projection/QKV inputs, including the full consumed cached prefix.
+Differences between runtimes and unjoined prefix provenance stay explicit. Failure is evidence that replay is
+unqualified, not evidence of a kernel defect. Sampler replay retains original
+strides and alignment modulo 256 while compacting referenced cache blocks;
+trainer replay uses its original HF dense/varlen dispatch before an explicitly
+constructed Triton layout. Cross-kernel trainer comparison currently requires
+one complete unpadded sequence. The Python `compare_operands` helper compares
+matched trainer/sampler projection inputs and Q/K/V separately, so differences
+before attention remain visible. These diagnostics do not relax parity limits
+or qualify a model for RL.
+
 ## RL trainer token exports
 
 For rollout debugging, enable trainer-side token export with `trainer.enable_token_export = true` (or `--enable-token-export` when running the trainer entrypoint directly). It writes one JSONL record per exported sequence. Single-run/fallback exports go under `output_dir/token_exports/step_<step>/rank_<rank>.jsonl`; multi-run trainer exports with packer metadata go under the owning run directory, `output_dir/<run_id>/token_exports/step_<run_step>/rank_<rank>.jsonl`. Each record stores aligned per-token arrays for token ids, loss mask, component weight streams (rl/ce/ref_kl), advantages, entropy, mismatch KL, inference/trainer logprobs, importance ratios, probability deltas, and masking diagnostics. It does not decode token text in the trainer.

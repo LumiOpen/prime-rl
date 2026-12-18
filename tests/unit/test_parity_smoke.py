@@ -3,10 +3,10 @@
 import copy
 import json
 import os
-from pathlib import Path
 import subprocess
-from types import SimpleNamespace as NS
 import urllib.error
+from pathlib import Path
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -95,7 +95,9 @@ def prepared(request_data, tmp_path):
 def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
     request, root, plan = prepared
     assert plan["simulation"] is True and len(plan["phases"]["fixed"]["probes"]) == 4
-    assert plan["runtime"]["sampler"]["effective_config"]["native_inference_config"]["output_dir"] == str(root / "sampler")
+    assert plan["runtime"]["sampler"]["effective_config"]["native_inference_config"]["output_dir"] == str(
+        root / "sampler"
+    )
     effective = json.loads((root / "effective-configs.json").read_text())
     for phase, config in effective["trainers"].items():
         assert config["max_steps"] == 1 and config["optim"]["lr"] == 0
@@ -117,7 +119,17 @@ def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
 
 @pytest.mark.parametrize(
     "change",
-    ["overlap", "bad_devices", "bad_schema", "bad_profile", "bad_port", "bad_budget", "missing_review", "nan", "insufficient_cases"],
+    [
+        "overlap",
+        "bad_devices",
+        "bad_schema",
+        "bad_profile",
+        "bad_port",
+        "bad_budget",
+        "missing_review",
+        "nan",
+        "insufficient_cases",
+    ],
 )
 def test_invalid_request_fails_before_writing(request_data, tmp_path, change):
     if change == "overlap":
@@ -143,11 +155,14 @@ def test_invalid_request_fails_before_writing(request_data, tmp_path, change):
     assert not (tmp_path / "out").exists()
 
 
-def test_hidden_observer_request_is_propagated_without_changing_science(request_data, tmp_path):
+@pytest.mark.parametrize("layers", [[], [0, 1]])
+def test_hidden_observer_request_is_propagated_without_changing_science(request_data, tmp_path, layers):
     request = copy.deepcopy(request_data)
     request["capture_hidden_vectors"] = True
+    request["capture_attention_layers"] = layers
     plan = smoke.prepare(request, tmp_path / "observed")
     assert plan["capture_hidden_vectors"] is True
+    assert plan.get("capture_attention_layers", []) == layers
     assert all(
         phase["tolerance"] == request["tolerances"]["rollout" if key == "rollout" else "fixed"]
         for key, phase in plan["phases"].items()
@@ -203,6 +218,7 @@ def test_snapshot_missing_or_mutating_source(tmp_path, monkeypatch):
 
 def test_native_sender_replays_actual_journal_probabilities(prepared):
     import msgspec
+
     from prime_rl.transport import TrainingBatch
 
     request, root, plan = prepared

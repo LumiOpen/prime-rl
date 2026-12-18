@@ -7,11 +7,9 @@ transport, trainer, and inference server own all framework behavior.
 import argparse
 import asyncio
 import copy
-from contextlib import contextmanager
 import json
 import math
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -20,6 +18,8 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
 
 from prime_rl.utils import parity_capture as capture
 
@@ -139,6 +139,7 @@ def devices_environment(devices):
 
 def native_configs(request, root, checkpoints):
     import tomli_w
+
     from prime_rl.configs.inference import InferenceConfig
     from prime_rl.configs.orchestrator import OrchestratorConfig
     from prime_rl.configs.trainer import TrainerConfig
@@ -258,7 +259,7 @@ def runtime_profiles(provenance, trainer, inference, devices):
 
 
 def validate_request(request):
-    capture.hidden_vectors_enabled(request)
+    capture.attention_layers(request)
     capture.require(request["profile"] in ("smoke", "verification"), "profile must be smoke or verification")
     capture.require(
         request["schema_version"] == 1 and type(request["simulation"]) is bool,
@@ -356,6 +357,8 @@ def prepare(request, output):
     }
     if capture.hidden_vectors_enabled(request):
         plan["capture_hidden_vectors"] = True
+    if capture.attention_layers(request):
+        plan["capture_attention_layers"] = capture.attention_layers(request)
     for phase in ("fixed", "reloaded", "rollout"):
         plan["phases"][phase] = {
             "checkpoint": "A" if phase == "fixed" else "B",

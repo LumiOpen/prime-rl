@@ -69,6 +69,10 @@ class HiddenObserver:
         ]
 
     def close(self):
+        attention = getattr(self, "attention_observer", None)
+        if attention is not None:
+            attention.close()
+            self.attention_observer = None
         for handle in self.handles:
             handle.remove()
         self.handles.clear()
@@ -139,8 +143,16 @@ class HiddenObserver:
         row_layout = "unchanged"
         if complete:
             ids_shape = tensors["input_ids"].shape
-            names = [name for name in ("norm_input", "norm_output", "norm_residual", "norm_output_residual") if name in tensors]
-            if self.sampler and len(ids_shape) == 1 and all(tensors[name].shape[:-1] == (1, *ids_shape) for name in names):
+            names = [
+                name
+                for name in ("norm_input", "norm_output", "norm_residual", "norm_output_residual")
+                if name in tensors
+            ]
+            if (
+                self.sampler
+                and len(ids_shape) == 1
+                and all(tensors[name].shape[:-1] == (1, *ids_shape) for name in names)
+            ):
                 # The Transformers backend wraps a flat token stream in one
                 # batch dimension. Preserve norm snapshots and every token row.
                 tensors["input_ids"] = tensors["input_ids"].unsqueeze(0)

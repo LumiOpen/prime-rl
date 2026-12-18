@@ -44,7 +44,7 @@ def settings():
         )
     phase = os.environ["PRIME_RL_PARITY_PHASE"]
     require(phase in plan["phases"], "unknown phase")
-    hidden_vectors_enabled(plan)
+    attention_layers(plan)
     return plan, phase
 
 
@@ -195,6 +195,7 @@ def worker_load_complete(worker, path, before):
             / f"generation-{result['generation']}"
         )
         observer = HiddenObserver(model, directory, result, sampler=True, require_context=True)
+        attach_attention_observer(model, observer, plan, phase, sampler=True)
     worker._prime_hidden_observer = observer
     worker._prime_parity_state = result
     return result
@@ -204,6 +205,32 @@ def hidden_vectors_enabled(plan):
     enabled = plan.get("capture_hidden_vectors", False)
     require(type(enabled) is bool, "capture_hidden_vectors must be boolean")
     return enabled
+
+
+def attention_layers(plan):
+    enabled = hidden_vectors_enabled(plan)
+    layers = plan.get("capture_attention_layers", [])
+    require(
+        isinstance(layers, list)
+        and all(type(i) is int and i in (0, 1) for i in layers)
+        and len(layers) == len(set(layers)),
+        "capture_attention_layers must select distinct layers from [0, 1]",
+    )
+    require(not layers or enabled, "attention observation also requires capture_hidden_vectors")
+    return layers
+
+
+def attach_attention_observer(model, hidden, plan, phase, *, sampler=False):
+    layers = attention_layers(plan)
+    if not layers or phase != "fixed":
+        return
+    from prime_rl.utils.attention_observer import AttentionObserver
+
+    try:
+        hidden.attention_observer = AttentionObserver(model, hidden, layers, sampler=sampler)
+    except Exception:
+        hidden.close()
+        raise
 
 
 def worker_state(worker):
@@ -252,8 +279,10 @@ async def sampler_hidden_context(engine, journal, *, clear=False):
         {"rank": worker["rank"], "generation": worker["generation"], "forward_context": None if clear else context}
         for worker in journal.ack["payload"]["workers"]
     ]
-    require(sorted(observed, key=lambda item: item["rank"]) == sorted(expected, key=lambda item: item["rank"]),
-            "not all sampler workers acknowledged the same hidden context")
+    require(
+        sorted(observed, key=lambda item: item["rank"]) == sorted(expected, key=lambda item: item["rank"]),
+        "not all sampler workers acknowledged the same hidden context",
+    )
     journal.emit("hidden_context_cleared" if clear else "hidden_context_bound", {"workers": observed})
     if clear:
         require(journal._hidden_context is context, "sampler hidden context changed during cleanup")
@@ -646,6 +675,8 @@ def trainer_loaded(journal, config, model):
             },
             require_context=True,
         )
+
+        attach_attention_observer(model, journal._hidden_observer, journal.plan, journal.phase)
 
 
 def trainer_forward_start(journal, step, micro_step, sequence_lengths):
