@@ -311,6 +311,10 @@ class PrimeRlServingTokens(ServingTokens):
             if parity_journal is not None:
                 parity_journal.fail(error)
             raise
+        finally:
+            from prime_rl.utils.parity_capture import sampler_cleanup
+
+            await sampler_cleanup(self.engine_client, parity_journal)
 
     async def serve_tokens_full_generator(  # type: ignore[override]
         self,

@@ -131,6 +131,14 @@ large and synchronously copy from the device, so use this only for focused
 probes. Before comparison, bind captured token IDs and positions to a unique
 retained probe; rows precede the next-token shift. Hook-on/off equivalence must
 be qualified on the actual GPU runtime. Captures alone do not qualify parity.
+The controlled sampler runs one request at a time. Every worker acknowledges the
+same journal forward-start receipt before generation; each capture snapshots that
+context separately from its load identity. Trainer captures bind the receipt,
+step and microstep. A capture without that required context fails immediately.
+Keep repeated forwards and cache suffixes distinct when joining observations.
+`source_layout` records each original tensor's shape, stride, contiguity, dtype
+and device before copying. Saved tensors are contiguous CPU values; their layout
+must not be used to infer the original layout or which kernel executed.
 
 ## RL trainer token exports
 

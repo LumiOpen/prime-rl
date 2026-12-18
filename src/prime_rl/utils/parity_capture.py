@@ -111,12 +111,16 @@ def worker_load_start(path, capture_phase=None, load_nonce=None):
     return {"checkpoint": verified_checkpoint(plan, phase, path), "phase": phase, "load_nonce": load_nonce}
 
 
-def worker_load_complete(worker, path, before):
+def worker_invalidate_capture(worker):
     previous = getattr(worker, "_prime_hidden_observer", None)
     worker._prime_hidden_observer = None
     if previous is not None:
         previous.close()
     worker._prime_parity_state = None
+
+
+def worker_load_complete(worker, path, before):
+    worker_invalidate_capture(worker)
     if before is None:
         return None
     plan, _ = settings()
@@ -190,7 +194,7 @@ def worker_load_complete(worker, path, before):
             / f"sampler-{worker.rank}"
             / f"generation-{result['generation']}"
         )
-        observer = HiddenObserver(model, directory, result, sampler=True)
+        observer = HiddenObserver(model, directory, result, sampler=True, require_context=True)
     worker._prime_hidden_observer = observer
     worker._prime_parity_state = result
     return result
@@ -208,6 +212,62 @@ def worker_state(worker):
         "worker has no acknowledged qualification load",
     )
     return dict(worker._prime_parity_state)
+
+
+def worker_hidden_context(worker, context, clear=False):
+    require(type(clear) is bool, "hidden context clear flag must be boolean")
+    state = worker_state(worker)
+    observer = getattr(worker, "_prime_hidden_observer", None)
+    require(observer is not None, "worker has no hidden observer")
+    require(
+        all(context.get(key) == state[key] for key in ("phase", "checkpoint", "policy_version", "plan")),
+        "hidden context differs from acknowledged load",
+    )
+    if clear:
+        observer.clear_context(context["forward_start_receipt"])
+    else:
+        observer.set_context(context)
+    return {"rank": worker.rank, "generation": state["generation"], "forward_context": observer.context}
+
+
+def forward_observation_context(journal, **details):
+    require(journal.active and journal.active["event"] == "forward_start", "hidden observation needs active forward")
+    return {
+        "forward_start_receipt": journal.active["receipt"],
+        "forward_start_sequence": journal.active["sequence"],
+        "plan": digest(journal.plan),
+        "phase": journal.phase,
+        "checkpoint": journal.ack["payload"]["checkpoint"],
+        "policy_version": journal.spec["policy_version"],
+        **details,
+    }
+
+
+async def sampler_hidden_context(engine, journal, *, clear=False):
+    if not hidden_vectors_enabled(journal.plan):
+        return
+    context = journal._hidden_context
+    observed = await engine.collective_rpc("parity_hidden_context", args=(context, clear))
+    expected = [
+        {"rank": worker["rank"], "generation": worker["generation"], "forward_context": None if clear else context}
+        for worker in journal.ack["payload"]["workers"]
+    ]
+    require(sorted(observed, key=lambda item: item["rank"]) == sorted(expected, key=lambda item: item["rank"]),
+            "not all sampler workers acknowledged the same hidden context")
+    journal.emit("hidden_context_cleared" if clear else "hidden_context_bound", {"workers": observed})
+    if clear:
+        journal._hidden_context = None
+
+
+async def sampler_cleanup(engine, journal):
+    if journal is not None and getattr(journal, "_hidden_context", None) is not None:
+        already_failed = journal.failed
+        try:
+            await sampler_hidden_context(engine, journal, clear=True)
+        except BaseException as error:
+            journal.fail(error)
+            if not already_failed:
+                raise
 
 
 class Journal:
@@ -455,6 +515,14 @@ async def sampler_begin(engine, request, raw_request, params, lora):
         {"case_id": case, "token_ids": request.token_ids, "sampling_params": observed, "mode": journal.spec["mode"]}
     )
     await observe_workers(engine, journal, "worker_state_start")
+    if hidden_vectors_enabled(journal.plan):
+        journal._hidden_context = forward_observation_context(journal, case_id=case, mode=journal.spec["mode"])
+        try:
+            await sampler_hidden_context(engine, journal)
+        except BaseException as error:
+            journal.fail(error)
+            await sampler_cleanup(engine, journal)
+            raise
     return journal
 
 
@@ -575,6 +643,7 @@ def trainer_loaded(journal, config, model):
                 "policy_version": journal.spec["policy_version"],
                 "loaded_receipt": journal.ack["receipt"],
             },
+            require_context=True,
         )
 
 
@@ -582,10 +651,18 @@ def trainer_forward_start(journal, step, micro_step, sequence_lengths):
     if journal is not None:
         require(len(sequence_lengths) == 1, "packed multi-sequence probes unsupported by initial capture")
         journal.start_forward({"step": step, "micro_step": micro_step, "sequence_lengths": sequence_lengths})
+        observer = getattr(journal, "_hidden_observer", None)
+        if observer is not None:
+            observer.set_context(forward_observation_context(journal, step=step, micro_step=micro_step))
 
 
 def trainer_forward_end(journal):
-    return None if journal is None else journal.end_forward()
+    if journal is None:
+        return None
+    observer = getattr(journal, "_hidden_observer", None)
+    if observer is not None:
+        observer.clear_context(journal.active["receipt"])
+    return journal.end_forward()
 
 
 def trainer_optimizer(journal, optimizer):

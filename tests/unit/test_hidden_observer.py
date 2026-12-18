@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from types import SimpleNamespace as NS
@@ -105,6 +106,30 @@ def test_sampler_residual_inputs_are_saved_before_inplace_norm(tmp_path):
     assert torch.equal(tensors["norm_output_residual"], actual * 2)
     assert torch.equal(tensors["positions"], positions)
     assert metadata["tensors"]["norm_input"]["shape"] == [3, 3]
+    observer.close()
+
+
+def test_original_strided_layout_survives_contiguous_cpu_snapshot(tmp_path):
+    model = Sampler()
+    hidden = torch.arange(18, dtype=torch.bfloat16).reshape(3, 6)[:, ::2]
+    residual = torch.full((3, 6), 3, dtype=torch.bfloat16)[:, ::2]
+    model.forward = lambda input_ids, positions: model.model.norm(hidden, residual)[0]
+    observer = HiddenObserver(model, tmp_path / "strided", {}, sampler=True)
+    ids, positions = torch.tensor([4, 7, 9]), torch.tensor([100, 101, 102])
+    model(ids, positions)
+    record, tensors = read_capture(tmp_path / "strided")
+    for name in ("norm_input", "norm_residual", "norm_output", "norm_output_residual"):
+        assert record["source_layout"][name] == {
+            "shape": [3, 3],
+            "stride": [6, 2],
+            "is_contiguous": False,
+            "dtype": "torch.bfloat16",
+            "device": "cpu",
+        }
+        assert tensors[name].is_contiguous()
+    assert record["source_layout"]["input_ids"]["is_contiguous"] is True
+    assert record["source_layout"]["positions"]["stride"] == [1]
+    assert record["source_layout"]["norm_input"]["stride"] != list(tensors["norm_input"].stride())
     observer.close()
 
 
@@ -313,11 +338,18 @@ def test_native_trainer_attach_uses_distinct_rank_journals(tmp_path, monkeypatch
         model = Policy()
         journal = capture.trainer_start(config, NS(rank=rank))
         capture.trainer_loaded(journal, config, model)
+        capture.trainer_forward_start(journal, 1, 0, [2])
+        expected_receipt = journal.active["receipt"]
         model(torch.tensor([[1, 2]]), position_ids=torch.tensor([[0, 1]]))
+        capture.trainer_forward_end(journal)
         path = tmp_path / f"output/hidden/fixed/trainer-{rank}"
         record, _ = read_capture(path)
         assert record["identity"]["engine_id"] == f"trainer-{rank}"
         assert record["identity"]["loaded_receipt"] == journal.ack["receipt"]
+        assert record["forward_context"]["forward_start_receipt"] == expected_receipt
+        assert record["forward_context"]["step"] == 1
+        assert record["forward_context"]["micro_step"] == 0
+        assert journal._hidden_observer.context is None
         journal._hidden_observer.close()
         journal.file.close()
 
@@ -349,9 +381,14 @@ def test_native_sampler_attach_reload_disable_and_failure_state(tmp_path, monkey
     before = capture.worker_load_start(str(checkpoint), "fixed", "sha256:load-fixture")
     for generation in (1, 2):
         result = capture.worker_load_complete(worker, str(checkpoint), before)
+        context = {key: result[key] for key in ("phase", "checkpoint", "policy_version", "plan")}
+        context.update(forward_start_receipt=f"sha256:request-{generation}", case_id="fixture")
+        assert capture.worker_hidden_context(worker, context)["forward_context"] == context
         model(input_ids=torch.tensor([1, 2]), positions=torch.tensor([1024, 1025]))
+        assert capture.worker_hidden_context(worker, context, clear=True)["forward_context"] is None
         record, _ = read_capture(tmp_path / f"output/hidden/fixed/sampler-0/generation-{generation}")
         assert record["identity"]["generation"] == generation
+        assert record["forward_context"] == context
         assert capture.worker_state(worker) == result
     prior = worker._prime_hidden_observer
     (tmp_path / "output/hidden/fixed/sampler-0/generation-3").mkdir()
@@ -362,6 +399,7 @@ def test_native_sampler_attach_reload_disable_and_failure_state(tmp_path, monkey
     assert len(list((tmp_path / "output/hidden/fixed/sampler-0/generation-2").glob("forward-*.json"))) == 1
     with pytest.raises(ValueError, match="no acknowledged"):
         capture.worker_state(worker)
+
     plan["capture_hidden_vectors"] = False
     plan_path.write_text(json.dumps(plan))
     capture.worker_load_complete(worker, str(checkpoint), before)
@@ -380,7 +418,94 @@ def test_native_sampler_attach_reload_disable_and_failure_state(tmp_path, monkey
     worker.vllm_config.compilation_config.mode = 0
     capture.worker_load_complete(worker, str(checkpoint), before)
     prior = worker._prime_hidden_observer
+    capture.worker_invalidate_capture(worker)
+    assert not prior.handles and worker._prime_hidden_observer is None
+    with pytest.raises(ValueError, match="no acknowledged"):
+        capture.worker_state(worker)
+    model(input_ids=torch.tensor([1, 2]), positions=torch.tensor([1024, 1025]))
+    capture.worker_load_complete(worker, str(checkpoint), before)
+    prior = worker._prime_hidden_observer
     capture.worker_load_complete(worker, str(checkpoint), None)
     assert worker._prime_hidden_observer is None and not prior.handles
     with pytest.raises(ValueError, match="no acknowledged"):
         capture.worker_state(worker)
+
+
+def test_context_snapshot_and_single_flight_are_required(tmp_path):
+    model = Policy()
+    observer = HiddenObserver(model, tmp_path / "context", {}, require_context=True)
+    ids, positions = torch.tensor([[1, 2]]), torch.tensor([[0, 1]])
+    with pytest.raises(ValueError, match="bound journal"):
+        model(ids, position_ids=positions)
+    context = {"forward_start_receipt": "sha256:request-1", "nested": {"case": "original"}}
+    observer.set_context(context)
+    context["nested"]["case"] = "changed"
+    with pytest.raises(ValueError, match="idle, unbound"):
+        observer.set_context(context)
+    with pytest.raises(ValueError, match="different hidden observer request"):
+        observer.clear_context("sha256:other-request")
+    model(ids, position_ids=positions)
+    model(ids, position_ids=positions)
+    for number in (1, 2):
+        assert read_capture(tmp_path / "context", number)[0]["forward_context"]["nested"]["case"] == "original"
+    observer.clear_context("sha256:request-1")
+    assert observer.context is None
+    observer.close()
+
+
+@pytest.mark.parametrize("fault", [None, "missing_worker", "wrong_receipt"])
+def test_all_sampler_workers_must_acknowledge_identical_context(fault):
+    context = {"forward_start_receipt": "sha256:request", "case_id": "english"}
+    events = []
+    journal = NS(
+        plan={"capture_hidden_vectors": True},
+        _hidden_context=context,
+        failed=False,
+        ack={"payload": {"workers": [{"rank": rank, "generation": 2} for rank in range(4)]}},
+        emit=lambda event, payload: events.append((event, payload)),
+    )
+
+    async def rpc(method, args):
+        assert method == "parity_hidden_context"
+        sent, clear = args
+        values = [
+            {"rank": rank, "generation": 2, "forward_context": None if clear else dict(sent)} for rank in range(4)
+        ]
+        if fault == "missing_worker":
+            values.pop()
+        elif fault == "wrong_receipt":
+            values[0]["forward_context"] = {"forward_start_receipt": "sha256:other"}
+        return values
+
+    engine = NS(collective_rpc=rpc)
+    if fault is not None:
+        with pytest.raises(ValueError, match="not all sampler workers"):
+            asyncio.run(capture.sampler_hidden_context(engine, journal))
+        assert not events
+    else:
+        asyncio.run(capture.sampler_hidden_context(engine, journal))
+        asyncio.run(capture.sampler_hidden_context(engine, journal, clear=True))
+        assert journal._hidden_context is None
+        assert [event for event, _ in events] == ["hidden_context_bound", "hidden_context_cleared"]
+
+
+@pytest.mark.parametrize("already_failed", [False, True])
+def test_context_cleanup_preserves_original_failure_and_marks_cleanup_failure(already_failed):
+    failures = []
+    journal = NS(
+        plan={"capture_hidden_vectors": True},
+        _hidden_context={"forward_start_receipt": "sha256:request"},
+        failed=already_failed,
+        fail=failures.append,
+    )
+
+    async def rpc(method, args):
+        raise RuntimeError("context cleanup failed")
+
+    if already_failed:
+        asyncio.run(capture.sampler_cleanup(NS(collective_rpc=rpc), journal))
+    else:
+        with pytest.raises(RuntimeError, match="context cleanup failed"):
+            asyncio.run(capture.sampler_cleanup(NS(collective_rpc=rpc), journal))
+    assert len(failures) == 1
+    assert journal._hidden_context is not None

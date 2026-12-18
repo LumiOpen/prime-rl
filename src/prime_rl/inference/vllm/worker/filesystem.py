@@ -4,7 +4,13 @@ from torch.nn import Module
 from vllm.model_executor.model_loader import DefaultModelLoader, get_model_loader
 
 from prime_rl.inference.vllm.worker.weight_transfer import load_weights_checkpoint_layerwise
-from prime_rl.utils.parity_capture import worker_load_complete, worker_load_start, worker_state
+from prime_rl.utils.parity_capture import (
+    worker_hidden_context,
+    worker_invalidate_capture,
+    worker_load_complete,
+    worker_load_start,
+    worker_state,
+)
 
 # This is to get type hints for the Worker class but not actually extend it at runtime as this is required by vLLM worker extension
 if TYPE_CHECKING:
@@ -28,9 +34,8 @@ class FileSystemWeightUpdateWorker(Worker):
 
     def update_weights_from_path(self, weight_path: str, capture_phase: str | None = None, load_nonce: str | None = None) -> dict | None:
         """Update weights from a specified path in shared filesystem containing a HF-compatible checkpoint."""
+        worker_invalidate_capture(self)
         capture = worker_load_start(weight_path, capture_phase, load_nonce)
-        if capture is not None:
-            self._prime_parity_state = None
         # Get vLLM model runner and model
         # When enforce_eager=True, model isn't wrapped by torch.compile so no .runnable attr
         model_runner = self.model_runner
@@ -61,3 +66,6 @@ class FileSystemWeightUpdateWorker(Worker):
 
     def parity_weight_state(self) -> dict:
         return worker_state(self)
+
+    def parity_hidden_context(self, context: dict, clear: bool = False) -> dict:
+        return worker_hidden_context(self, context, clear)
