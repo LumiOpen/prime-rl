@@ -277,31 +277,40 @@ class PrimeRlServingTokens(ServingTokens):
 
         trace_headers = None if raw_request is None else await self._get_trace_headers(raw_request.headers)
 
-        result_generator = self.engine_client.generate(
-            engine_input,
-            sampling_params,
-            request_id,
-            lora_request=lora_request,
-            trace_headers=trace_headers,
-            priority=request.priority,
-            data_parallel_rank=self._get_data_parallel_rank(raw_request),
-        )
+        from prime_rl.utils.parity_capture import sampler_begin
 
-        if request.stream:
-            # Streaming path: defer to upstream — prime-RL's renderer client
-            # only consumes the full response, so adding routed_experts to the
-            # streaming choice schema is unnecessary churn.
-            return self.serve_tokens_stream_generator(
-                request,
-                result_generator,
+        parity_journal = await sampler_begin(self.engine_client, request, raw_request, sampling_params, lora_request)
+
+        try:
+            result_generator = self.engine_client.generate(
+                engine_input,
+                sampling_params,
                 request_id,
-                model_name,
-                request_metadata,
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                priority=request.priority,
+                data_parallel_rank=self._get_data_parallel_rank(raw_request),
             )
 
-        return await self.serve_tokens_full_generator(
-            request, result_generator, request_id, model_name, request_metadata
-        )
+            if request.stream:
+                # Streaming path: defer to upstream — prime-RL's renderer client
+                # only consumes the full response, so adding routed_experts to the
+                # streaming choice schema is unnecessary churn.
+                return self.serve_tokens_stream_generator(
+                    request,
+                    result_generator,
+                    request_id,
+                    model_name,
+                    request_metadata,
+                )
+
+            return await self.serve_tokens_full_generator(
+                request, result_generator, request_id, model_name, request_metadata, parity_journal=parity_journal
+            )
+        except BaseException as error:
+            if parity_journal is not None:
+                parity_journal.fail(error)
+            raise
 
     async def serve_tokens_full_generator(  # type: ignore[override]
         self,
@@ -310,6 +319,7 @@ class PrimeRlServingTokens(ServingTokens):
         request_id: str,
         model_name: str,
         request_metadata: RequestResponseMetadata,
+        parity_journal=None,
     ) -> ErrorResponse | GenerateResponse:
         # Capture routed_experts as vLLM streams request outputs, then post-process
         # the final response into our GenerateResponse subclass so the encoded
@@ -335,6 +345,8 @@ class PrimeRlServingTokens(ServingTokens):
         )
 
         if not isinstance(response, GenerateResponse):
+            if parity_journal is not None:
+                parity_journal.fail("native generation returned an error response")
             return response
 
         if capture is not None:
@@ -348,6 +360,11 @@ class PrimeRlServingTokens(ServingTokens):
                 prompt_logprobs=response.prompt_logprobs,
                 kv_transfer_params=response.kv_transfer_params,
             )
+
+        if parity_journal is not None:
+            from prime_rl.utils.parity_capture import sampler_complete
+
+            await sampler_complete(self.engine_client, parity_journal, final_capture.final_res)
 
         if final_capture.final_res is not None:
             response.usage = _build_usage(final_capture.final_res)

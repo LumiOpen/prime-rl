@@ -10,6 +10,7 @@ from torch import Tensor
 
 from prime_rl.configs.trainer import DefaultLossConfig, TrainerConfig
 from prime_rl.trainer.rl.loss import compute_importance_ratio_and_mismatch_kl
+from prime_rl.utils.parity_capture import trainer_export
 
 SCHEMA_VERSION = 1
 
@@ -47,6 +48,8 @@ class TokenExporter:
         model_output: Mapping[str, Tensor],
         sequence_lengths: list[int],
         loss_config: Any,
+        parity_journal=None,
+        parity_context=None,
     ) -> None:
         columns = _export_columns(micro_batch, model_output, loss_config)
         _check_lengths(columns)
@@ -59,22 +62,26 @@ class TokenExporter:
             raw_end = start + length
             end = _trim_padding(columns, start, raw_end)
             if end > start and any(columns["loss_mask"][start:end]):
-                self._write(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "step": step,
-                        "export_step": export_step,
-                        "rank": self.rank,
-                        "micro_step": micro_step,
-                        "micro_sequence_idx": micro_sequence_idx,
-                        "export_sequence_idx": self._sequences_by_file.get(file_key, 0),
-                        "run_id": run_id,
-                        "env_name": _first_non_empty(columns["env_names"][start:end]),
-                        **_slice_columns(columns, start, end),
-                    },
-                    run_id,
-                    export_step,
-                )
+                record = {
+                    "schema_version": SCHEMA_VERSION,
+                    "step": step,
+                    "export_step": export_step,
+                    "rank": self.rank,
+                    "micro_step": micro_step,
+                    "micro_sequence_idx": micro_sequence_idx,
+                    "export_sequence_idx": self._sequences_by_file.get(file_key, 0),
+                    "run_id": run_id,
+                    "env_name": _first_non_empty(columns["env_names"][start:end]),
+                    **_slice_columns(columns, start, end),
+                }
+                self._write(record, run_id, export_step)
+                if parity_journal is not None:
+                    trainer_export(
+                        parity_journal,
+                        record,
+                        parity_context,
+                        _tensor_to_floats(micro_batch["temperatures"])[start:end],
+                    )
                 self._sequences_by_file[file_key] = self._sequences_by_file.get(file_key, 0) + 1
             start = raw_end
 

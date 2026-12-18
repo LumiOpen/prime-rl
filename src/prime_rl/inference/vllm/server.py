@@ -17,6 +17,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from prime_rl.configs.inference import InferenceConfig
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.parity_capture import reload_sampler, require, settings
 
 logger = get_logger()
 from prime_rl.inference.patches import (
@@ -87,7 +88,7 @@ async def resume(request: Request):
 @router.post("/update_weights")
 async def update_weights(request: Request):
     data = await request.json()
-    await engine_client(request).collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),))
+    await reload_sampler(engine_client(request), data.get("weight_dir"), data.get("parity_phase"))
     return {"status": "ok"}
 
 
@@ -110,6 +111,7 @@ async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: R
     success today, but resetting whatever is stored keeps us correct even if a
     future version were to leave a ``load_inplace=True`` request behind on error.
     """
+    require(settings() is None, "LoRA reload is unsupported during isolated parity capture")
     handler = models(raw_request)
     lora_request.load_inplace = True
     response = await handler.load_lora_adapter(lora_request)

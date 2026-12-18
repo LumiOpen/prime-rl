@@ -36,6 +36,7 @@ from prime_rl.trainer.rl.loss import (
     shift_tensor_right,
 )
 from prime_rl.trainer.rl.token_export import setup_token_exporter
+from prime_rl.utils.parity_capture import (trainer_start, trainer_loaded, trainer_forward_start, trainer_forward_end, trainer_optimizer, trainer_optimizer_complete)
 from prime_rl.trainer.model import (
     forward,
     setup_tokenizer,
@@ -147,7 +148,9 @@ def train(config: TrainerConfig):
     # Initialize the model and tokenizer
     logger.info(f"Initializing model ({config.model})")
     loading_from_ckpt_later = config.ckpt and checkpoint_step is not None
+    parity_journal = trainer_start(config, world)
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
+    trainer_loaded(parity_journal, config, model)
 
     logger.info(f"Initializing tokenizer ({config.tokenizer})")
     tokenizer = setup_tokenizer(config.tokenizer)
@@ -410,6 +413,7 @@ def train(config: TrainerConfig):
             if cp_enabled:
                 temperatures = shard_for_cp(temperatures, cp_rank=cp_rank, cp_world_size=cp_size)
 
+            trainer_forward_start(parity_journal, progress.step, micro_step, micro_batch["sequence_lengths"])
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading):
                 out = forward(
@@ -447,6 +451,8 @@ def train(config: TrainerConfig):
             out["entropy"] = shift_tensor_right(
                 out["entropy"], pad_value=torch.log(torch.tensor(float(vocab_size))).item()
             )
+
+            parity_context = trainer_forward_end(parity_journal)
 
             # Compute loss
             sequence_lengths = micro_batch["sequence_lengths"]
@@ -517,6 +523,8 @@ def train(config: TrainerConfig):
                 out,
                 sequence_lengths,
                 config.loss,
+                parity_journal=parity_journal,
+                parity_context=parity_context,
             )
 
             if is_tt_moe_model(model):
@@ -566,7 +574,9 @@ def train(config: TrainerConfig):
         zero_grad_ratio = get_zero_gradient_ratio(model.parameters(), parallel_dims.dp_replicate)
 
         # Update the model parameters
+        trainer_optimizer(parity_journal, optimizer)
         optimizer.step()
+        trainer_optimizer_complete(parity_journal, optimizer)
         optimizer.zero_grad()
 
         # Update learning rate scheduler
