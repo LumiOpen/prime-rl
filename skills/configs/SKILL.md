@@ -44,6 +44,36 @@ report covers configuration only; inference/judge endpoints, checkpoint/data
 identities and the execution environment still need validation. Full-state
 resume uses the native existing-run workflow, not this fresh-run preparer.
 
+For a combined `rl` entrypoint, keep native science and site settings separate:
+
+```bash
+uv run python -m prime_rl.utils.prepare_rl \
+  --config rl.template.toml --site site.toml \
+  --bindings /private/paths.json --output /private/new-preparation
+uv run rl @ /private/new-preparation/rl.toml
+```
+
+Bindings are for string/path fields; write numbers and booleans as native TOML
+values. The site file uses native deployment, server/parallelism and per-role environment
+fields. It cannot supply learning rates, precision or other scientific choices,
+and it cannot overwrite a value already present in the science file. Preparation
+rejects explicit fields changed by native auto-setup, such as a conflicting
+component transport or inference DP count. Use the shared native field when it
+owns that setting, or omit the conflicting value to accept the recorded default.
+
+Site environment variables can change numerical behavior and belong in runtime
+qualification. Declare `[inference]` in science to use managed inference; site
+settings cannot enable it implicitly.
+
+Inspect `rl.effective.toml` and `handoff.json` before launch. `handoff.json` is
+the completion marker; a failed write may leave an incomplete private directory.
+Choose a new output on retry and retain the failed directory. Prepared paths are
+absolute, so the bundle is not relocatable. Preparation writes no
+model state, verifies no runtime assets and starts no processes. It requires a
+fresh output and rejects resume/cleanup settings; native recovery remains a
+separate existing-run operation. The final command runs inside the selected
+site environment/allocation and has the native launcher's normal behavior.
+
 ## Observing an ordinary RL weight update
 
 Set `PRIME_RL_OBSERVATION_DIR` to a fresh private directory and
@@ -87,6 +117,7 @@ correctness, numerical parity or model quality. Retain native process exits,
 update counters, checkpoints and evaluation separately. Group-start labels and
 three finished updates alone do not prove that reloaded samples reached training.
 Unchanged parameter samples are inconclusive, not proof of unchanged weights.
+
 
 ## Validators
 
