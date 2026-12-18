@@ -12,6 +12,11 @@ For the opt-in fixed-forward attention diagnostic, use the separate
 It consumes a fresh ordinary parity capture with execution context and decoder
 boundaries. Keep its output in a new attempt, clear inherited `PRIME_RL_PARITY_*`
 activation, and retain failed captures. Stable controls do not qualify RL training.
+Diagnostic RPC results must contain plain metadata accepted by strict MessagePack
+serialization. Keep worker state intact and reject unsupported return values at
+the RPC boundary; do not enable pickle fallback for diagnostic metadata.
+If metadata conversion rejects a response, retain the failed attempt and use a
+fresh engine: the worker method may already have changed state before returning.
 
 ## Config system at a glance
 

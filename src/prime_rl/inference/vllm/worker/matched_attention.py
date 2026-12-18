@@ -16,6 +16,7 @@ from prime_rl.utils.matched_attention_live import (
     validate_sampler_settings,
 )
 from prime_rl.utils.matched_attention_probe import load_trainer_reference
+from prime_rl.utils.matched_attention_rpc import rpc_metadata
 from prime_rl.utils.parity_capture import (
     digest,
     file_digest,
@@ -53,6 +54,7 @@ class MatchedAttentionWorker(FileSystemWeightUpdateWorker):
         require(not hasattr(self, "_matched_loaded"), "Unjournaled reload during fixed diagnostic")
         return super().update_weights_from_path(weight_path, capture_phase, load_nonce)
 
+    @rpc_metadata
     def diagnostic_load(self, plan_path, output_root, load_nonce):
         require(not os.environ.get("PRIME_RL_PARITY_PLAN"), "Fixed-only diagnostic cannot enable parity capture")
         require(not hasattr(self, "_matched_loaded"), "Diagnostic permits one load per worker lifetime")
@@ -128,6 +130,7 @@ class MatchedAttentionWorker(FileSystemWeightUpdateWorker):
         self._matched_hidden = self._matched_boundary = None
         return loaded
 
+    @rpc_metadata
     def diagnostic_begin(self, context, arm, reference=None):
         require(hasattr(self, "_matched_loaded") and self._matched_active is None, "Worker is not loaded and idle")
         require(arm in ("native", "shadow", "matched"), "Unknown diagnostic arm")
@@ -206,6 +209,7 @@ class MatchedAttentionWorker(FileSystemWeightUpdateWorker):
                 "Attention method changed outside owned wrapper",
             )
 
+    @rpc_metadata
     def diagnostic_end(self, request_id):
         require(
             self._matched_active is not None and self._matched_active["context"]["request_id"] == request_id,
@@ -281,6 +285,7 @@ class MatchedAttentionWorker(FileSystemWeightUpdateWorker):
         write_json(hidden.directory / "worker-completed.json", result)
         return result
 
+    @rpc_metadata
     def diagnostic_close(self):
         if getattr(self, "_matched_boundary", None) is not None:
             self._matched_boundary.close()
