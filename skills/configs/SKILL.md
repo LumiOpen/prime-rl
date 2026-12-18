@@ -91,6 +91,24 @@ In TOML, an empty section header (`[ckpt]`) does the same.
 
 ## Trainer LM-head precision
 
+For a separate eager diagnostic using HF model operations in vLLM, set
+`inference.preserve_hf_qwen3_ops = true`, `inference.model.enforce_eager = true`,
+and `inference.vllm_extra.model_impl = "transformers"`. Keep
+`inference.enable_hf_qwen3_rms_norm = false`. This bypasses the Transformers
+backend's constructor-time norm/GLU/QKV fusion while retaining individual
+parallel linears, vLLM attention and the configured head. It supports only
+unquantized BF16 dense Qwen3, PP1, no LoRA/speculation and compilation mode NONE.
+Defaults are unchanged. A tiny actual backend forward must precede a full-model
+comparison; neither this option nor the plain Transformers backend implies HF
+numerical equivalence. The observer records its exact singleton-batch row mapping.
+Start every worker process with `USE_HUB_KERNELS=NO` before importing Transformers;
+the diagnostic rejects enabled hub kernels and replaced norm/MLP forwards.
+Use a standard loader (`auto`, `safetensors`, `pt`) or `dummy`.
+Use Prime's inference server or the supplied probe, which install and verify the
+worker patch. DP must be 1, and TP must divide both query and KV head counts.
+Run `scripts/parity_diagnostics/hf_transformers_probe.py --output-dir <fresh-dir>
+--tensor-parallel-size <tp>` at the intended TP before a full-model capture.
+
 For a controlled Qwen3 norm experiment, set
 `inference.enable_hf_qwen3_rms_norm = true` and `inference.model.enforce_eager = true`.
 This applies HF cast-before-gamma arithmetic to every sampler RMSNorm (including

@@ -2,6 +2,7 @@ import logging
 import os
 
 from prime_rl.inference.hf_qwen3_norm import monkey_patch_hf_qwen3_rms_norm
+from prime_rl.inference.hf_transformers_ops import monkey_patch_hf_qwen3_transformers_ops
 from prime_rl.inference.patches import (
     monkey_patch_fp32_lm_head,
     monkey_patch_fp32_router_logits,
@@ -27,3 +28,4 @@ monkey_patch_fp32_lm_head()
 monkey_patch_fp32_router_logits()
 
 monkey_patch_hf_qwen3_rms_norm()
+monkey_patch_hf_qwen3_transformers_ops()

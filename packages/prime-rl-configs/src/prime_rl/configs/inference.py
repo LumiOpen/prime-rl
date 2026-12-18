@@ -416,6 +416,9 @@ class InferenceConfig(BaseConfig):
     enable_hf_qwen3_rms_norm: bool = False
     """Experimental HF cast-before-gamma RMSNorm arithmetic for all sampler Qwen3 norms, including Q/K. Requires eager unquantized BF16 dense Qwen3. Leaves epsilon, weights and trainer arithmetic unchanged; requires native parity qualification."""
 
+    preserve_hf_qwen3_ops: bool = False
+    """Experimental Transformers-backend path retaining HF Qwen3 norm, GLU and RoPE operations while vLLM supplies attention and individual parallel linears. Requires model_impl=transformers in vllm_extra and eager, unquantized BF16. No numerical-equivalence claim."""
+
     vllm_extra: dict[str, Any] = {}
     """Extra arguments forwarded to vLLM. Applied as attributes on the vLLM namespace after config translation."""
 
@@ -634,6 +637,10 @@ class InferenceConfig(BaseConfig):
         if self.enable_hf_qwen3_rms_norm:
             existing = getattr(namespace, "additional_config", None) or {}
             existing["hf_qwen3_rms_norm"] = True
+            rsetattr(namespace, "additional_config", existing)
+        if self.preserve_hf_qwen3_ops:
+            existing = getattr(namespace, "additional_config", None) or {}
+            existing["preserve_hf_qwen3_ops"] = True
             rsetattr(namespace, "additional_config", existing)
 
         # Remove chat_template if not set (vLLM doesn't accept None)

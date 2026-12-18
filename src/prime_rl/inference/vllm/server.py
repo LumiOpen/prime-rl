@@ -242,9 +242,11 @@ def server(config: InferenceConfig, vllm_extra: dict[str, Any] | None = None):
     namespace = config.to_vllm()
     if vllm_extra:
         for key, value in vllm_extra.items():
-            if key == "additional_config" and config.enable_hf_qwen3_rms_norm:
-                if value.get("hf_qwen3_rms_norm", True) is not True:
-                    raise ValueError("vllm_extra cannot disable enable_hf_qwen3_rms_norm")
+            if key == "additional_config" and (config.enable_hf_qwen3_rms_norm or config.preserve_hf_qwen3_ops):
+                for name, enabled in (("hf_qwen3_rms_norm", config.enable_hf_qwen3_rms_norm),
+                                      ("preserve_hf_qwen3_ops", config.preserve_hf_qwen3_ops)):
+                    if enabled and value.get(name, True) is not True:
+                        raise ValueError(f"vllm_extra cannot disable {name}")
                 value = {**getattr(namespace, "additional_config", {}), **value}
             setattr(namespace, key, value)
 

@@ -136,8 +136,17 @@ class HiddenObserver:
         self.sequence += 1
         complete = output is not None and "norm_input" in tensors and "norm_output" in tensors
         error = None
+        row_layout = "unchanged"
         if complete:
             ids_shape = tensors["input_ids"].shape
+            names = [name for name in ("norm_input", "norm_output", "norm_residual", "norm_output_residual") if name in tensors]
+            if self.sampler and len(ids_shape) == 1 and all(tensors[name].shape[:-1] == (1, *ids_shape) for name in names):
+                # The Transformers backend wraps a flat token stream in one
+                # batch dimension. Preserve norm snapshots and every token row.
+                tensors["input_ids"] = tensors["input_ids"].unsqueeze(0)
+                tensors["positions"] = tensors["positions"].unsqueeze(0)
+                ids_shape = tensors["input_ids"].shape
+                row_layout = "outer_flat_tokens_inner_singleton_batch"
             for name in ["norm_input", "norm_output", "norm_residual", "norm_output_residual"]:
                 if name in tensors and tensors[name].shape[:-1] != ids_shape:
                     error = "Final norm rows do not align exactly with observed token IDs and positions"
@@ -162,7 +171,8 @@ class HiddenObserver:
             "tensor_sha256": hashlib.sha256(payload).hexdigest(),
             "tensors": {key: {"shape": list(value.shape), "dtype": str(value.dtype)} for key, value in tensors.items()},
             "source_layout": source_layout,
-            "layout_scope": "Original tensor layout before snapshot or position-row broadcast; serialized tensors are contiguous CPU copies. Layout alone does not identify the executed kernel.",
+            "row_layout": row_layout,
+            "layout_scope": "Original tensor layout before snapshot, position-row broadcast or copied ID/position singleton-batch promotion; serialized tensors are contiguous CPU copies. Layout alone does not identify the executed kernel.",
             "semantics": "Input-token row positions, before next-token shift. Delta, residual, returned residual and normalized output remain separate. A fused norm may normalize a higher-precision sum than its returned residual; no sum or norm is recomputed.",
             "scope": "Diagnostic only; match observed token IDs/positions to a unique retained probe before comparing vectors.",
             "completion_scope": "Model returned and observed rows align; does not certify subsequent hooks, backward, optimizer or step completion.",
