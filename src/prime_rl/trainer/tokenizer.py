@@ -2,14 +2,13 @@
 
 from pathlib import Path
 
-from transformers import AutoTokenizer
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from prime_rl.configs.trainer import TokenizerConfig
 from prime_rl.utils.logger import get_logger
 
 
-def setup_tokenizer(config: TokenizerConfig) -> PreTrainedTokenizer:
+def setup_tokenizer(config: TokenizerConfig) -> PreTrainedTokenizerBase:
     logger = get_logger()
     tokenizer = AutoTokenizer.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
     if config.chat_template is not None:
