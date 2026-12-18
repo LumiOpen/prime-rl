@@ -17,7 +17,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from prime_rl.configs.inference import InferenceConfig
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.parity_capture import reload_sampler, require, settings
+from prime_rl.utils.parity_capture import digest, reload_sampler, require, settings
 
 logger = get_logger()
 from prime_rl.inference.patches import (
@@ -72,6 +72,12 @@ WORKER_EXTENSION_CLS = {
 }
 
 
+@router.get("/parity/status")
+async def parity_status():
+    selected = settings()
+    return {"enabled": False} if selected is None else {"enabled": True, "plan": digest(selected[0])}
+
+
 @router.post("/pause")
 async def pause(request: Request):
     logger.debug("Received /pause request (mode=keep, clear_cache=False)")
@@ -90,6 +96,14 @@ async def update_weights(request: Request):
     data = await request.json()
     await reload_sampler(engine_client(request), data.get("weight_dir"), data.get("parity_phase"))
     return {"status": "ok"}
+
+
+@router.post("/parity/update_weights")
+async def parity_update_weights(request: Request):
+    selected = settings()
+    data = await request.json()
+    require(selected is not None and data.get("plan") == digest(selected[0]), "weight update belongs to another parity plan")
+    return await update_weights(request)
 
 
 @router.post("/load_lora_adapter")

@@ -1,0 +1,471 @@
+"""Native config/transport preparation and failed-process ownership on CPU."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace as NS
+import urllib.error
+
+import pytest
+
+from prime_rl.utils import parity_smoke as smoke
+
+
+@pytest.fixture
+def request_data(tmp_path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    for key in ("A", "B"):
+        path = tmp_path / key
+        path.mkdir()
+        (path / "config.json").write_text("{}")
+        (path / "model.safetensors").write_bytes(key.encode())
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "alpha": 1, "beta": 2, "gamma": 3}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = Whitespace()
+    fast = PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="[UNK]")
+    fast.chat_template = "{{ messages }}"
+    fast.save_pretrained(tmp_path / "tokenizer")
+    (tmp_path / "trainer.toml").write_text(
+        '[model]\nname="unused"\nseq_len=256\ncompile="None"\nimpl="hf"\nattn="flash_attention_2"\noptim_cpu_offload=false\nep=1\n'
+    )
+    (tmp_path / "inference.toml").write_text(
+        'enable_prefix_caching=true\n[model]\nname="unused"\ndtype="bfloat16"\nenforce_eager=true\nmax_model_len=256\ntool_call_parser="None"\nreasoning_parser="None"\n[vllm_extra]\nattention_backend="TRITON_ATTN"\nenable_chunked_prefill=false\nlogprobs_mode="raw_logprobs"\n'
+    )
+    tolerance = {
+        "review_reference": "CPU TEST ONLY",
+        "rationale": "No GPU qualification",
+        "min_cases": 4,
+        "min_tokens_per_case": 16,
+        "logprob_floor": -100,
+        "limits": {
+            "mean_abs_delta": 0.001,
+            "p99_abs_delta": 0.001,
+            "max_abs_delta": 0.001,
+            "mean_pointwise_k3_fp64": 0.001,
+        },
+    }
+    rollout_tolerance = copy.deepcopy(tolerance)
+    rollout_tolerance["limits"]["mean_sampled_action_k3_fp64"] = rollout_tolerance["limits"].pop(
+        "mean_pointwise_k3_fp64"
+    )
+    facts = {
+        "environment_manifest": "sha256:" + "e" * 64,
+        "container": "sha256:" + "c" * 64,
+        "producer_revision": "a" * 40,
+        "site": "CPU TEST ONLY",
+        "hardware": {"kind": "test double"},
+    }
+    return {
+        "schema_version": 1,
+        "checkpoints": {key: str(tmp_path / key) for key in ("A", "B")},
+        "trainer": str(tmp_path / "trainer.toml"),
+        "inference": str(tmp_path / "inference.toml"),
+        "tokenizer": str(tmp_path / "tokenizer"),
+        "port": 18680,
+        "devices": {"trainer": [0, 1, 2, 3], "sampler": [4, 5, 6, 7]},
+        "cases": [{"id": str(i), "prompt": "alpha " * 180, "continuation": "beta " * 20} for i in range(4)],
+        "completion_tokens": 32,
+        "runtime": {role: copy.deepcopy(facts) for role in ("trainer", "sampler")},
+        "simulation": True,
+        "profile": "CPU TEST ONLY",
+        "tolerances": {"fixed": tolerance, "rollout": rollout_tolerance},
+        "timeout_seconds": 30,
+        "seed": 42,
+    }
+
+
+def restore_permissions(path):
+    for p in path.rglob("*"):
+        p.chmod(0o700 if p.is_dir() else 0o600)
+
+
+@pytest.fixture
+def prepared(request_data, tmp_path):
+    output = tmp_path / "out"
+    plan = smoke.prepare(request_data, output)
+    yield request_data, output, plan
+    restore_permissions(output)
+
+
+def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
+    request, root, plan = prepared
+    assert plan["simulation"] is True and len(plan["phases"]["fixed"]["probes"]) == 4
+    effective = json.loads((root / "effective-configs.json").read_text())
+    for phase, config in effective["trainers"].items():
+        assert config["max_steps"] == 1 and config["optim"]["lr"] == 0
+        assert config["enable_token_export"] and config["ckpt"] is None
+        assert (root / phase / "run_default/control/orch.toml").is_file()
+    assert plan["runtime"]["trainer"]["effective_config"]["native_model_config"]["seq_len"] == 256
+    assert plan["runtime"]["sampler"]["effective_config"]["tp_size"] == 4
+    assert plan["tokenizer_asset"]["directory"] == str(root / "tokenizer")
+    original_tokenizer = Path(request["tokenizer"]) / "tokenizer.json"
+    assert original_tokenizer.stat().st_ino != (root / "tokenizer/tokenizer.json").stat().st_ino
+    for key in ("A", "B"):
+        original = Path(request["checkpoints"][key]) / "model.safetensors"
+        copied = root / key / "model.safetensors"
+        assert original.stat().st_ino != copied.stat().st_ino
+        assert original.stat().st_mode & 0o200 and not copied.stat().st_mode & 0o222
+    with pytest.raises(ValueError, match="fresh"):
+        smoke.prepare(request, root)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["overlap", "bad_devices", "bad_schema", "bad_port", "bad_budget", "missing_review", "nan", "insufficient_cases"],
+)
+def test_invalid_request_fails_before_writing(request_data, tmp_path, change):
+    if change == "overlap":
+        request_data["devices"]["sampler"] = [0]
+    elif change == "bad_devices":
+        request_data["devices"]["trainer"] = [True]
+    elif change == "bad_schema":
+        request_data["schema_version"] = 2
+    elif change == "bad_port":
+        request_data["port"] = 1
+    elif change == "bad_budget":
+        request_data["timeout_seconds"] = float("inf")
+    elif change == "missing_review":
+        request_data["tolerances"]["fixed"]["review_reference"] = ""
+    elif change == "nan":
+        request_data["tolerances"]["fixed"]["limits"]["max"] = float("nan")
+    else:
+        request_data["tolerances"]["fixed"]["min_cases"] = 5
+    with pytest.raises(ValueError):
+        smoke.prepare(request_data, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("change", ["short", "duplicate", "count", "budget", "empty_continuation"])
+def test_probe_coverage_and_single_sequence_packing(request_data, change):
+    cases = request_data["cases"]
+    if change == "short":
+        cases[0]["prompt"] = "alpha"
+    elif change == "duplicate":
+        cases[1]["id"] = cases[0]["id"]
+    elif change == "count":
+        cases.pop()
+    elif change == "empty_continuation":
+        cases[0]["continuation"] = ""
+    with pytest.raises(ValueError):
+        smoke.build_probes(NS(encode=lambda text, **_: text.split()), cases, 256, 4, 200 if change == "budget" else 32)
+
+
+def test_snapshot_missing_or_mutating_source(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    with pytest.raises(ValueError, match="safetensors"):
+        smoke.snapshot(source, tmp_path / "missing")
+    (source / "config.json").write_text("{}")
+    (source / "sub").mkdir()
+    (source / "sub/weights.safetensors").write_bytes(b"old")
+    original = smoke.shutil.copyfile
+
+    def mutate(left, right):
+        original(left, right)
+        if left.suffix == ".safetensors":
+            left.write_bytes(b"new")
+
+    monkeypatch.setattr(smoke.shutil, "copyfile", mutate)
+    with pytest.raises(ValueError, match="changed"):
+        smoke.snapshot(source, tmp_path / "changed")
+    monkeypatch.setattr(smoke.shutil, "copyfile", original)
+    smoke.snapshot(source, tmp_path / "ok")
+    restore_permissions(tmp_path)
+
+
+def test_native_sender_replays_actual_journal_probabilities(prepared):
+    import msgspec
+    from prime_rl.transport import TrainingBatch
+
+    request, root, plan = prepared
+    for phase in ("fixed", "rollout"):
+        records = []
+        for probe in plan["phases"][phase]["probes"]:
+            tokens = probe["prompt_token_ids"] + ([3] * 20 if phase == "rollout" else [])
+            records.append(
+                {
+                    "event": "sampler_record",
+                    "payload": {
+                        "case_id": probe["case_id"],
+                        "token_ids": tokens,
+                        "logprobs": [None] + [-1.0] * (len(tokens) - 1),
+                    },
+                }
+            )
+        path = root / "sampler.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in records))
+        smoke.send_batch(plan, phase, path, root)
+        batch = msgspec.msgpack.decode(
+            (root / phase / "run_default/rollouts/step_1/train_rollouts.bin").read_bytes(), type=TrainingBatch
+        )
+        assert batch.step == 1 and len(batch.examples) == 4
+        assert batch.examples[0].logprobs[0] == 0.0 and batch.examples[0].logprobs[-1] == -1.0
+        assert sum(batch.examples[0].mask) == 20
+        path.write_text("")
+        with pytest.raises(ValueError, match="missing/duplicate"):
+            smoke.send_batch(plan, phase, path, root)
+        records[0]["payload"]["logprobs"][-1] = None
+        path.write_text("\n".join(json.dumps(r) for r in records))
+        with pytest.raises(ValueError, match="probabilities"):
+            smoke.send_batch(plan, phase, path, root)
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "retry", "foreign_server", "trainer", "startup", "spawn", "timeout", "cleanup", "http_error"]
+)
+def test_owned_processes_retained_on_success_and_failure(prepared, monkeypatch, failure):
+    request, root, plan = prepared
+    processes = []
+    status_calls = 0
+
+    class Process:
+        def __init__(self, argv, **kwargs):
+            if failure == "spawn":
+                raise OSError("cannot launch")
+            self.pid = 100 + len(processes)
+            self.returncode = None
+            self.argv = argv
+            self.args = argv
+            processes.append(self)
+            kwargs["stdout"].write(b"retained native process log\n")
+            assert kwargs["start_new_session"]
+            assert "PRIME_RL_PARITY_PLAN" in kwargs["env"]
+
+        def poll(self):
+            if failure == "startup" and self.pid == 100:
+                self.returncode = 1
+            return self.returncode
+
+        def wait(self, timeout):
+            if failure == "timeout" and self.pid != 100 and self.returncode is None:
+                raise subprocess.TimeoutExpired(self.argv, timeout)
+            self.returncode = 1 if failure == "trainer" and self.pid != 100 else 0
+            return self.returncode
+
+    def stop_group(pid, sig):
+        if failure == "cleanup" and pid == 100:
+            raise PermissionError("injected cleanup failure")
+        next(p for p in processes if p.pid == pid).returncode = -sig
+
+    def http(base, path, payload=None, **kwargs):
+        nonlocal status_calls
+        if path == "/parity/status":
+            status_calls += 1
+            if failure == "retry" and status_calls == 1:
+                raise urllib.error.URLError("starting")
+            if failure == "http_error":
+                raise urllib.error.HTTPError(base, 404, "wrong service", {}, None)
+            return (
+                {"enabled": False}
+                if failure == "foreign_server"
+                else {"enabled": True, "plan": smoke.capture.digest(plan)}
+            )
+        if path == "/parity/update_weights":
+            assert payload["plan"] == smoke.capture.digest(plan)
+            return {"status": "ok"}
+        assert path == "/inference/v1/generate" and payload["sampling_params"]["temperature"] == 1
+        return {}
+
+    monkeypatch.setattr(smoke.subprocess, "Popen", Process)
+    monkeypatch.setattr(smoke, "require_rocm", lambda: None)
+    monkeypatch.setattr(smoke, "peek_exit", lambda p: p.poll())
+    monkeypatch.setattr(smoke, "wait_owned", lambda p, timeout: p.wait(timeout))
+    monkeypatch.setattr(smoke.os, "killpg", stop_group)
+    monkeypatch.setattr(smoke, "request_json", http)
+    monkeypatch.setattr(smoke.time, "sleep", lambda _: None)
+    monkeypatch.setattr(smoke, "send_batch", lambda *args: None)
+    if failure not in (None, "retry"):
+        with pytest.raises((ValueError, OSError, subprocess.TimeoutExpired)):
+            smoke.run(request, root, plan)
+    else:
+        assert smoke.run(request, root, plan)["status"] == "captured"
+    receipt = json.loads((root / "processes.json").read_text())
+    assert receipt["simulation"] is True
+    assert all(p["returncode"] is not None for p in receipt["processes"] if "cleanup_error" not in p)
+    assert receipt["status"] == (
+        "captured" if failure in (None, "retry") else "cleanup_failed" if failure == "cleanup" else "failed"
+    )
+    assert len(processes) == (
+        4
+        if failure in (None, "retry", "cleanup")
+        else 0
+        if failure == "spawn"
+        else 1
+        if failure in ("foreign_server", "startup", "http_error")
+        else 2
+    )
+
+
+def test_environment_uses_one_selector(monkeypatch):
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "4,5,6,7")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1,2,3")
+    env = smoke.devices_environment([0, 1])
+    assert "CUDA_VISIBLE_DEVICES" not in env and "HIP_VISIBLE_DEVICES" not in env
+    assert env["ROCR_VISIBLE_DEVICES"] == "4,5"
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0,1,2,3"
+    with pytest.raises(ValueError, match="outside"):
+        smoke.devices_environment([4])
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "9")
+    with pytest.raises(ValueError, match="conflicting"):
+        smoke.devices_environment([0])
+
+
+def test_http_empty_health_and_json(monkeypatch):
+    import io
+
+    for content, expected in ((b"", None), (b'{"status":"ok"}', {"status": "ok"})):
+        monkeypatch.setattr(smoke.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(content))
+        assert smoke.request_json("http://localhost", "/health") == expected
+
+
+def test_stop_escalates_only_owned_group(monkeypatch):
+    signals = []
+
+    class Process:
+        pid = 123
+        calls = 0
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout):
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired("fixture", timeout)
+
+    monkeypatch.setattr(smoke.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+    monkeypatch.setattr(smoke, "wait_owned", lambda p, timeout: p.wait(timeout))
+    smoke.stop(Process())
+    assert signals == [(123, smoke.signal.SIGTERM), (123, smoke.signal.SIGKILL)]
+
+
+@pytest.mark.parametrize("call", [1, 2])
+def test_cleanup_handles_group_exit_race(monkeypatch, call):
+    count = 0
+
+    def gone(*args):
+        nonlocal count
+        count += 1
+        if count == call:
+            raise ProcessLookupError()
+
+    monkeypatch.setattr(smoke.os, "killpg", gone)
+    monkeypatch.setattr(smoke, "wait_owned", lambda p, timeout: p.wait(timeout=timeout))
+    smoke.stop(NS(pid=123, wait=lambda **kwargs: 0))
+
+
+def test_actual_owned_process_is_not_reaped_before_cleanup():
+    import sys
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(.05); raise SystemExit(7)"], start_new_session=True
+    )
+    try:
+        assert smoke.wait_owned(process, 5) == 7
+        assert process.returncode is None  # waitid(WNOWAIT) keeps the PID reserved.
+        assert smoke.peek_exit(process) == 7
+    finally:
+        smoke.stop(process)
+    assert process.returncode == 7
+    smoke.stop(process)
+
+
+def test_actual_owned_process_timeout_and_signal_status():
+    import sys
+
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        assert smoke.peek_exit(process) is None
+        with pytest.raises(subprocess.TimeoutExpired):
+            smoke.wait_owned(process, 0)
+        os.killpg(process.pid, smoke.signal.SIGTERM)
+        assert smoke.wait_owned(process, 5) == -smoke.signal.SIGTERM
+    finally:
+        smoke.stop(process)
+
+
+def test_runtime_and_interrupt_guards(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "torch", NS(version=NS(hip=None), cuda=NS(is_available=lambda: False)))
+    with pytest.raises(ValueError, match="ROCm"):
+        smoke.require_rocm()
+    monkeypatch.setitem(sys.modules, "torch", NS(version=NS(hip="7.2"), cuda=NS(is_available=lambda: True)))
+    smoke.require_rocm()
+    with pytest.raises(SystemExit, match="143"):
+        smoke.interrupted(smoke.signal.SIGTERM, None)
+    with pytest.raises(TimeoutError, match="budget"):
+        smoke.deadline_expired(smoke.signal.SIGALRM, None)
+
+
+def test_plan_bound_native_http_endpoints(monkeypatch):
+    import ast
+    import asyncio
+
+    source = Path(smoke.__file__).parents[1] / "inference/vllm/server.py"
+    nodes = [
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name in ("parity_status", "parity_update_weights")
+    ]
+    scope = {
+        "router": NS(get=lambda _: lambda f: f, post=lambda _: lambda f: f),
+        "Request": object,
+        "settings": lambda: None,
+        "digest": smoke.capture.digest,
+        "require": smoke.capture.require,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), scope)
+    assert asyncio.run(scope["parity_status"]()) == {"enabled": False}
+    plan = {"isolated": "native CPU endpoint check"}
+    scope["settings"] = lambda: (plan, "fixed")
+    assert asyncio.run(scope["parity_status"]()) == {"enabled": True, "plan": smoke.capture.digest(plan)}
+    calls = []
+
+    async def update(request):
+        calls.append(request)
+        return {"status": "ok"}
+
+    scope["update_weights"] = update
+
+    async def wrong():
+        return {"plan": "wrong"}
+
+    with pytest.raises(ValueError, match="another"):
+        asyncio.run(scope["parity_update_weights"](NS(json=wrong)))
+    assert not calls
+
+    async def correct():
+        return {"plan": smoke.capture.digest(plan)}
+
+    assert asyncio.run(scope["parity_update_weights"](NS(json=correct))) == {"status": "ok"}
+    assert len(calls) == 1
+
+
+def test_main_and_template_in_tokenizer_config(request_data, tmp_path, monkeypatch):
+    import runpy
+    import sys
+
+    root = Path(request_data["tokenizer"])
+    template = root / "chat_template.jinja"
+    config = json.loads((root / "tokenizer_config.json").read_text())
+    config["chat_template"] = template.read_text()
+    template.unlink()
+    smoke.write_json(root / "tokenizer_config.json", config)
+    path = tmp_path / "request.json"
+    smoke.write_json(path, request_data)
+    output = tmp_path / "main"
+    monkeypatch.setattr(sys, "argv", ["smoke", "--request", str(path), "--output", str(output), "--prepare-only"])
+    runpy.run_module("prime_rl.utils.parity_smoke", run_name="__main__")
+    assert (output / "plan.json").is_file()
+    restore_permissions(output)
+    monkeypatch.setattr(smoke, "prepare", lambda *args: {"prepared": True})
+    monkeypatch.setattr(smoke, "run", lambda request, root, plan: plan["prepared"])
+    monkeypatch.setattr(sys, "argv", sys.argv[:-1])
+    smoke.main()
