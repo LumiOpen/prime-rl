@@ -53,7 +53,7 @@ def model():
 def test_actual_hf_module_inventory():
     actual = model()
     inventory = inspect_hf_qwen3_modules(actual, 2)
-    assert len(inventory) == 14
+    assert len(inventory) == 16
     assert sum(name.endswith(("layernorm", "q_norm", "k_norm")) or name == "norm" for name in inventory) == 9
     assert type(actual.layers[0].mlp) is Qwen3MLP
     assert type(actual.norm) is Qwen3RMSNorm
@@ -132,7 +132,7 @@ def test_hub_kernel_policy_rejects_missing_or_late_disable(monkeypatch):
         inspect_hf_qwen3_modules(model(), 2)
 
 
-@pytest.mark.parametrize("name", ["norm", "layers.0.mlp", "layers.0.self_attn"])
+@pytest.mark.parametrize("name", ["norm", "layers.0.mlp", "layers.0.self_attn", "layers.0"])
 def test_same_class_with_replaced_forward_rejects(name):
     from types import MethodType
 

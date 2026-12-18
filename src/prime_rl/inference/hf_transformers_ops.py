@@ -74,6 +74,7 @@ def inspect_hf_qwen3_modules(model, num_layers):
         prefix = f"layers.{index}"
         expected.update(
             {
+                prefix: Qwen3DecoderLayer,
                 f"{prefix}.input_layernorm": Qwen3RMSNorm,
                 f"{prefix}.post_attention_layernorm": Qwen3RMSNorm,
                 f"{prefix}.self_attn": Qwen3Attention,
@@ -86,11 +87,13 @@ def inspect_hf_qwen3_modules(model, num_layers):
     for name, expected_type in expected.items():
         if name not in actual or type(actual[name]) is not expected_type:
             raise ValueError(f"HF operation was replaced or is missing: {name}")
-        if expected_type in (Qwen3RMSNorm, Qwen3MLP, Qwen3Attention):
+        if expected_type in (Qwen3RMSNorm, Qwen3MLP, Qwen3Attention, Qwen3DecoderLayer):
             forward = actual[name].forward
             # Newer HF releases wrap attention for keyword deprecation. Norm
             # and GLU forwards must remain direct, without kernel wrappers.
-            source_forward = inspect.unwrap(forward) if expected_type is Qwen3Attention else forward
+            source_forward = (
+                inspect.unwrap(forward) if expected_type in (Qwen3Attention, Qwen3DecoderLayer) else forward
+            )
             if (
                 getattr(forward, "__func__", None) is not expected_type.forward
                 or Path(inspect.getfile(source_forward)).resolve() != Path(modeling_qwen3.__file__).resolve()
