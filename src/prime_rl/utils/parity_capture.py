@@ -44,6 +44,7 @@ def settings():
         )
     phase = os.environ["PRIME_RL_PARITY_PHASE"]
     require(phase in plan["phases"], "unknown phase")
+    hidden_vectors_enabled(plan)
     return plan, phase
 
 
@@ -111,6 +112,11 @@ def worker_load_start(path, capture_phase=None, load_nonce=None):
 
 
 def worker_load_complete(worker, path, before):
+    previous = getattr(worker, "_prime_hidden_observer", None)
+    worker._prime_hidden_observer = None
+    if previous is not None:
+        previous.close()
+    worker._prime_parity_state = None
     if before is None:
         return None
     plan, _ = settings()
@@ -167,8 +173,33 @@ def worker_load_complete(worker, path, before):
         "load_nonce": before["load_nonce"],
         "generation": worker._prime_parity_generation,
     }
+    observer = None
+    if hidden_vectors_enabled(plan):
+        require(native["enforce_eager"], "hidden-vector observation requires the reviewed eager sampler path")
+        mode = getattr(getattr(config, "compilation_config", None), "mode", None)
+        native["compilation_mode"] = getattr(mode, "value", mode)
+        require(native["compilation_mode"] == 0, "hidden-vector observation requires sampler compilation mode NONE")
+        from prime_rl.utils.hidden_observer import HiddenObserver
+
+        model = worker.model_runner.model
+        model = getattr(model, "runnable", model)
+        directory = (
+            Path(os.environ["PRIME_RL_PARITY_OUTPUT"])
+            / "hidden"
+            / phase
+            / f"sampler-{worker.rank}"
+            / f"generation-{result['generation']}"
+        )
+        observer = HiddenObserver(model, directory, result, sampler=True)
+    worker._prime_hidden_observer = observer
     worker._prime_parity_state = result
     return result
+
+
+def hidden_vectors_enabled(plan):
+    enabled = plan.get("capture_hidden_vectors", False)
+    require(type(enabled) is bool, "capture_hidden_vectors must be boolean")
+    return enabled
 
 
 def worker_state(worker):
@@ -516,6 +547,8 @@ def trainer_start(config, world):
 def trainer_loaded(journal, config, model):
     if journal is None:
         return
+    if hidden_vectors_enabled(journal.plan):
+        require(config.model.compile is None, "hidden-vector observation requires the reviewed uncompiled trainer path")
     checkpoint = verified_checkpoint(journal.plan, journal.phase, config.model.name)
     require(checkpoint == journal.active["payload"]["checkpoint"], "checkpoint changed during trainer load")
     journal.loaded(
@@ -527,6 +560,22 @@ def trainer_loaded(journal, config, model):
             "native_model_config": {k: v for k, v in config.model_dump(mode="json")["model"].items() if k != "name"},
         },
     )
+    if hidden_vectors_enabled(journal.plan):
+        from prime_rl.utils.hidden_observer import HiddenObserver
+
+        directory = Path(os.environ["PRIME_RL_PARITY_OUTPUT"]) / "hidden" / journal.phase / journal.engine
+        journal._hidden_observer = HiddenObserver(
+            model,
+            directory,
+            {
+                "plan": digest(journal.plan),
+                "phase": journal.phase,
+                "checkpoint": checkpoint,
+                "engine_id": journal.engine,
+                "policy_version": journal.spec["policy_version"],
+                "loaded_receipt": journal.ack["receipt"],
+            },
+        )
 
 
 def trainer_forward_start(journal, step, micro_step, sequence_lengths):

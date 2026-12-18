@@ -121,6 +121,17 @@ Token-chunk intermediates and backend workspace add to these figures. FP32
 backward GEMMs may substantially slow training; measure peak memory and step
 time on the real model before scaling.
 
+For a bounded parity diagnosis, the parity plan can set
+`"capture_hidden_vectors": true`. The default is false. This requires eager
+sampler execution with compilation mode NONE, an uncompiled trainer, explicit token positions and a model
+with `model.model.norm`. Every observed root forward writes CPU copies of the
+final norm's input, optional residual and output beside the parity receipts.
+The observer never replaces tensors or recomputes model values. Captures can be
+large and synchronously copy from the device, so use this only for focused
+probes. Before comparison, bind captured token IDs and positions to a unique
+retained probe; rows precede the next-token shift. Hook-on/off equivalence must
+be qualified on the actual GPU runtime. Captures alone do not qualify parity.
+
 ## RL trainer token exports
 
 For rollout debugging, enable trainer-side token export with `trainer.enable_token_export = true` (or `--enable-token-export` when running the trainer entrypoint directly). It writes one JSONL record per exported sequence. Single-run/fallback exports go under `output_dir/token_exports/step_<step>/rank_<rank>.jsonl`; multi-run trainer exports with packer metadata go under the owning run directory, `output_dir/<run_id>/token_exports/step_<run_step>/rank_<rank>.jsonl`. Each record stores aligned per-token arrays for token ids, loss mask, component weight streams (rl/ce/ref_kl), advantages, entropy, mismatch KL, inference/trainer logprobs, importance ratios, probability deltas, and masking diagnostics. It does not decode token text in the trainer.
