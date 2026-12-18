@@ -501,10 +501,17 @@ def run(request, root, plan):
 
     def launch(name, argv, role, extra):
         log = (root / (name + ".log")).open("xb")
+        # The child inherits our brief signal mask; clear it before native exec.
+        command = [
+            sys.executable,
+            "-c",
+            "import os,signal,sys; signal.pthread_sigmask(signal.SIG_SETMASK, []); os.execv(sys.argv[1],sys.argv[1:])",
+            *argv,
+        ]
         with blocked_shutdown_signals():
             try:
                 process = subprocess.Popen(
-                    argv,
+                    command,
                     env={**devices_environment(request["devices"][role]), **environment, **extra},
                     stdin=subprocess.DEVNULL,
                     stdout=log,
