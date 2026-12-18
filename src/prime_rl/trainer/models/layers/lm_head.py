@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import types
 from typing import TypedDict
 
@@ -35,9 +36,10 @@ def cast_float_and_contiguous(output: PrimeLmOutput) -> PrimeLmOutput:
 
 
 class FusedOutputLinear(torch.nn.Linear):
-    def __init__(self, in_features: int, out_features: int, chunk_size: int):
+    def __init__(self, in_features: int, out_features: int, chunk_size: int, *, fp32_output: bool = False):
         super().__init__(in_features, out_features, bias=False)
         self.chunk_size = chunk_size
+        self.fp32_output = fp32_output
 
     def forward(
         self,
@@ -54,7 +56,7 @@ class FusedOutputLinear(torch.nn.Linear):
         inv_t = 1.0 / temperature.reshape(b * s).contiguous()  # [N]
 
         logprobs, entropy = _SequenceChunkedLogProbEntropyFn.apply(
-            hidden_states, self.weight, labels, inv_t, self.chunk_size
+            hidden_states, self.weight, labels, inv_t, self.chunk_size, self.fp32_output
         )
 
         logprobs = logprobs.reshape(b, s)
@@ -86,6 +88,110 @@ def _online_logsumexp_and_weighted_update(
     return m_new, s_new, t_new
 
 
+def validate_fp32_lm_head_precision(device: torch.device) -> dict[str, object]:
+    """Check GPU policy without mutating process-global backend settings."""
+    if device.type != "cuda":
+        return {}
+    matmul = torch.backends.cuda.matmul
+    policy = {
+        "float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "fp32_precision": getattr(matmul, "fp32_precision", "ieee"),
+        "parent_fp32_precision": getattr(torch.backends, "fp32_precision", "ieee"),
+        "cuda_fp32_precision": getattr(torch.backends.cuda, "fp32_precision", "none"),
+        "allow_tf32": matmul.allow_tf32,
+        "allow_fp16_accumulation": matmul.allow_fp16_accumulation,
+        "allow_fp16_reduced_precision_reduction": matmul.allow_fp16_reduced_precision_reduction,
+        "allow_bf16_reduced_precision_reduction": matmul.allow_bf16_reduced_precision_reduction,
+        "rocm": torch.version.hip,
+        "environment": {
+            name: os.environ.get(name)
+            for name in (
+                "NVIDIA_TF32_OVERRIDE",
+                "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
+                "HIPBLASLT_ALLOW_TF32",
+                "TORCH_BLAS_PREFER_HIPBLASLT",
+            )
+        },
+    }
+    if (
+        policy["float32_matmul_precision"] != "highest"
+        or policy["allow_tf32"]
+        or policy["fp32_precision"] not in ("ieee", "none")
+        or (
+            policy["fp32_precision"] == "none"
+            and any(policy[name] not in ("ieee", "none") for name in ("parent_fp32_precision", "cuda_fp32_precision"))
+        )
+        or (torch.version.hip is None and os.environ.get("NVIDIA_TF32_OVERRIDE", "0") != "0")
+    ):
+        raise RuntimeError("enable_fp32_lm_head requires matmul_precision='highest' and IEEE FP32 GPU matmul")
+    # These cuBLAS controls do not govern the ROCm FP32-compute path.
+    if torch.version.hip is None and any(
+        policy[name]
+        for name in (
+            "allow_fp16_accumulation",
+            "allow_fp16_reduced_precision_reduction",
+            "allow_bf16_reduced_precision_reduction",
+        )
+    ):
+        raise RuntimeError(
+            "enable_fp32_lm_head requires CUDA matmul allow_fp16_accumulation, "
+            "allow_fp16_reduced_precision_reduction and allow_bf16_reduced_precision_reduction=False"
+        )
+    return policy
+
+
+def _fp32_projection(hidden: Tensor, weight: Tensor) -> Tensor:
+    if hidden.dtype != weight.dtype or hidden.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError("FP32 LM-head projection requires matching FP16, BF16, or FP32 operands")
+    if hidden.device.type not in ("cpu", "cuda"):
+        raise ValueError("FP32 LM-head projection supports CPU reference execution and CUDA/ROCm GPUs")
+    validate_fp32_lm_head_precision(hidden.device)
+    with torch.autocast(device_type=hidden.device.type, enabled=False):
+        if hidden.device.type == "cpu":
+            return torch.mm(hidden.float(), weight.float().t())
+        if hidden.dtype == torch.float32:
+            return torch.mm(hidden, weight.t())
+        return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
+
+
+def _fp32_backward(ctx, grad_logprobs: Tensor) -> tuple[Tensor | None, Tensor | None]:
+    hidden, weight, labels, inv_temperature, logz = ctx.saved_tensors
+    validate_fp32_lm_head_precision(hidden.device)
+    needs_hidden, needs_weight = ctx.needs_input_grad[:2]
+    grad_hidden = torch.zeros_like(hidden, dtype=torch.float32) if needs_hidden else None
+    grad_weight = torch.empty_like(weight) if needs_weight else None
+    vocab_chunk_size = min(weight.shape[0], 8192)
+
+    with torch.autocast(device_type=hidden.device.type, enabled=False):
+        for vocab_start in range(0, weight.shape[0], vocab_chunk_size):
+            vocab_end = min(vocab_start + vocab_chunk_size, weight.shape[0])
+            weight_chunk = weight[vocab_start:vocab_end]
+            weight_float = weight_chunk.float() if needs_hidden else None
+            # Keep the FP32 weight accumulator vocabulary-chunked, not V x H.
+            grad_weight_chunk = torch.zeros_like(weight_chunk, dtype=torch.float32) if needs_weight else None
+            for start in range(0, hidden.shape[0], ctx.chunk_size):
+                end = min(start + ctx.chunk_size, hidden.shape[0])
+                hidden_chunk = hidden[start:end]
+                inv_t = inv_temperature[start:end].unsqueeze(-1)
+                logits = _fp32_projection(hidden_chunk, weight_chunk) * inv_t
+                probs = torch.exp(logits - logz[start:end].unsqueeze(-1))
+                upstream = grad_logprobs[start:end].float()
+                grad_logits = -upstream.unsqueeze(-1) * probs
+                selected = (labels[start:end] >= vocab_start) & (labels[start:end] < vocab_end)
+                if torch.any(selected):
+                    indices = (labels[start:end][selected] - vocab_start).long()
+                    grad_logits[selected, indices] += upstream[selected]
+                grad_logits *= inv_t
+                if needs_hidden:
+                    grad_hidden[start:end].addmm_(grad_logits, weight_float)
+                if needs_weight:
+                    grad_weight_chunk.addmm_(grad_logits.t(), hidden_chunk.float())
+            if needs_weight:
+                grad_weight[vocab_start:vocab_end].copy_(grad_weight_chunk)
+            del weight_float, grad_weight_chunk
+    return grad_hidden.to(hidden.dtype) if needs_hidden else None, grad_weight
+
+
 class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
     @staticmethod
     def forward(  # type: ignore[override]
@@ -95,6 +201,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         labels: torch.Tensor,  # [N]
         inv_temperature: torch.Tensor,  # [N]
         chunk_size: int,
+        fp32_output: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Returns per-token logprobs and entropy by chunking over flattened sequence tokens.
@@ -131,7 +238,9 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             for vocab_start in range(0, vocab, vocab_chunk_size):
                 vocab_end = min(vocab_start + vocab_chunk_size, vocab)
                 weight_chunk = weight[vocab_start:vocab_end]
-                logits_chunk = hidden_chunk @ weight_chunk.t()
+                logits_chunk = (
+                    _fp32_projection(hidden_chunk, weight_chunk) if fp32_output else hidden_chunk @ weight_chunk.t()
+                )
                 scaled_logits = logits_chunk.to(torch.float32) * inv_t_chunk
 
                 m, s, t = _online_logsumexp_and_weighted_update(m, s, t, scaled_logits)
@@ -148,6 +257,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
 
         ctx.save_for_backward(hidden, weight, labels, inv_temperature, logz)
         ctx.chunk_size = chunk_size
+        ctx.fp32_output = fp32_output
 
         return logprobs, entropy
 
@@ -156,6 +266,10 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         assert grad_entropy is None or torch.all(grad_entropy == 0.0), (
             "Backward through entropy is not implemented in FusedOutputLinear"
         )
+
+        if ctx.fp32_output:
+            grad_hidden, grad_weight = _fp32_backward(ctx, grad_logprobs)
+            return grad_hidden, grad_weight, None, None, None, None
 
         hidden, weight, labels, inv_temperature, logz = ctx.saved_tensors
         chunk_size: int = ctx.chunk_size
@@ -195,12 +309,14 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 if needs_weight:
                     grad_weight[vocab_start:vocab_end].add_(grad_logits.to(weight.dtype).t() @ hidden_chunk)
 
-        return grad_hidden, grad_weight, None, None, None
+        return grad_hidden, grad_weight, None, None, None, None
 
 
 def inject_prime_lm_head(
     model: nn.Module,
     chunk_size: int | None = None,
+    *,
+    fp32_output: bool = False,
 ) -> None:
     """
     Inject a PrimeRL LM head into a model.
@@ -212,6 +328,7 @@ def inject_prime_lm_head(
         model: The model to wrap.
         chunk_size: When set to an int, uses FusedOutputLinear with sequence-token chunked
             logprob/entropy computation.
+        fp32_output: Compute fused projection and gradient accumulation in FP32.
     """
     # Guards so we have nicer error messages when a non-standard model is used
     assert hasattr(model, "model"), f"model doesnt have backbone in model.model:\n{model}"
@@ -226,6 +343,8 @@ def inject_prime_lm_head(
 
     # Check for Gemma-style softcapping - dispatch to specialized implementation.
     final_logit_softcapping = get_final_logit_softcapping(model.config)
+    if fp32_output and (chunk_size is None or final_logit_softcapping):
+        raise ValueError("FP32 LM-head projection requires a fused head without logit softcapping")
     if final_logit_softcapping:
         from prime_rl.trainer.models.layers.lm_head_gemma import inject_gemma_lm_head
 
@@ -237,7 +356,10 @@ def inject_prime_lm_head(
     if isinstance(chunk_size, int):
         logger.info(f"Injecting chunked LM head with chunk size {chunk_size}")
         model.lm_head = FusedOutputLinear(
-            in_features=old_lm_head.in_features, out_features=old_lm_head.out_features, chunk_size=chunk_size
+            in_features=old_lm_head.in_features,
+            out_features=old_lm_head.out_features,
+            chunk_size=chunk_size,
+            fp32_output=fp32_output,
         )
     else:
         logger.info("Injecting vanilla LM head")

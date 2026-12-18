@@ -225,7 +225,19 @@ class ModelConfig(BaseModelConfig):
     """Debugging knobs for the model and distributed training."""
 
     fused_lm_head_token_chunk_size: int | Literal["disabled"] = 1024
-    """Flattened token chunk size for the fused LM head. ``int >= 1`` sets the tokens per LM-head chunk explicitly; ``disabled`` uses the vanilla LM head. SFT training silently disables this (not supported yet)."""
+    """Flattened token chunk size for the fused LM head. ``int >= 1`` sets the tokens per LM-head chunk explicitly; ``disabled`` uses the vanilla LM head."""
+
+    enable_fp32_lm_head: bool = False
+    """Opt into FP32 fused LM-head logits and gradient accumulation, casting final gradients to the input dtypes. Requires an unquantized, non-softcapped fused head. GPU BF16/FP16 projection requires native torch.mm(out_dtype=float32); unsupported runtimes fail rather than change precision. CPU reference execution upcasts operands. Optimization and reduction dtypes are unchanged."""
+
+    @model_validator(mode="after")
+    def fp32_lm_head_requires_fused_unquantized(self):
+        if self.enable_fp32_lm_head:
+            if not isinstance(self.fused_lm_head_token_chunk_size, int) or self.fused_lm_head_token_chunk_size < 1:
+                raise ValueError("enable_fp32_lm_head requires a positive fused_lm_head_token_chunk_size")
+            if self.quantization is not None:
+                raise ValueError("enable_fp32_lm_head does not support quantized models")
+        return self
 
     @model_validator(mode="after")
     def trust_remote_code_only_with_hf(self):

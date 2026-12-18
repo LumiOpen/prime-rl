@@ -51,7 +51,11 @@ from prime_rl.trainer.models.layers.checkpointing import (
     supports_selective_activation_checkpointing,
 )
 from prime_rl.trainer.models.layers.fp8_linear import replace_linear_with_fp8_blockwise_linear
-from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
+from prime_rl.trainer.models.layers.lm_head import (
+    FusedOutputLinear,
+    inject_prime_lm_head,
+    validate_fp32_lm_head_precision,
+)
 from prime_rl.trainer.models.layers.moe import LatentMoE, MoE, TokenChoiceTopKRouter
 from prime_rl.trainer.models.layers.mxfp8_grouped_gemm import apply_mxfp8_moe_grouped_gemm
 from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
@@ -1295,7 +1299,10 @@ def setup_model(
     if isinstance(config.fused_lm_head_token_chunk_size, int):
         lm_head_chunk_size = config.fused_lm_head_token_chunk_size
 
-    inject_prime_lm_head(model, chunk_size=lm_head_chunk_size)
+    if config.enable_fp32_lm_head:
+        policy = validate_fp32_lm_head_precision(torch.device("cuda"))
+        logger.info(f"FP32 LM-head matmul policy: {policy}")
+    inject_prime_lm_head(model, chunk_size=lm_head_chunk_size, fp32_output=config.enable_fp32_lm_head)
 
     apply_quantization(model, config)
 
@@ -1363,6 +1370,8 @@ def setup_model(
             load_dcp_from_hf(model, config, parallel_dims)
 
     _reset_runtime_moe_buffers(model)
+    if config.enable_fp32_lm_head and not (isinstance(model.lm_head, FusedOutputLinear) and model.lm_head.fp32_output):
+        raise RuntimeError("enable_fp32_lm_head did not retain an FP32 fused LM head after model setup")
     return model
 
 

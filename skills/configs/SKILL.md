@@ -89,6 +89,38 @@ becomes zero; BOS insertion and tokenizer compatibility must agree across server
 
 In TOML, an empty section header (`[ckpt]`) does the same.
 
+## Trainer LM-head precision
+
+For an explicit precision experiment, set `trainer.model.enable_fp32_lm_head = true`.
+It requires a positive fused-head token chunk size and an unquantized model without
+logit softcapping. The head produces FP32 logits and accumulates gradients in FP32
+before casting final gradients to their input dtypes. It does not change
+`optimization_dtype` or `reduce_dtype`. CUDA/ROCm needs native
+`torch.mm(..., out_dtype=torch.float32)` support; CPU tests use operand upcasting.
+Unsupported GPU kernels fail. Set `trainer.matmul_precision = "highest"`; the
+head rejects TF32/reduced FP32 policy without changing global settings. CUDA also
+requires `torch.backends.cuda.matmul.allow_fp16_accumulation`,
+`allow_fp16_reduced_precision_reduction` and
+`allow_bf16_reduced_precision_reduction` to be false at process setup. ROCm uses
+its native FP32 compute path. Backend policy is logged when installing the head.
+GPU numerical qualification is still required for the exact runtime/container.
+Sampler `inference.enable_fp32_lm_head` is a separate choice; qualify the exact
+trainer/sampler pair after changing either setting.
+The trainer consumes `ref_logprobs` supplied by the orchestration/teacher path;
+this model flag does not change that separately configured reference scorer.
+With tied embeddings, the final head gradient still combines with the embedding
+gradient in the parameter dtype; this option changes only head computation.
+
+The FP32 weight-gradient accumulator is limited to 8,192 vocabulary rows at a
+time. Its accumulator and FP32 weight operand together need up to `8 * 8192 * H`
+bytes for hidden width `H` (256 MiB at `H=4096`). The hidden-gradient accumulator
+uses `4*N*H` bytes for `N` flattened microbatch tokens; the final BF16/FP16 cast
+temporarily adds `2*N*H` bytes. At `H=4096` and `N=65536` these are 1 GiB and
+512 MiB respectively. The final weight gradient still uses the parameter dtype.
+Token-chunk intermediates and backend workspace add to these figures. FP32
+backward GEMMs may substantially slow training; measure peak memory and step
+time on the real model before scaling.
+
 ## RL trainer token exports
 
 For rollout debugging, enable trainer-side token export with `trainer.enable_token_export = true` (or `--enable-token-export` when running the trainer entrypoint directly). It writes one JSONL record per exported sequence. Single-run/fallback exports go under `output_dir/token_exports/step_<step>/rank_<rank>.jsonl`; multi-run trainer exports with packer metadata go under the owning run directory, `output_dir/<run_id>/token_exports/step_<run_step>/rank_<rank>.jsonl`. Each record stores aligned per-token arrays for token ids, loss mask, component weight streams (rl/ce/ref_kl), advantages, entropy, mismatch KL, inference/trainer logprobs, importance ratios, probability deltas, and masking diagnostics. It does not decode token text in the trainer.
