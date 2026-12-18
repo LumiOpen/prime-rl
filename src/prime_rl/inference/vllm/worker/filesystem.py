@@ -11,6 +11,8 @@ from prime_rl.utils.parity_capture import (
     worker_load_start,
     worker_state,
 )
+from prime_rl.utils.rl_observation import audit, observe_reload
+from prime_rl.utils.rl_observation import worker_state as observed_worker_state
 
 # This is to get type hints for the Worker class but not actually extend it at runtime as this is required by vLLM worker extension
 if TYPE_CHECKING:
@@ -32,7 +34,9 @@ class FileSystemWeightUpdateWorker(Worker):
         """No-op RPC used by the API server liveness endpoint."""
         return None
 
-    def update_weights_from_path(self, weight_path: str, capture_phase: str | None = None, load_nonce: str | None = None) -> dict | None:
+    def update_weights_from_path(
+        self, weight_path: str, capture_phase: str | None = None, load_nonce: str | None = None
+    ) -> dict | None:
         """Update weights from a specified path in shared filesystem containing a HF-compatible checkpoint."""
         worker_invalidate_capture(self)
         capture = worker_load_start(weight_path, capture_phase, load_nonce)
@@ -56,13 +60,17 @@ class FileSystemWeightUpdateWorker(Worker):
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
         )
         weights_iterator = model_loader._get_weights_iterator(local_source)
-        load_weights_checkpoint_layerwise(
-            model,
-            weights_iterator,
-            self.model_runner.model_config,
-            self.vllm_config,
-        )
+        with observe_reload(self, weight_path, model):
+            load_weights_checkpoint_layerwise(
+                model,
+                weights_iterator,
+                self.model_runner.model_config,
+                self.vllm_config,
+            )
         return worker_load_complete(self, weight_path, capture)
+
+    def rl_observation_state(self) -> dict | None:
+        return audit(lambda: observed_worker_state(self))
 
     def parity_weight_state(self) -> dict:
         return worker_state(self)

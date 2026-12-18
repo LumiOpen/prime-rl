@@ -6,6 +6,7 @@ from prime_rl.trainer.runs import get_multi_run_manager
 from prime_rl.transport.base import MicroBatchReceiver, MicroBatchSender, TrainingBatchReceiver, TrainingBatchSender
 from prime_rl.transport.types import MicroBatch, TrainingBatch
 from prime_rl.utils.pathing import get_rollout_dir, get_step_path, sync_wait_for_path
+from prime_rl.utils.rl_observation import ObservationError, observe_batch
 
 BATCH_FILE_TMP_NAME = "train_rollouts.bin.tmp"
 BATCH_FILE_NAME = "train_rollouts.bin"
@@ -32,6 +33,7 @@ class FileSystemTrainingBatchSender(TrainingBatchSender):
         with open(tmp_path, "wb") as f:
             f.write(buffer)
         tmp_path.rename(step_path / BATCH_FILE_NAME)
+        observe_batch("batch_sent", buffer, step_path / BATCH_FILE_NAME)
 
 
 class FileSystemTrainingBatchReceiver(TrainingBatchReceiver):
@@ -98,11 +100,15 @@ class FileSystemTrainingBatchReceiver(TrainingBatchReceiver):
             if batch_path.exists():
                 try:
                     with open(batch_path, "rb") as f:
-                        batch: TrainingBatch = self.decoder.decode(f.read())
+                        buffer = f.read()
+                        batch: TrainingBatch = self.decoder.decode(buffer)
+                    observe_batch("batch_received", buffer, batch_path)
                     batch.run_idx = idx
                     batches.append(batch)
                     # Increment received step to avoid reading the same file again
                     self._received_steps[idx] = self._get_received_step(idx) + 1
+                except ObservationError:
+                    raise
                 except Exception as e:
                     self.logger.error(f"Error loading rollouts for run {idx}: {e}")
         return batches

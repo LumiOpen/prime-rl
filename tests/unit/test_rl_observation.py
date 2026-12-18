@@ -1,0 +1,541 @@
+import asyncio
+import copy
+import subprocess
+import sys
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import msgspec
+import pytest
+import torch
+
+from prime_rl.transport.types import TrainingBatch, TrainingSample
+from prime_rl.utils import rl_observation as obs
+
+
+@pytest.fixture
+def observed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(obs.ENV, str(tmp_path / "audit"))
+    monkeypatch.setenv(obs.ID_ENV, str(uuid.uuid4()))
+    monkeypatch.delenv("PRIME_RL_OBSERVATION_REQUIRED", raising=False)
+    return tmp_path / "audit"
+
+
+def model_worker(tmp_path):
+    from safetensors.torch import save_file
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"weight": torch.ones(2, 3)}, str(source / "model.safetensors"))
+    model = torch.nn.Linear(3, 2, bias=False)
+    return (
+        SimpleNamespace(
+            rank=0,
+            model_runner=SimpleNamespace(model=model, model_config=SimpleNamespace(model=str(source))),
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1, tensor_parallel_size=1),
+                lora_config=None,
+                speculative_config=None,
+                kv_transfer_config=None,
+            ),
+        ),
+        model,
+        source,
+    )
+
+
+def reload_broadcast(worker, model, step):
+    from safetensors.torch import load_file, save_file
+
+    path = Path("run") / "broadcasts" / f"step_{step}"
+    path.mkdir(parents=True)
+    save_file(
+        {name: parameter.detach() + 1 for name, parameter in model.named_parameters()}, path / "model.safetensors"
+    )
+    obs.observe_broadcast(path, "run", step, "test-run")
+    with obs.observe_reload(worker, path, model):
+        model.load_state_dict(load_file(path / "model.safetensors"))
+
+
+def sample():
+    return TrainingSample(
+        token_ids=[1, 2, 3],
+        mask=[False, False, True],
+        logprobs=[0.0, 0.0, -0.125],
+        temperatures=[1.0] * 3,
+        env_name="test",
+    )
+
+
+def record_batch(step, samples):
+    wire = msgspec.msgpack.encode(TrainingBatch(examples=samples, step=step))
+    obs.observe_batch("batch_sent", wire, f"run/rollouts/step_{step}/train_rollouts.bin")
+    obs.observe_batch("batch_received", wire, f"run/rollouts/step_{step}/train_rollouts.bin")
+    for idx, s in enumerate(samples):
+        obs.observe_export(
+            {
+                "step": step,
+                "export_step": step,
+                "rank": 0,
+                "micro_step": 0,
+                "export_sequence_idx": idx,
+                "run_id": "test-run",
+                "token_ids": s.token_ids,
+                "loss_mask": s.mask,
+                "inference_logprobs": s.logprobs,
+            }
+        )
+
+
+def record_request(worker, s, identity="r1", change_during_request=False):
+    class Engine:
+        async def collective_rpc(self, method):
+            assert method == "rl_observation_state"
+            return [copy.deepcopy(obs.worker_state(worker))]
+
+    async def run():
+        engine = Engine()
+        request = SimpleNamespace(stream=False, features=None, token_ids=s.token_ids[:2], cache_salt="1")
+        context = await obs.request_started(engine, request, identity)
+        if change_during_request:
+            worker._prime_rl_observation = {**worker._prime_rl_observation, "generation": 999}
+        result = SimpleNamespace(
+            token_ids=s.token_ids[2:], logprobs=[{s.token_ids[2]: SimpleNamespace(logprob=s.logprobs[2])}]
+        )
+        await obs.request_completed(engine, context, SimpleNamespace(outputs=[result]))
+
+    asyncio.run(run())
+
+
+def test_disabled_observation_does_no_work(tmp_path, monkeypatch):
+    monkeypatch.delenv(obs.ENV, raising=False)
+    assert obs.audit(lambda: pytest.fail("must not run")) is None
+    with obs.observe_reload(None, None, None):
+        pass
+    assert not list(tmp_path.iterdir())
+
+
+def test_default_observer_import_does_not_import_runtime_frameworks():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import prime_rl.utils.rl_observation; assert not {'torch', 'vllm', 'transformers'} & sys.modules.keys()",
+        ],
+        check=True,
+    )
+
+
+def test_optional_errors_do_not_fail_execution_but_required_errors_do(observed, monkeypatch, caplog):
+    assert obs.audit(lambda: 1 / 0) is None
+    assert "observation incomplete" in caplog.text
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
+    with pytest.raises(obs.ObservationError, match="division"):
+        obs.audit(lambda: 1 / 0)
+
+
+def test_receipts_detect_modification_and_order(observed):
+    obs.emit("first", value=1)
+    obs.emit("second", value=2)
+    assert len(obs.read_journals(observed)) == 2
+    path = next(observed.glob("*.jsonl"))
+    text = path.read_text().replace('"value": 2', '"value": 3')
+    path.write_text(text)
+    with pytest.raises(ValueError, match="invalid observation journal"):
+        obs.read_journals(observed)
+
+
+def test_one_process_writer_serializes_threads_and_rejects_copied_journal(observed):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda n: obs.emit("thread", n=n), range(24)))
+    assert len(list(observed.glob("*.jsonl"))) == 1
+    assert [r["sequence"] for r in obs.read_journals(observed)] == list(range(24))
+    path = next(observed.glob("*.jsonl"))
+    (observed / "duplicate.jsonl").write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="invalid observation journal"):
+        obs.read_journals(observed)
+
+
+def test_source_manifest_hashes_all_shards_and_detects_change(tmp_path):
+    _, _, source = model_worker(tmp_path)
+    (source / "model-2.safetensors").write_bytes(b"second shard")
+    manifest = obs.checkpoint_manifest(source)
+    assert set(manifest["files"]) == {"model.safetensors", "model-2.safetensors"}
+    (source / "model-2.safetensors").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="bytes changed during weight load"):
+        obs.unchanged_manifest(manifest)
+
+
+def test_source_byte_change_with_preserved_size_and_mtime_is_rejected(tmp_path):
+    import os
+
+    _, _, source = model_worker(tmp_path)
+    path = source / "model.safetensors"
+    before = path.stat()
+    manifest = obs.checkpoint_manifest(source)
+    content = bytearray(path.read_bytes())
+    content[-1] ^= 1
+    path.write_bytes(content)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(ValueError, match="bytes changed"):
+        obs.unchanged_manifest(manifest)
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_successful_reload_scopes_sampled_change(observed, tmp_path, change):
+    worker, model, source = model_worker(tmp_path)
+    with obs.observe_reload(worker, source, model):
+        if change:
+            with torch.no_grad():
+                model.weight.add_(1)
+    state = obs.worker_state(worker)
+    assert state["generation"] == 1
+    row = next(r for r in obs.read_journals(observed) if r["event"] == "worker_load_completed")
+    assert row["payload"]["sampled_change"] == ("observed" if change else "inconclusive")
+
+
+def test_failed_reload_never_acks_or_leaves_old_state_usable(observed, tmp_path):
+    worker, model, source = model_worker(tmp_path)
+    with pytest.raises(RuntimeError, match="native loader failed"):
+        with obs.observe_reload(worker, source, model):
+            raise RuntimeError("native loader failed")
+    with pytest.raises(ValueError, match="incomplete observed load"):
+        obs.worker_state(worker)
+    assert not any(r["event"] == "worker_load_completed" for r in obs.read_journals(observed))
+
+
+def test_observation_failure_does_not_retain_stale_worker_state(observed, tmp_path):
+    worker, model, source = model_worker(tmp_path)
+    obs.worker_state(worker)
+    with obs.observe_reload(worker, source / "missing", model):
+        pass
+    with pytest.raises(ValueError, match="incomplete observed load"):
+        obs.worker_state(worker)
+
+
+def test_real_serialized_batch_matches_request_and_consumed_updated_tokens(observed, tmp_path):
+    worker, model, _ = model_worker(tmp_path)
+    reload_broadcast(worker, model, 1)
+    s = sample()
+    record_request(worker, s)
+    record_batch(3, [s])
+    result = obs.verify(observed)
+    assert result["samples_from_observed_trainer_reload"] == 1
+    assert result["status"] == "observed_sampler_to_trainer_token_flow"
+    assert result["completed_run"] is False
+    assert result["optimizer_steps_verified"] is False
+    assert result["joined_samples"][0]["step"] == 3
+
+
+def test_multiple_updates_join_each_actual_wire_batch(observed, tmp_path):
+    worker, model, _ = model_worker(tmp_path)
+    for step in range(1, 4):
+        if step > 1:
+            reload_broadcast(worker, model, step - 1)
+        s = sample()
+        s.token_ids[-1] += step
+        record_request(worker, s, identity=f"r{step}")
+        record_batch(step, [s])
+    result = obs.verify(observed)
+    assert result["samples_from_observed_trainer_reload"] == 2
+    assert [j["step"] for j in result["joined_samples"]] == [1, 2, 3]
+
+
+def test_parameter_sampling_handles_noncontiguous_and_ignores_unobserved_change():
+    model = torch.nn.Module()
+    model.register_parameter("weight", torch.nn.Parameter(torch.arange(100.0).reshape(10, 10).T))
+    before = obs.parameter_sample(model)
+    selected = {i * 99 // 16 for i in range(17)}
+    index = next(i for i in range(100) if i not in selected)
+    with torch.no_grad():
+        model.weight[index // 10, index % 10] += 1
+    assert obs.parameter_sample(model) == before
+
+
+def test_optional_missing_worker_state_leaves_request_unobserved(observed, monkeypatch):
+    class Engine:
+        async def collective_rpc(self, method):
+            return [None]
+
+    request = SimpleNamespace(stream=False, features=None, token_ids=[1], cache_salt="0")
+    assert asyncio.run(obs.request_started(Engine(), request, "r")) is None
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
+    with pytest.raises(obs.ObservationError, match="missing worker"):
+        asyncio.run(obs.request_started(Engine(), request, "r"))
+
+
+def test_initial_policy_consumption_is_inconclusive(observed, tmp_path):
+    worker, _, _ = model_worker(tmp_path)
+    s = sample()
+    record_request(worker, s)
+    record_batch(1, [s])
+    assert obs.verify(observed)["status"] == "inconclusive_no_observed_trainer_reload"
+
+
+@pytest.mark.parametrize("mismatch", ["checkpoint", "generation"])
+def test_stable_mixed_tp_worker_states_are_rejected(observed, tmp_path, mismatch):
+    worker, model, source = model_worker(tmp_path)
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    other, other_model, other_source = model_worker(second_dir)
+    other.rank = 1
+    worker.vllm_config.parallel_config.tensor_parallel_size = 2
+    other.vllm_config.parallel_config.tensor_parallel_size = 2
+    if mismatch == "checkpoint":
+        from safetensors.torch import save_file
+
+        save_file({"weight": torch.ones(2, 3) * 2}, str(other_source / "model.safetensors"))
+    with obs.observe_reload(worker, source, model):
+        with torch.no_grad():
+            model.weight.add_(1)
+    for _ in range(2 if mismatch == "generation" else 1):
+        with obs.observe_reload(other, other_source, other_model):
+            with torch.no_grad():
+                other_model.weight.add_(1)
+    workers = [obs.worker_state(worker), obs.worker_state(other)]
+    start = obs.emit("request_started", request_id="mixed", workers=workers, tensor_parallel_size=2)
+    s = sample()
+    obs.emit(
+        "request_completed",
+        request_id="mixed",
+        start_receipt=start,
+        workers=workers,
+        stable_worker_generations=True,
+        samples=[obs.sample_identity(s.token_ids, s.mask, s.logprobs)],
+    )
+    record_batch(1, [s])
+    with pytest.raises(ValueError, match="mixed checkpoint"):
+        obs.verify(observed)
+
+
+@pytest.mark.parametrize("mismatch", ["run_directory", "run_id"])
+def test_multiple_training_runs_are_explicitly_rejected(observed, tmp_path, mismatch):
+    worker, _, _ = model_worker(tmp_path)
+    s = sample()
+    record_request(worker, s)
+    record_batch(1, [s])
+    rows = obs.read_journals(observed)
+    if mismatch == "run_directory":
+        original = next(r["payload"] for r in rows if r["event"] == "batch_sent")
+        payload = {**original, "path": "other/path", "run_directory": "other/run", "step": 2}
+        for event in ["batch_sent", "batch_received"]:
+            obs.emit(event, **payload)
+    else:
+        payload = next(r["payload"] for r in rows if r["event"] == "trainer_tokens")
+        obs.emit("trainer_tokens", **{**payload, "run_id": "other"})
+    with pytest.raises(ValueError, match="exactly one training run"):
+        obs.verify(observed)
+
+
+@pytest.mark.parametrize("kind", ["missing_request", "changed_generation", "ambiguous_generation", "missing_trainer"])
+def test_incomplete_or_ambiguous_evidence_never_passes(observed, tmp_path, kind):
+    worker, model, source = model_worker(tmp_path)
+    s = sample()
+    if kind != "missing_request":
+        record_request(worker, s, change_during_request=kind == "changed_generation")
+    if kind == "ambiguous_generation":
+        with obs.observe_reload(worker, source, model):
+            with torch.no_grad():
+                model.weight.add_(1)
+        record_request(worker, s, identity="r2")
+    if kind == "missing_trainer":
+        wire = msgspec.msgpack.encode(TrainingBatch(examples=[s], step=1))
+        for event in ["batch_sent", "batch_received"]:
+            obs.observe_batch(event, wire, "path")
+    else:
+        record_batch(1, [s])
+    with pytest.raises(ValueError):
+        obs.verify(observed)
+
+
+def test_real_serialized_batch_payload_drift_is_detected(observed, tmp_path):
+    worker, _, _ = model_worker(tmp_path)
+    s = sample()
+    record_request(worker, s)
+    wire = msgspec.msgpack.encode(TrainingBatch(examples=[s], step=1))
+    obs.observe_batch("batch_sent", wire, "path")
+    s.logprobs[2] = -0.25
+    wire = msgspec.msgpack.encode(TrainingBatch(examples=[s], step=1))
+    obs.observe_batch("batch_received", wire, "path")
+    with pytest.raises(ValueError, match="batches differ"):
+        obs.verify(observed)
+
+
+def test_fp32_logprob_identity_preserves_mask_and_token_identity():
+    a = obs.sample_identity([1, 2], [False, True], [999, -0.1])
+    b = obs.sample_identity([1, 2], [False, True], [0, float(torch.tensor(-0.1))])
+    assert a == b
+    assert a != obs.sample_identity([1, 3], [False, True], [0, -0.1])
+    with pytest.raises(ValueError, match="nonfinite"):
+        obs.sample_identity([1], [True], [float("nan")])
+
+
+def test_bool_and_integer_masks_have_identical_identity():
+    assert obs.sample_identity([1, 2], [False, True], [0, -0.1]) == obs.sample_identity([1, 2], [0, 1], [0, -0.1])
+    with pytest.raises(ValueError, match="0/1 masks"):
+        obs.sample_identity([1, 2], [0, 2], [0, -0.1])
+
+
+def test_all_false_mask_is_recorded_but_unsupported_for_verification(observed, monkeypatch):
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
+    s = sample()
+    s.mask = [False] * len(s.token_ids)
+    wire = msgspec.msgpack.encode(TrainingBatch(examples=[s], step=1))
+    for event in ["batch_sent", "batch_received"]:
+        obs.observe_batch(event, wire, "run/rollouts/step_1/train_rollouts.bin")
+    assert len(obs.read_journals(observed)) == 2
+    with pytest.raises(ValueError, match="unsupported shipped sample: no supervised tokens"):
+        obs.verify(observed)
+
+
+def test_relative_absolute_and_symlink_paths_normalize_to_one_batch(observed, tmp_path):
+    worker, _, _ = model_worker(tmp_path)
+    s = sample()
+    record_request(worker, s)
+    record_batch(1, [s])
+    sent = next(r["payload"] for r in obs.read_journals(observed) if r["event"] == "batch_sent")
+    assert sent["path"] == str(tmp_path / "run/rollouts/step_1/train_rollouts.bin")
+    Path("alias").symlink_to(tmp_path / "run", target_is_directory=True)
+    wire = msgspec.msgpack.encode(TrainingBatch(examples=[s], step=2))
+    obs.observe_batch("path_probe", wire, "alias/rollouts/step_2/train_rollouts.bin")
+    assert obs.read_journals(observed)[-1]["payload"]["path"] == str(
+        tmp_path / "run/rollouts/step_2/train_rollouts.bin"
+    )
+
+
+def test_duplicate_completion_cannot_justify_duplicate_shipped_samples(observed, tmp_path):
+    worker, _, _ = model_worker(tmp_path)
+    s = sample()
+    record_request(worker, s)
+    completion = next(r for r in obs.read_journals(observed) if r["event"] == "request_completed")
+    obs.emit("request_completed", **completion["payload"])
+    record_batch(1, [s, s])
+    with pytest.raises(ValueError, match="duplicate request completion"):
+        obs.verify(observed)
+
+
+def test_duplicate_request_identity_is_rejected(observed, tmp_path):
+    worker, _, _ = model_worker(tmp_path)
+    record_request(worker, sample())
+    record_request(worker, sample())
+    record_batch(1, [sample(), sample()])
+    with pytest.raises(ValueError, match="duplicate observed request identity"):
+        obs.verify(observed)
+
+
+def test_lora_request_is_unobserved_or_required_error(observed, monkeypatch):
+    request = SimpleNamespace(stream=False, features=None)
+    assert asyncio.run(obs.request_started(None, request, "r", lora_request=object())) is None
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
+    with pytest.raises(obs.ObservationError, match="LoRA"):
+        asyncio.run(obs.request_started(None, request, "r", lora_request=object()))
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    ["data_parallel_size", "pipeline_parallel_size", "lora_config", "speculative_config", "kv_transfer_config"],
+)
+def test_unsupported_worker_scope_is_explicitly_rejected(observed, tmp_path, unsupported):
+    worker, _, _ = model_worker(tmp_path)
+    config = worker.vllm_config
+    if unsupported.endswith("_size"):
+        setattr(config.parallel_config, unsupported, 2)
+    else:
+        setattr(config, unsupported, object())
+    with pytest.raises(ValueError, match="observation"):
+        obs.worker_state(worker)
+
+
+def test_changed_foreign_checkpoint_does_not_claim_trainer_reload(observed, tmp_path):
+    worker, model, source = model_worker(tmp_path)
+    with obs.observe_reload(worker, source, model):
+        with torch.no_grad():
+            model.weight.add_(1)
+    record_request(worker, sample())
+    record_batch(1, [sample()])
+    result = obs.verify(observed)
+    assert result["samples_from_observed_trainer_reload"] == 0
+    assert result["joined_samples"][0]["sampled_parameter_change_observed"] is True
+
+
+@pytest.mark.parametrize("mismatch", ["content", "path", "run_id", "run_directory", "duplicate"])
+def test_broadcast_source_binding_rejects_wrong_or_ambiguous_evidence(observed, tmp_path, mismatch):
+    import shutil
+
+    worker, model, source = model_worker(tmp_path)
+    broadcast = Path("run/broadcasts/step_1")
+    shutil.copytree(source, broadcast)
+    source = broadcast.resolve()
+    with obs.observe_reload(worker, source, model):
+        with torch.no_grad():
+            model.weight.add_(1)
+    manifest = obs.checkpoint_manifest(source)
+    manifest["directory"] = str(Path("run/broadcasts/step_1").resolve())
+    if mismatch == "content":
+        manifest["content_sha256"] = "other-content"
+    elif mismatch == "path":
+        manifest["directory"] = str(tmp_path / "foreign")
+    payload = dict(checkpoint=manifest, run_directory=str(Path("run").resolve()), step=1, run_id="test-run")
+    if mismatch in ("run_id", "run_directory"):
+        payload[mismatch] = "other"
+    obs.emit("trainer_broadcast", **payload)
+    if mismatch == "duplicate":
+        obs.emit("trainer_broadcast", **payload)
+    record_request(worker, sample())
+    record_batch(2, [sample()])
+    if mismatch == "content":
+        assert obs.verify(observed)["samples_from_observed_trainer_reload"] == 0
+    else:
+        with pytest.raises(ValueError):
+            obs.verify(observed)
+
+
+def test_duplicate_trainer_export_cannot_replace_missing_sequence(observed, tmp_path):
+    worker, _, _ = model_worker(tmp_path)
+    s = sample()
+    record_request(worker, s, identity="r1")
+    record_request(worker, s, identity="r2")
+    record_batch(1, [s])
+    original = next(r["payload"] for r in obs.read_journals(observed) if r["event"] == "trainer_tokens")
+    obs.emit("trainer_tokens", **original)
+    with pytest.raises(ValueError, match="duplicate trainer token export"):
+        obs.verify(observed)
+
+
+def test_missing_tp_rank_cannot_look_like_complete_request(observed, tmp_path):
+    worker, _, _ = model_worker(tmp_path)
+    worker.vllm_config.parallel_config.tensor_parallel_size = 2
+    workers = [obs.worker_state(worker)]
+    start = obs.emit("request_started", request_id="missing-rank", workers=workers, tensor_parallel_size=2)
+    s = sample()
+    obs.emit(
+        "request_completed",
+        request_id="missing-rank",
+        start_receipt=start,
+        workers=workers,
+        stable_worker_generations=True,
+        samples=[obs.sample_identity(s.token_ids, s.mask, s.logprobs)],
+    )
+    record_batch(1, [s])
+    with pytest.raises(ValueError, match="cover configured TP size"):
+        obs.verify(observed)
+
+
+def test_mixed_launches_in_reused_directory_are_rejected(observed, monkeypatch):
+    obs.emit("first-run")
+    monkeypatch.setenv(obs.ID_ENV, str(uuid.uuid4()))
+    obs.emit("second-run")
+    with pytest.raises(ValueError, match="multiple launch identities"):
+        obs.read_journals(observed)
+
+
+def test_previous_run_cannot_verify_as_new_or_unspecified_run(observed, monkeypatch):
+    obs.emit("old-run")
+    with pytest.raises(ValueError, match="launch identity"):
+        obs.verify(observed, str(uuid.uuid4()))
+    monkeypatch.delenv(obs.ID_ENV)
+    with pytest.raises(ValueError, match="launch identity"):
+        obs.verify(observed)

@@ -44,6 +44,50 @@ report covers configuration only; inference/judge endpoints, checkpoint/data
 identities and the execution environment still need validation. Full-state
 resume uses the native existing-run workflow, not this fresh-run preparer.
 
+## Observing an ordinary RL weight update
+
+Set `PRIME_RL_OBSERVATION_DIR` to a fresh private directory and
+`PRIME_RL_OBSERVATION_ID` to one fresh UUID shared by the launcher and all
+component environments to record filesystem weight loads, request-level
+worker generations, serialized batches and trainer token identities. Enable
+`trainer.enable_token_export = true`. `PRIME_RL_OBSERVATION_REQUIRED=1` makes an
+observation failure stop the run; without it, failures warn and leave the audit
+incomplete. Observation is off when the directory variable is absent.
+
+Use this only for a bounded, single-run, local-safetensors, nonstreaming text
+smoke with filesystem transport, DP1/PP1 inference and no LoRA, speculation or
+KV transfer. It hashes all checkpoint shards and samples 17 values per parameter.
+Initial hashing happens inside the first worker RPC and blocks the engine;
+reloads rehash before and after loading. Retain the complete pinned source/runtime manifest,
+all process journals, native component configs, token exports and traces.
+Do not set the isolated `PRIME_RL_PARITY_*` variables for a real update: that
+separate capture requires zero learning rate and fixed checkpoints.
+
+After the processes exit:
+
+```bash
+uv run python -m prime_rl.utils.rl_observation /private/observations
+```
+
+Verification uses the same `PRIME_RL_OBSERVATION_ID`; for offline collection,
+pass `--observation-id <uuid-from-launch>`. Mixed or unexpected identities fail.
+
+The verifier matches actual sent/received batches and trainer token exports to
+requests whose worker load generations stayed unchanged. It binds changed
+worker samples to this run's observed trainer broadcast by checkpoint path and
+full source-byte identity. Missing, duplicate or ambiguous joins fail explicitly.
+All-false masks are recorded without stopping capture, but unsupported shipped
+samples fail verification. Use whole, untruncated single-sequence token matches;
+batch steps must match the run-specific token-export steps.
+
+Success means `observed_sampler_to_trainer_token_flow` for the retained prefix.
+Token export follows backward but precedes the optimizer step. The observer
+does not verify completed optimizer steps, whole-run completion, KV-cache
+correctness, numerical parity or model quality. Retain native process exits,
+update counters, checkpoints and evaluation separately. Group-start labels and
+three finished updates alone do not prove that reloaded samples reached training.
+Unchanged parameter samples are inconclusive, not proof of unchanged weights.
+
 ## Validators
 
 Incompatible combinations (e.g. CP requires flash attention) must raise in a `model_validator` at resolve time, not at runtime. When renaming a field, emit a deprecation warning with a migration hint — never silently drop.

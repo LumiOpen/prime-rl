@@ -48,6 +48,7 @@ from vllm.outputs import RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from prime_rl.inference.vllm.routed_experts import RoutedExpertsCapture
+from prime_rl.utils.rl_observation import request_completed, request_started
 
 
 class PrimeRlGenerateResponseChoice(GenerateResponseChoice):
@@ -282,6 +283,7 @@ class PrimeRlServingTokens(ServingTokens):
         parity_journal = await sampler_begin(self.engine_client, request, raw_request, sampling_params, lora_request)
 
         try:
+            observation_context = await request_started(self.engine_client, request, request_id, lora_request)
             result_generator = self.engine_client.generate(
                 engine_input,
                 sampling_params,
@@ -305,7 +307,13 @@ class PrimeRlServingTokens(ServingTokens):
                 )
 
             return await self.serve_tokens_full_generator(
-                request, result_generator, request_id, model_name, request_metadata, parity_journal=parity_journal
+                request,
+                result_generator,
+                request_id,
+                model_name,
+                request_metadata,
+                parity_journal=parity_journal,
+                observation_context=observation_context,
             )
         except BaseException as error:
             if parity_journal is not None:
@@ -324,6 +332,7 @@ class PrimeRlServingTokens(ServingTokens):
         model_name: str,
         request_metadata: RequestResponseMetadata,
         parity_journal=None,
+        observation_context=None,
     ) -> ErrorResponse | GenerateResponse:
         # Capture routed_experts as vLLM streams request outputs, then post-process
         # the final response into our GenerateResponse subclass so the encoded
@@ -371,6 +380,7 @@ class PrimeRlServingTokens(ServingTokens):
             await sampler_complete(self.engine_client, parity_journal, final_capture.final_res)
 
         if final_capture.final_res is not None:
+            await request_completed(self.engine_client, observation_context, final_capture.final_res)
             response.usage = _build_usage(final_capture.final_res)
 
         return response

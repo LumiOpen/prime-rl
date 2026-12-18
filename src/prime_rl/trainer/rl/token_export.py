@@ -11,6 +11,7 @@ from torch import Tensor
 from prime_rl.configs.trainer import DefaultLossConfig, TrainerConfig
 from prime_rl.trainer.rl.loss import compute_importance_ratio_and_mismatch_kl
 from prime_rl.utils.parity_capture import trainer_export
+from prime_rl.utils.rl_observation import observe_export
 
 SCHEMA_VERSION = 1
 
@@ -75,6 +76,7 @@ class TokenExporter:
                     **_slice_columns(columns, start, end),
                 }
                 self._write(record, run_id, export_step)
+                observe_export(record)
                 if parity_journal is not None:
                     trainer_export(
                         parity_journal,

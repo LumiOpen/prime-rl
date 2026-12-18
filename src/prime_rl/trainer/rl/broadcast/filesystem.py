@@ -17,6 +17,7 @@ from prime_rl.trainer.weights import (
     save_state_dict,
 )
 from prime_rl.trainer.world import get_world
+from prime_rl.utils.rl_observation import ObservationError, observe_broadcast
 from prime_rl.utils.utils import get_broadcast_dir, get_step_path
 
 
@@ -89,12 +90,20 @@ class FileSystemWeightBroadcast(WeightBroadcast):
                         )
 
                     self._notify_orchestrator(save_dir)
+                    observe_broadcast(
+                        save_dir,
+                        self.multi_run_manager.get_run_dir(idx),
+                        self.multi_run_manager.progress[idx].step - 1,
+                        self.multi_run_manager.idx_2_id[idx],
+                    )
 
                     # If the run is deleted, remove the run directory
                     # This is avoid the creation of zombie runs when the directory is deleted while we are broadcasting which recreates the directory
                     if self.multi_run_manager.get_orchestrator_config(self.multi_run_manager.idx_2_id[idx]) is None:
                         shutil.rmtree(self.multi_run_manager.get_run_dir(idx))
 
+                except ObservationError:
+                    raise
                 except FileNotFoundError:
                     self.logger.warning(f"Run {idx} is deleted, skipping")
                 except Exception as e:
