@@ -71,6 +71,15 @@ CLI: `--orchestrator.train.env.0.taskset.id reverse-text-v1`.
 
 **Algorithms** — `[orchestrator.algo] type = "grpo" | "max_rl" | "opd" | "opsd" | "sft" | "echo"` — the type names the algorithm (credit assignment + loss routing, fused), and each type's class defaults are its vetted setting; any other key you set is your own assembly (e.g. `[orchestrator.algo.roles.user] alpha = 0.1` for echo — setting any echo role replaces the whole role table). There is no preset layer, and no config hook that points at user code — a new algorithm is a named class in the repo (subclass `Algorithm`, register it). Per-env override: `[orchestrator.train.env.algo] type = "opd"` (the env assembles its own algorithm). prime-rl only hosts the trainable policy; frozen models are inline external endpoints on the algorithm, named where the model is used — `[orchestrator.algo.teacher]` for opd (the frozen model scored against), `[orchestrator.algo.sampling.source]` for sft (the model it samples from), each with `name` + `base_url`. There is no shared `teacher` slot. opsd declares no model — it self-distills against the live policy. See `docs/algorithms.md`.
 
+**Reference-KL controls** — `[trainer.ref_kl]` configures OPD/OPSD separately from
+`[trainer.loss]`, which only configures the `rl` component. Defaults are `beta = 1.0`,
+`mismatch_kl_coef = 0.001`, `probability_drop_threshold = 0.2`, and an uncapped
+importance ratio. Set an optional threshold/cap to `"None"` to disable it. A ratio
+cap truncates the policy-gradient weight; it does not zero gradients above the
+cap. Teacher scoring needs one validated log probability for each requested token,
+in the same order. Only an unscored first token may use a null/empty entry, which
+becomes zero; BOS insertion and tokenizer compatibility must agree across servers.
+
 **`BaseModel | None` fields** — bare flag enables defaults; nested override enables and sets:
 
 ```bash

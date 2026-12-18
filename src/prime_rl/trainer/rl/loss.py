@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -6,7 +7,7 @@ from beartype import beartype as typechecker
 from jaxtyping import Bool, Float, Int, jaxtyped
 from torch import Tensor
 
-from prime_rl.configs.trainer import CustomLossConfig, DefaultLossConfig, IPOLossConfig, LossConfig
+from prime_rl.configs.trainer import CustomLossConfig, DefaultLossConfig, IPOLossConfig, LossConfig, RefKLLossConfig
 from prime_rl.utils.utils import import_object
 
 
@@ -196,15 +197,15 @@ def ipo_loss_fn(inputs: LossInputs, loss_config: IPOLossConfig) -> LossOutputs:
     return LossOutputs(loss=loss, metrics=metrics)
 
 
-def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
+def ref_kl_loss_fn(inputs: LossInputs, config: RefKLLossConfig | None = None) -> LossOutputs:
     """
     Ref-KL loss type (on-policy distillation): the reverse KL to the reference
     model is the per-token policy-gradient signal, with the importance ratio
-    correcting trainer/inference mismatch and staleness. A one-sided trust
-    region drops tokens whose trainer probability fell more than 0.2 below the
-    inference probability; a squared-log-ratio term regularizes drift. Scalar
+    correcting trainer/inference mismatch and staleness. An optional one-sided
+    probability-drop mask and squared-log-ratio penalty control drift. Scalar
     advantages are not read — ref_kl algorithms ship none.
     """
+    config = RefKLLossConfig() if config is None else config
     trainer_logprobs = inputs.trainer_logprobs
     inference_logprobs = inputs.inference_logprobs
     ref_logprobs = inputs.ref_logprobs
@@ -218,15 +219,24 @@ def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
     )
 
     probs_diff = torch.exp(trainer_logprobs) - torch.exp(inference_logprobs)
-    is_masked = probs_diff < -0.2
+    is_masked = (
+        torch.zeros_like(loss_mask)
+        if config.probability_drop_threshold is None
+        else probs_diff < -config.probability_drop_threshold
+    )
     drop_mask = loss_mask & is_masked
     keep_mask = loss_mask & ~is_masked
 
     ref_kl = ref_logprobs - trainer_logprobs
 
-    pg_loss = keep_mask * ref_kl.detach() * importance_ratio
+    if config.importance_ratio_cap is not None:
+        # Cap the estimator's weight while retaining its policy-gradient signal
+        # above the cap. Clamping the differentiable ratio would zero that gradient.
+        weight = torch.exp(log_importance_ratio.clamp(max=math.log(config.importance_ratio_cap))).detach()
+        importance_ratio = weight * (trainer_logprobs - trainer_logprobs.detach() + 1)
+    pg_loss = keep_mask * (config.beta * ref_kl.detach()) * importance_ratio
     kl_loss = loss_mask * log_importance_ratio**2
-    per_token_loss = -pg_loss + 1e-3 * kl_loss
+    per_token_loss = -pg_loss + config.mismatch_kl_coef * kl_loss
     if inputs.loss_weights is not None:
         per_token_loss = per_token_loss * inputs.loss_weights
     loss = per_token_loss.sum()
@@ -263,7 +273,7 @@ def setup_rl_loss_fn(loss_config: LossConfig) -> LossFn:
     """Build the loss fn for the rl component from ``trainer.loss``:
     ``default_loss_fn`` (``DefaultLossConfig``), ``ipo_loss_fn``
     (``IPOLossConfig``), or the imported function (``CustomLossConfig``).
-    The ce / ref_kl loss types are fixed and unaffected by ``trainer.loss``."""
+    The ce / ref_kl loss types are unaffected by ``trainer.loss``."""
     if isinstance(loss_config, CustomLossConfig):
         custom_fn = import_object(loss_config.import_path)
         kwargs = loss_config.kwargs
@@ -295,6 +305,8 @@ def compute_loss(
     rl_scale: int,
     ce_scale: int,
     ref_kl_scale: int,
+    *,
+    ref_kl_config: RefKLLossConfig,
 ) -> tuple[Float[Tensor, ""], dict[str, Any]]:
     """
     Compute loss for packed sequences (batch size = 1, multiple sequences packed along sequence dimension).
@@ -326,11 +338,15 @@ def compute_loss(
         rl_scale: Global rl-token count normalizing the rl component
         ce_scale: Global ce-token count normalizing the ce component
         ref_kl_scale: Global ref_kl-token count normalizing the ref_kl component
+        ref_kl_config: Independent reference-KL component settings
 
     Returns:
         Tuple of (scaled_loss, aggregated_metrics)
     """
     all_metrics: dict[str, list[Tensor]] = {}
+
+    def reference_loss(inputs: LossInputs) -> LossOutputs:
+        return ref_kl_loss_fn(inputs, ref_kl_config)
 
     n = len(trainer_logprobs)
     if ref_logprobs is None:
@@ -389,7 +405,7 @@ def compute_loss(
         if ref_kl_w is not None:
             ref_kl_mask = ref_kl_w != 0
             if bool(ref_kl_mask.any()):
-                ref_kl_loss = ref_kl_loss + run_loss_fn(ref_kl_loss_fn, make_inputs(ref_kl_mask, ref_kl_w))
+                ref_kl_loss = ref_kl_loss + run_loss_fn(reference_loss, make_inputs(ref_kl_mask, ref_kl_w))
 
     scaled_loss = rl_loss / rl_scale + ce_loss / ce_scale + ref_kl_loss / ref_kl_scale
 

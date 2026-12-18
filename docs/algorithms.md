@@ -214,7 +214,49 @@ The knobs (under `[trainer.loss]` with `type = "default"`):
 | `adv_tau` | 1.0 | Temperature on the advantage term. Set to 0 to drop the policy-gradient term, leaving only the KL regularizer. |
 | `kl_tau` | 1e-3 | Temperature on the KL regularizer. Set to 0 to disable. |
 
-Set `[trainer.loss] type = "default"` and configure via the knobs above. The `ce` and `ref_kl` components are fixed and unaffected by `[trainer.loss]`.
+Set `[trainer.loss] type = "default"` and configure via the knobs above. The `ce` and `ref_kl` components are unaffected by `[trainer.loss]`.
+
+### Reference-KL loss
+
+OPD and OPSD use `[trainer.ref_kl]`, independently of `[trainer.loss]`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `beta` | 1.0 | Scale of `stop_gradient(log p_teacher - log p_trainer)` |
+| `mismatch_kl_coef` | 0.001 | Coefficient of squared trainer/sampler log-probability mismatch |
+| `probability_drop_threshold` | 0.2 | Drop PG tokens whose trainer probability decreases by more than this amount; `"None"` disables |
+| `importance_ratio_cap` | `"None"` | Optional upper bound on the importance weight |
+
+The cap truncates the estimator's weight while retaining a policy-gradient signal
+above the cap. It is not a differentiable clipping region with zero gradient.
+The mismatch penalty remains independent of the probability-drop mask. The
+component still uses the global count of its action tokens as its denominator.
+A positive cap below 1 also downweights on-policy tokens; choose it only when
+that is the intended estimator. Native token exports retain the uncapped ratio
+and trainer/inference log probabilities for diagnosing drift. Their generic
+`is_masked` field follows `[trainer.loss]`; use the `ref_kl/is_masked` loss metric
+for this component's probability-drop mask.
+
+For example, a scaled teacher signal with no extra mismatch penalty or mask:
+
+```toml
+[trainer.ref_kl]
+beta = 0.2
+mismatch_kl_coef = 0.0
+probability_drop_threshold = "None"
+importance_ratio_cap = "None"
+```
+
+The teacher endpoint must return `prompt_logprobs` aligned to the exact requested
+token IDs. The client selects each requested token's entry rather than another
+top-k token, and rejects missing positions, missing token IDs and nonfinite or
+positive log probabilities. A null/empty entry is accepted only at position zero,
+where an unscored leading token becomes `0.0`; a supplied leading score is checked
+normally. The client does not insert/drop BOS tokens or translate vocabularies.
+Verify teacher/student tokenizer identity and serving behavior before training.
+Malformed teacher responses propagate out of rollout finalization and stop the
+orchestrator loop with forced cleanup. They are not dropped as ordinary task
+errors or replaced with zero-valued teacher scores.
 
 ### Custom Loss
 

@@ -487,6 +487,20 @@ class CustomLossConfig(BaseConfig):
 LossConfig: TypeAlias = Annotated[DefaultLossConfig | IPOLossConfig | CustomLossConfig, Field(discriminator="type")]
 
 
+class RefKLLossConfig(BaseConfig):
+    beta: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Scale of the detached teacher-minus-trainer log-probability signal."""
+
+    mismatch_kl_coef: float = Field(1e-3, ge=0, allow_inf_nan=False)
+    """Coefficient of the squared trainer-minus-sampler log-probability penalty."""
+
+    probability_drop_threshold: float | None = Field(0.2, ge=0, allow_inf_nan=False)
+    """Mask PG tokens when trainer probability falls this far below sampler probability; None disables the mask."""
+
+    importance_ratio_cap: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Optional upper bound on the importance weight in the PG estimator, not a zero-gradient clipping region."""
+
+
 class FakeDataLoaderConfig(BaseConfig):
     batch_size: int = Field(2, ge=1)
     """Batch size of the fake data loader."""
@@ -550,7 +564,10 @@ class TrainerConfig(BaseConfig):
     data: DataLoaderConfig = DataLoaderConfig()
 
     loss: LossConfig = DefaultLossConfig()
-    """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
+    """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components do not read this."""
+
+    ref_kl: RefKLLossConfig = RefKLLossConfig()
+    """Reference-KL component settings for OPD/OPSD; independent of the rl component's loss configuration."""
 
     optim: OptimizerConfig = AdamWConfig()
 

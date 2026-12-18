@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from prime_rl.configs.trainer import CustomLossConfig, DefaultLossConfig
+from prime_rl.configs.trainer import CustomLossConfig, DefaultLossConfig, RefKLLossConfig
 from prime_rl.trainer.rl.loss import LossInputs, LossOutputs, compute_entropy, compute_loss, setup_rl_loss_fn
 
 pytestmark = [pytest.mark.gpu]
@@ -28,6 +28,7 @@ def test_grpo_loss():
         rl_scale=1,
         ce_scale=1,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
     assert loss.shape == ()
 
@@ -53,6 +54,7 @@ def test_gspo_loss():
         rl_scale=1,
         ce_scale=1,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
     assert loss.shape == ()
 
@@ -107,6 +109,7 @@ def test_ce_component_matches_masked_nll():
         rl_scale=1,
         ce_scale=2,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
 
     # loss = -sum(member logprobs) / ce_scale = -(-0.1 - 0.2) / 2 = 0.15
@@ -138,6 +141,7 @@ def test_ce_component_applies_weights():
         rl_scale=1,
         ce_scale=1,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
 
     # loss = 0.1 * (0.1 + 0.2) = 0.03
@@ -165,6 +169,7 @@ def test_explicit_rl_weights_match_absent_stream():
         rl_scale=1,
         ce_scale=1,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
     loss_absent, _ = compute_loss(rl_weights=None, **kwargs)
     loss_explicit, _ = compute_loss(rl_weights=[torch.ones(50, dtype=torch.float32).cuda()], **kwargs)
@@ -202,6 +207,7 @@ def test_disjoint_components_in_one_sequence():
         rl_scale=1,
         ce_scale=1,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
 
     assert loss.shape == ()
@@ -234,6 +240,7 @@ def test_empty_components_keep_backward_valid():
         rl_scale=1,
         ce_scale=1,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
 
     assert torch.equal(loss, torch.zeros_like(loss))
@@ -266,6 +273,7 @@ def test_overlapping_components_sum():
         rl_scale=4,
         ce_scale=8,
         ref_kl_scale=1,
+        ref_kl_config=RefKLLossConfig(),
     )
     rl_only, _ = compute_loss(rl_weights=None, ce_weights=None, **kwargs)
     ce_only, _ = compute_loss(rl_weights=[torch.zeros(n, dtype=torch.float32).cuda()], ce_weights=ce_weights, **kwargs)

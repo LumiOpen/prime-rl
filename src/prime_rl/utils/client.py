@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
 from collections.abc import Mapping
 from itertools import cycle
@@ -572,8 +574,9 @@ async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]
     """Prefill-score ``token_ids`` under ``model`` via ``/inference/v1/generate``
     + ``prompt_logprobs`` (the prime-rl server-side extension in
     ``inference/vllm/serving_tokens.py``). Returns one logprob per token (0.0 for
-    the leading token, which has no preceding context)."""
-    from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateResponse
+    an unscored leading token, which has no preceding context)."""
+    if not token_ids or any(type(token) is not int or token < 0 for token in token_ids):
+        raise ValueError("Teacher scoring needs nonempty nonnegative integer token IDs")
 
     # `/inference/v1/generate` is mounted at server root, not under `/v1`: pass an
     # absolute URL so the SDK skips the base-url merge. vLLM's `GenerateResponse`
@@ -590,15 +593,29 @@ async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]
             "sampling_params": {"max_tokens": 1, "temperature": 1.0, "top_p": 1.0, "prompt_logprobs": 1},
         },
     )
-    response = GenerateResponse.model_validate_json(http_response.content)
-    # `prompt_logprobs[i]` is a `{token_id: Logprob}` dict, or `None` for the
-    # leading token (no preceding context). Flatten to `list[float]`.
+    response = json.loads(http_response.content)
+    if not isinstance(response, dict):
+        raise ValueError("Teacher scoring response must be a JSON object")
+    return parse_prompt_logprobs(response.get("prompt_logprobs"), token_ids)
+
+
+def parse_prompt_logprobs(entries: object, token_ids: list[int]) -> list[float]:
+    """Extract each requested token's probability, never a competing top-k token."""
+    if not isinstance(entries, list) or len(entries) != len(token_ids):
+        raise ValueError("Teacher prompt_logprobs must contain exactly one entry per input token")
     flat: list[float] = []
-    for entry in response.prompt_logprobs or []:
-        if not entry:
+    for position, (entry, token_id) in enumerate(zip(entries, token_ids, strict=True)):
+        if position == 0 and (entry is None or entry == {}):
             flat.append(0.0)
             continue
-        first = next(iter(entry.values()))
-        lp = first.logprob if hasattr(first, "logprob") else first.get("logprob")
-        flat.append(float(lp) if lp is not None else 0.0)
+        # JSON object keys are strings; no numeric/string coercion of probabilities.
+        if not isinstance(entry, dict) or str(token_id) not in entry:
+            raise ValueError(f"Teacher prompt_logprobs missing token {token_id} at position {position}")
+        value = entry[str(token_id)]
+        probability = value.get("logprob") if isinstance(value, dict) else None
+        if type(probability) not in (int, float) or not math.isfinite(probability) or probability > 0:
+            raise ValueError(
+                f"Teacher logprob for token {token_id} at position {position} must be finite and nonpositive"
+            )
+        flat.append(float(probability))
     return flat

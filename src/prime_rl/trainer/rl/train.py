@@ -463,6 +463,7 @@ def train(config: TrainerConfig):
                 rl_scale=rl_scale,
                 ce_scale=ce_scale,
                 ref_kl_scale=ref_kl_scale,
+                ref_kl_config=config.ref_kl,
             )
 
             # Backward pass
