@@ -13,6 +13,7 @@ This page covers the specialized features layered on top of the core training st
 - [LoRA Training](#lora-training)
 - [Multi-Tenant Training](#multi-tenant-training)
 - [Disaggregated Prefill/Decode Inference](#disaggregated-prefilldecode-inference)
+- [Matched Attention Diagnostic Core](#matched-attention-diagnostic-core)
 
 ## Custom Modeling
 
@@ -157,3 +158,11 @@ uv pip install --reinstall --no-deps deps/nixl_cu12-*.whl
 ```
 
 The script writes UCX 1.19 to `third_party/ucx/`; the bundled sbatch templates prepend it to `LD_LIBRARY_PATH` so it overrides the system version. Re-run both commands after every `uv sync`, since the lock pins the wheel.
+
+## Matched Attention Diagnostic Core
+
+`prime_rl.utils.matched_attention_probe` provides an explicit layer-zero output-selection helper for Prelude fixed probes. It checks live sampler operands against a fresh trainer reference, runs both supplied callbacks, and saves the native, alternative, selected and reference outputs separately. The shadow arm consumes native output; the matched arm consumes the alternative only after byte-exact agreement with the trainer reference. Failures propagate; once native output is captured, the helper attempts to restore it before reporting failure.
+
+There is **no launch entrypoint yet**. Importing the module installs no hooks and changes no training defaults. A native driver still needs to verify callback source and dispatch, bind the runtime and request identities, reset the sampler cache before each request, run the complete control sequence on the same loaded sampler, and restore any installed wrappers on exit. Full-forward records must retain complete token rows and explicit scored positions. Trainer repeats disable caching; sampler repeats carry cache-reset acknowledgments.
+
+The CPU tests exercise these contracts with fake callbacks. They establish neither GPU execution nor numerical agreement between backends. Repeat stability is necessary evidence for interpreting an intervention; it does not qualify training, backward passes or optimizer updates.
