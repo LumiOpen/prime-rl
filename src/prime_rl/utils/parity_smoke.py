@@ -156,6 +156,7 @@ def native_configs(request, root, checkpoints):
     inference.setdefault("model", {})["name"] = checkpoints["A"]["directory"]
     inference.setdefault("vllm_extra", {})["tokenizer"] = tokenizer
     inference["server"] = {"host": "127.0.0.1", "port": request["port"]}
+    inference["output_dir"] = str(root / "sampler")
     inference["parallel"] = {"tp": len(request["devices"]["sampler"]), "dp": 1}
     infer = InferenceConfig.model_validate(inference)
     capture.require(
@@ -257,6 +258,7 @@ def runtime_profiles(provenance, trainer, inference, devices):
 
 
 def validate_request(request):
+    capture.require(request["profile"] in ("smoke", "verification"), "profile must be smoke or verification")
     capture.require(
         request["schema_version"] == 1 and type(request["simulation"]) is bool,
         "require schema 1 and explicit simulation lineage",

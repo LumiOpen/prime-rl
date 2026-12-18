@@ -72,7 +72,7 @@ def request_data(tmp_path):
         "completion_tokens": 32,
         "runtime": {role: copy.deepcopy(facts) for role in ("trainer", "sampler")},
         "simulation": True,
-        "profile": "CPU TEST ONLY",
+        "profile": "smoke",
         "tolerances": {"fixed": tolerance, "rollout": rollout_tolerance},
         "timeout_seconds": 30,
         "seed": 42,
@@ -95,6 +95,7 @@ def prepared(request_data, tmp_path):
 def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
     request, root, plan = prepared
     assert plan["simulation"] is True and len(plan["phases"]["fixed"]["probes"]) == 4
+    assert plan["runtime"]["sampler"]["effective_config"]["native_inference_config"]["output_dir"] == str(root / "sampler")
     effective = json.loads((root / "effective-configs.json").read_text())
     for phase, config in effective["trainers"].items():
         assert config["max_steps"] == 1 and config["optim"]["lr"] == 0
@@ -116,7 +117,7 @@ def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
 
 @pytest.mark.parametrize(
     "change",
-    ["overlap", "bad_devices", "bad_schema", "bad_port", "bad_budget", "missing_review", "nan", "insufficient_cases"],
+    ["overlap", "bad_devices", "bad_schema", "bad_profile", "bad_port", "bad_budget", "missing_review", "nan", "insufficient_cases"],
 )
 def test_invalid_request_fails_before_writing(request_data, tmp_path, change):
     if change == "overlap":
@@ -125,6 +126,8 @@ def test_invalid_request_fails_before_writing(request_data, tmp_path, change):
         request_data["devices"]["trainer"] = [True]
     elif change == "bad_schema":
         request_data["schema_version"] = 2
+    elif change == "bad_profile":
+        request_data["profile"] = "arbitrary-description"
     elif change == "bad_port":
         request_data["port"] = 1
     elif change == "bad_budget":
