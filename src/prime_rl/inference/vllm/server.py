@@ -242,6 +242,10 @@ def server(config: InferenceConfig, vllm_extra: dict[str, Any] | None = None):
     namespace = config.to_vllm()
     if vllm_extra:
         for key, value in vllm_extra.items():
+            if key == "additional_config" and config.enable_hf_qwen3_rms_norm:
+                if value.get("hf_qwen3_rms_norm", True) is not True:
+                    raise ValueError("vllm_extra cannot disable enable_hf_qwen3_rms_norm")
+                value = {**getattr(namespace, "additional_config", {}), **value}
             setattr(namespace, key, value)
 
     parser = FlexibleArgumentParser(description="vLLM OpenAI-Compatible RESTful API server.")

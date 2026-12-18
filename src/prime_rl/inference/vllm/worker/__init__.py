@@ -1,6 +1,7 @@
 import logging
 import os
 
+from prime_rl.inference.hf_qwen3_norm import monkey_patch_hf_qwen3_rms_norm
 from prime_rl.inference.patches import (
     monkey_patch_fp32_lm_head,
     monkey_patch_fp32_router_logits,
@@ -24,3 +25,5 @@ monkey_patch_fp32_lm_head()
 
 # Install fp32 router logits patch; self-gates on additional_config["fp32_router_logits"]
 monkey_patch_fp32_router_logits()
+
+monkey_patch_hf_qwen3_rms_norm()

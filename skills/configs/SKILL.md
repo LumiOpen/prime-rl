@@ -91,6 +91,17 @@ In TOML, an empty section header (`[ckpt]`) does the same.
 
 ## Trainer LM-head precision
 
+For a controlled Qwen3 norm experiment, set
+`inference.enable_hf_qwen3_rms_norm = true` and `inference.model.enforce_eager = true`.
+This applies HF cast-before-gamma arithmetic to every sampler RMSNorm (including
+Q/K), with BF16 residual addition. It supports unquantized BF16 dense
+`Qwen3ForCausalLM`, without LoRA, speculative decoding, pipeline parallelism or
+compilation. Use a standard loader (`auto`, `safetensors`, `pt`) or `dummy`.
+Tensor parallelism is supported. It leaves checkpoint
+epsilon, gamma weights and trainer settings unchanged. Defaults retain native
+vLLM arithmetic. Requalify trainer/sampler parity on the exact runtime before
+using this experimental setting for RL; CPU arithmetic checks are insufficient.
+
 For an explicit precision experiment, set `trainer.model.enable_fp32_lm_head = true`.
 It requires a positive fused-head token chunk size and an unquantized model without
 logit softcapping. The head produces FP32 logits and accumulates gradients in FP32

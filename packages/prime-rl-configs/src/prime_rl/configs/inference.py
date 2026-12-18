@@ -413,6 +413,9 @@ class InferenceConfig(BaseConfig):
     enable_fp32_router_logits: bool = True
     """Emit fp32 MoE router logits for DeepSeek-family models (incl. GLM-5.x) by setting ``out_dtype=float32`` on the gate: the bf16×bf16 gate GEMM writes its fp32 accumulator out unrounded instead of truncating logits to bf16 before expert scoring. Matches fp32-routed checkpoints (e.g. GLM-5.x, trained with Megatron ``--moe-router-dtype fp32``); pairs with ``trainer.model.moe_router_dtype = "float32"``. Implemented as a monkey-patch over vLLM's DeepseekV2MoE, activated by setting ``additional_config["fp32_router_logits"] = True`` on the vLLM config."""
 
+    enable_hf_qwen3_rms_norm: bool = False
+    """Experimental HF cast-before-gamma RMSNorm arithmetic for all sampler Qwen3 norms, including Q/K. Requires eager unquantized BF16 dense Qwen3. Leaves epsilon, weights and trainer arithmetic unchanged; requires native parity qualification."""
+
     vllm_extra: dict[str, Any] = {}
     """Extra arguments forwarded to vLLM. Applied as attributes on the vLLM namespace after config translation."""
 
@@ -627,6 +630,10 @@ class InferenceConfig(BaseConfig):
         if self.enable_fp32_router_logits:
             existing = getattr(namespace, "additional_config", None) or {}
             existing["fp32_router_logits"] = True
+            rsetattr(namespace, "additional_config", existing)
+        if self.enable_hf_qwen3_rms_norm:
+            existing = getattr(namespace, "additional_config", None) or {}
+            existing["hf_qwen3_rms_norm"] = True
             rsetattr(namespace, "additional_config", existing)
 
         # Remove chat_template if not set (vLLM doesn't accept None)
