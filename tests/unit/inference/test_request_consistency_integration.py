@@ -307,6 +307,83 @@ def test_actual_port_orders_fence_load_reset_and_never_resumes_failed_reset(tmp_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("fail_readback", [False, True])
+def test_exact_readback_is_fenced_and_failure_prevents_resume(tmp_path, monkeypatch, fail_readback):
+    monkeypatch.setenv("PRIME_RL_EXACT_WEIGHT_READBACK_DIR", str(tmp_path / "readback"))
+
+    async def run():
+        value = worker(checkpoint(tmp_path, "base", b"base"))
+        target = checkpoint(tmp_path, "target", b"target")
+        events = []
+
+        class Engine:
+            output_processor = NS(request_states={})
+            paused = False
+
+            async def collective_rpc(self, method, args=()):
+                if method == "request_consistency_bind":
+                    return [bind_worker(value, *args)]
+                if method == "rl_observation_state":
+                    return [obs.worker_state(value)]
+                if method == "request_consistency_exact_readback":
+                    expected, scope, output, kind = args
+                    assert self.paused
+                    assert expected == worker_consistency_state(value)
+                    assert output.endswith(f"frontend/generation-{expected['generation']}")
+                    if expected["generation"] == 0:
+                        assert scope == "released_parent_upcast" and kind == "hf_export"
+                    else:
+                        assert scope == "post_update_fp32" and kind == "filesystem_broadcast"
+                        if fail_readback:
+                            raise ValueError("FP32 bytes differ")
+                    events.append("readback")
+                    return [
+                        {
+                            "status": "passed",
+                            "before": expected,
+                            "after": expected,
+                            "scope": scope,
+                            "artifact_kind": kind,
+                        }
+                    ]
+                assert self.paused
+                events.append("load")
+                return [reload_worker(value, *args)]
+
+            async def pause_generation(self, **kwargs):
+                self.paused = True
+                events.append("fence")
+
+            async def reset_prefix_cache(self, **kwargs):
+                events.append("reset")
+                return True
+
+            async def resume_generation(self):
+                self.paused = False
+                events.append("resume")
+
+        engine = Engine()
+        port = VllmReloadPort(engine, "frontend")
+        await port.initialize()
+        assert events == ["fence", "readback", "resume"]
+        initial = obs.read_journals(tmp_path / "observations")
+        linked = next(row for row in initial if row["event"] == "request_consistency_initialized")
+        assert linked["payload"]["exact_weight_readback"]["scope"] == "released_parent_upcast"
+        events.clear()
+        gate = RequestConsistency(port, 1)
+        request = ReloadRequest("load", str(target), obs.checkpoint_manifest(target)["content_sha256"], 1, 0)
+        if fail_readback:
+            with pytest.raises(ConsistencyPoisoned, match="FP32 bytes differ"):
+                await gate.reload(request)
+            assert events == ["fence", "load"] and engine.paused
+        else:
+            assert (await gate.reload(request))["status"] == "completed"
+            assert events == ["fence", "load", "readback", "reset", "resume"]
+            assert port.completed_load["exact_weight_readback"]["scope"] == "post_update_fp32"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("failure", ["schema", "fence", "load", "reset", "resume", "completion_record"])
 @pytest.mark.parametrize("successful_reload", [False, True])
 def test_durable_api_poison_rejects_interval_even_without_requests_or_physical_loads(

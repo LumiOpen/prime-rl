@@ -1,6 +1,7 @@
 """Native serving adapters for the opt-in complete-request reload contract."""
 
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from prime_rl.utils.request_consistency import ReloadRequest
 from prime_rl.utils.rl_observation import (
     audit,
     checkpoint_manifest,
+    digest,
     emit,
     require_request_consistency_observation,
     unchanged_manifest,
@@ -147,22 +149,61 @@ class VllmReloadPort:
     def __init__(self, engine, owner):
         self.engine = engine
         self.owner = owner
+        self.exact_readback_dir = os.environ.get("PRIME_RL_EXACT_WEIGHT_READBACK_DIR")
+        self.exact_reload_artifact = os.environ.get("PRIME_RL_EXACT_RELOAD_ARTIFACT_KIND", "filesystem_broadcast")
+        if self.exact_readback_dir and self.exact_reload_artifact not in {"filesystem_broadcast", "hf_export"}:
+            raise ValueError("Exact readback requires an explicit supported artifact kind")
 
     async def initialize(self):
         require_request_consistency_observation()
         states = await self.engine.collective_rpc("request_consistency_bind", args=(self.owner,))
         validate_worker_states(states, generation=0, owner=self.owner)
         self._require_empty_frontend()
+        exact = None
+        if self.exact_readback_dir:
+            await self.fence()
+            exact = await self._exact_readback(states, "released_parent_upcast", "hf_export")
+            await self.engine.resume_generation()
         observed = await self._observed_workers(states)
         self.previous_reload_receipt = audit(
             lambda: emit(
                 "request_consistency_initialized",
+                _durable=exact is not None,
                 weight_update_consistency="request_drain",
                 engine_id=self.owner,
                 workers=states,
                 observed_workers=observed,
+                exact_weight_readback=exact,
             )
         )
+
+    async def _exact_readback(self, states, scope, artifact_kind):
+        if len(states) != 1:
+            raise ValueError("Exact weight readback requires TP1")
+        self._require_empty_frontend()
+        state = states[0]
+        output = str(Path(self.exact_readback_dir) / self.owner / f"generation-{state['generation']}")
+        reports = await self.engine.collective_rpc(
+            "request_consistency_exact_readback", args=(state, scope, output, artifact_kind)
+        )
+        if (
+            len(reports) != 1
+            or reports[0]["status"] != "passed"
+            or reports[0]["before"] != state
+            or reports[0]["after"] != state
+            or reports[0]["scope"] != scope
+            or reports[0]["artifact_kind"] != artifact_kind
+        ):
+            raise ValueError("Exact weight readback does not bind the completed load")
+        self._require_empty_frontend()
+        return {
+            "report": str(Path(output) / "report.json"),
+            "report_content_sha256": digest(reports[0]),
+            "scope": scope,
+            "artifact_kind": artifact_kind,
+            "generation": state["generation"],
+            "checkpoint_sha256": state["checkpoint_sha256"],
+        }
 
     async def _observed_workers(self, physical):
         observed = await self.engine.collective_rpc("rl_observation_state")
@@ -229,11 +270,17 @@ class VllmReloadPort:
             states, generation=request.expected_generation + 1, request=request, owner=self.owner
         )
         observed = await self._observed_workers(states)
+        exact = (
+            await self._exact_readback(states, "post_update_fp32", self.exact_reload_artifact)
+            if self.exact_readback_dir
+            else None
+        )
         self.completed_load = {
             "request": asdict(request),
             "workers": states,
             "observed_workers": observed,
             "generation": generation,
+            "exact_weight_readback": exact,
         }
         return generation
 

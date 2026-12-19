@@ -51,13 +51,30 @@ class FileSystemWeightUpdateWorker(Worker):
 
     def request_consistent_update_weights(self, payload: dict, owner: str) -> dict:
         from prime_rl.inference.request_consistency import reload_worker
+        from prime_rl.utils.exact_weight_readback import weight_lock
 
-        return reload_worker(self, payload, owner)
+        with weight_lock(self):
+            return reload_worker(self, payload, owner)
+
+    def request_consistency_exact_readback(
+        self, expected: dict, scope: str, output_dir: str, artifact_kind: str
+    ) -> dict:
+        from prime_rl.inference.exact_weight_readback import readback_worker
+
+        return readback_worker(self, expected, scope, output_dir, artifact_kind)
 
     def update_weights_from_path(
         self, weight_path: str, capture_phase: str | None = None, load_nonce: str | None = None
     ) -> dict | None:
         """Update weights from a specified path in shared filesystem containing a HF-compatible checkpoint."""
+        from prime_rl.utils.exact_weight_readback import physical_reload
+
+        with physical_reload(self):
+            return self._update_weights_from_path(weight_path, capture_phase, load_nonce)
+
+    def _update_weights_from_path(
+        self, weight_path: str, capture_phase: str | None = None, load_nonce: str | None = None
+    ) -> dict | None:
         worker_invalidate_capture(self)
         capture = worker_load_start(weight_path, capture_phase, load_nonce)
         # Get vLLM model runner and model

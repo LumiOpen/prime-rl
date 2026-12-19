@@ -117,6 +117,13 @@ verification even before requests or loads start. `poison_record_error` on
 diagnosis only, never closure proof, and never treat a missing poison record as
 proof of health.
 
+For a TP1 FP32 diagnostic, use the [complete sampler readback](../../../scripts/parity_diagnostics/READBACK.md)
+to compare every weight after each fenced load. Initial BF16 parent upcasts and
+post-update FP32 proofs have different scopes. Broadcasts omit HF metadata;
+final HF exports must retain it. Check the audited final export by explicitly
+reloading it into a fresh diagnostic engine after training has stopped, never by
+reopening the training sampler's closed lifetime.
+
 OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly.
 
 ```bash
