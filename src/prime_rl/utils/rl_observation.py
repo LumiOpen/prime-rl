@@ -42,6 +42,18 @@ def digest(value):
     ).hexdigest()
 
 
+def file_identity(path):
+    """Pin one observed artifact or source module without retaining stat metadata."""
+    path = Path(path).resolve()
+    before = path.stat()
+    with path.open("rb") as stream:
+        content_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    if identity(path.stat()) != identity(before):
+        raise ValueError(f"File changed while hashing: {path}")
+    return {"path": str(path), "sha256": content_sha256, "bytes": before.st_size}
+
+
 def emit(event, *, _durable=False, **payload):
     """One exclusively created journal per process/directory, serialized across threads."""
     global _writer

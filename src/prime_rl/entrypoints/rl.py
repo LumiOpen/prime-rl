@@ -17,7 +17,9 @@ from prime_rl.configs.inference import VllmRouterConfig
 from prime_rl.configs.rl import RLConfig
 from prime_rl.entrypoints.inference import vllm_overrides_fragment
 from prime_rl.utils.config import cli, to_toml_dict
+from prime_rl.utils.device_visibility import child_gpu_environment, physical_gpu_ids
 from prime_rl.utils.logger import get_logger, setup_logger
+from prime_rl.utils.native_command import module_command
 from prime_rl.utils.pathing import (
     clean_future_steps,
     format_log_message,
@@ -52,17 +54,13 @@ def make_gpu_env(gpu_ids: list[int]) -> dict[str, str]:
     from 0, so CUDA_VISIBLE_DEVICES must use local indices. On NVIDIA,
     ROCR_VISIBLE_DEVICES is ignored and CUDA_VISIBLE_DEVICES takes physical IDs directly.
     """
-    physical = ",".join(map(str, gpu_ids))
-    local = ",".join(map(str, range(len(gpu_ids))))
-    if os.path.exists("/dev/kfd"):  # ROCm driver present
-        return {"ROCR_VISIBLE_DEVICES": physical, "CUDA_VISIBLE_DEVICES": local}
-    return {"CUDA_VISIBLE_DEVICES": physical}
+    return child_gpu_environment(gpu_ids, rocm=os.path.exists("/dev/kfd"))
 
 
 def get_physical_gpu_ids() -> list[int]:
     """Return physical GPU IDs visible to the launcher."""
-    raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
-    if raw_visible is None:
+    selected = physical_gpu_ids(os.environ, rocm=os.path.exists("/dev/kfd"))
+    if selected is None:
         import torch
         if torch.version.hip is not None:
             import amdsmi
@@ -72,7 +70,7 @@ def get_physical_gpu_ids() -> list[int]:
             return list(range(count))
         pynvml.nvmlInit()
         return list(range(pynvml.nvmlDeviceGetCount()))
-    return [int(token.strip()) for token in raw_visible.split(",") if token.strip()]
+    return selected
 
 
 def write_config(config: RLConfig, output_dir: Path, exclude: set[str] | None = None) -> None:
@@ -217,7 +215,7 @@ def rl_local(config: RLConfig):
     try:
         # Optionally, start inference process
         if config.inference:
-            inference_cmd = ["inference", "@", (config_dir / INFERENCE_TOML).as_posix()]
+            inference_cmd = module_command("prime_rl.entrypoints.inference", "@", config_dir / INFERENCE_TOML)
             logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
             logger.debug(f"Inference start command: {' '.join(inference_cmd)}")
             # If we don't log stdout, the server hangs
@@ -283,7 +281,7 @@ def rl_local(config: RLConfig):
                     "Either set deployment.num_rm_gpus to start an RM inference server, "
                     "or omit rm_inference and start the server manually."
                 )
-            rm_inference_cmd = ["inference", "@", (config_dir / RM_INFERENCE_TOML).as_posix()]
+            rm_inference_cmd = module_command("prime_rl.entrypoints.inference", "@", config_dir / RM_INFERENCE_TOML)
             logger.info(f"Starting RM inference on GPU(s) {' '.join(map(str, rm_gpu_ids))}")
             logger.debug(f"RM inference start command: {' '.join(rm_inference_cmd)}")
             with open(log_dir / "rm_inference.log", "w") as log_file:
@@ -346,7 +344,7 @@ def rl_local(config: RLConfig):
                 "otherwise rollouts will hang."
             )
 
-        orchestrator_cmd = ["orchestrator", "@", (config_dir / ORCHESTRATOR_TOML).as_posix()]
+        orchestrator_cmd = module_command("prime_rl.entrypoints.orchestrator", "@", config_dir / ORCHESTRATOR_TOML)
         logger.info("Starting orchestrator process")
         logger.debug(f"Orchestrator start command: {' '.join(orchestrator_cmd)}")
         with open(log_dir / "orchestrator.log", "w") as log_file:
@@ -382,8 +380,8 @@ def rl_local(config: RLConfig):
         # Start training process
         from prime_rl.utils.utils import get_free_port
 
-        trainer_cmd = [
-            "torchrun",
+        trainer_cmd = module_command(
+            "torch.distributed.run",
             "--role=trainer",
             f"--rdzv-endpoint=localhost:{get_free_port()}",
             f"--rdzv-id={uuid.uuid4().hex}",
@@ -397,7 +395,7 @@ def rl_local(config: RLConfig):
             "prime_rl.trainer.rl.train",
             "@",
             (config_dir / TRAINER_TOML).as_posix(),
-        ]
+        )
         logger.info(f"Starting trainer on GPU(s) {' '.join(map(str, trainer_gpu_ids))}")
         logger.debug(f"Training start command: {' '.join(trainer_cmd)}")
         with open(log_dir / "trainer.log", "w") as log_file:

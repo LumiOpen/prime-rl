@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -18,6 +18,7 @@ from pathlib import Path
 
 from prime_rl.utils.diagnostic_supervision import sha, supervise
 from prime_rl.utils.rl_observation import checkpoint_manifest, digest, read_journals, verify
+from prime_rl.utils.rl_observation import file_identity as pin
 
 CONTROL_ENV = {
     "PRIME_RL_SUPERVISOR_ID",
@@ -31,17 +32,6 @@ CONTROL_ENV = {
 def need(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-def pin(path):
-    path = Path(path).resolve()
-    before = path.stat()
-    with path.open("rb") as stream:
-        content_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-    result = {"path": str(path), "sha256": content_sha256, "bytes": before.st_size}
-    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-    need(identity(path.stat()) == identity(before), f"File changed while hashing: {path}")
-    return result
 
 
 def inventory(directory, names=None):
@@ -102,9 +92,34 @@ def validate_environment(config):
         config.orchestrator.env_vars,
         config.inference.env_vars,
     ]
-    for layer in layers:
-        forbidden = sorted(key for key in layer if key in CONTROL_ENV or key.startswith("PRIME_RL_PARITY_"))
+    for index, layer in enumerate(layers):
+        forbidden = sorted(
+            key
+            for key in layer
+            if key in CONTROL_ENV
+            or key.startswith(("PRIME_RL_PARITY_", "PRIME_RL_EXACT_", "PRIME_RL_OBSERVATION_"))
+            or (index > 0 and key in {"PATH", "PYTHONPATH", "PYTHONHOME"})
+        )
         need(not forbidden, f"Prepared runs own observation/process controls; remove {forbidden}")
+
+
+def runtime_identity(root):
+    modules = (
+        "prime_rl.entrypoints.rl",
+        "prime_rl.entrypoints.inference",
+        "prime_rl.entrypoints.orchestrator",
+        "prime_rl.trainer.rl.train",
+    )
+    origins = {}
+    for module in modules:
+        spec = importlib.util.find_spec(module)
+        expected = root / "src" / (module.replace(".", "/") + ".py")
+        need(
+            spec is not None and spec.origin is not None and Path(spec.origin).resolve() == expected,
+            f"Selected runtime imports {module} outside the pinned native checkout",
+        )
+        origins[module] = pin(expected)
+    return {"python_executable": str(Path(sys.executable).resolve()), "module_origins": origins}
 
 
 def prepare_run(directory):
@@ -166,6 +181,10 @@ def prepare_run(directory):
         "Prepared completion requires a single full-model training run",
     )
     need(not trainer.data.fake and not trainer.data.replay, "Prepared completion requires ordinary sampled data")
+    need(
+        trainer.enable_token_export,
+        "Set trainer.enable_token_export=true in the recipe so sampled tokens can be joined to every training step",
+    )
     steps = trainer.max_steps
     need(
         type(steps) is int and steps > 0 and config.orchestrator.max_steps == steps,
@@ -198,6 +217,7 @@ def prepare_run(directory):
         "Native configuration package must come from the selected source checkout",
     )
     source = source_inventory()
+    runtime = runtime_identity(root)
     parent = inventory(parents[0])
     need(
         parent == json.loads((directory / "parent.json").read_text(), object_pairs_hook=_unique_object),
@@ -242,6 +262,7 @@ def prepare_run(directory):
             "run_dir": str(run_dir),
         },
         "source": source,
+        "runtime": runtime,
         "parent": parent,
         "configured": configured,
         "readback_config": readback_config,
@@ -258,7 +279,7 @@ def prepare_run(directory):
     }
 
 
-def join_completion(rows, observation_id, configured):
+def join_completion(rows, observation_id, configured, runtime=None):
     """Join actual post-optimizer and final-save events, without inspecting tensors."""
     need(rows and all(row["observation_id"] == observation_id for row in rows), "Wrong observation identity")
     relevant = [row for row in rows if row["event"].startswith("prepared_trainer_")]
@@ -307,6 +328,12 @@ def join_completion(rows, observation_id, configured):
             rank_rows[0]["payload"].get("parent") == configured["parent_directory"],
             f"Rank {rank} started from a different parent",
         )
+        if runtime is not None:
+            need(
+                rank_rows[0]["payload"].get("trainer_module") == runtime["module_origins"]["prime_rl.trainer.rl.train"]
+                and rank_rows[0]["payload"].get("python_executable") == runtime["python_executable"],
+                f"Rank {rank} executed a different trainer source or Python interpreter",
+            )
         step_rows = rank_rows[1:-2]
         need(
             [row["payload"].get("step") for row in step_rows] == list(range(1, steps + 1)),
@@ -397,6 +424,7 @@ def collect_completion(report, lifecycle):
         read_journals(report["observation_directory"]),
         report["observation_id"],
         report["configured"],
+        report["runtime"],
     )
     checkpoint = inventory(report["configured"]["checkpoint_path"])
     need(
@@ -455,7 +483,6 @@ def run(directory, timeout_seconds):
             env=env,
             binding=binding,
             require_consumed_reload=False,
-            final_drain_timeout_seconds=timeout_seconds,
         )
         report["lifecycle"] = pin(lifecycle_path)
         collect_completion(report, lifecycle)
@@ -469,7 +496,12 @@ def run(directory, timeout_seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prepared", type=Path)
-    parser.add_argument("--timeout-seconds", type=float, required=True)
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        required=True,
+        help="Native process lifetime; cleanup, final observation and artifact collection follow",
+    )
     args = parser.parse_args()
     try:
         report = run(args.prepared, args.timeout_seconds)

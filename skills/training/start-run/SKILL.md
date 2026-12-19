@@ -75,6 +75,9 @@ uv run python -m prime_rl.utils.run_prepared prepared --timeout-seconds 3600
 Run the second command inside the intended allocation. This boundary supports a
 fresh, single-node managed filesystem `request_drain` run with one full-model trainer,
 a finite configured horizon, a full trainer checkpoint and a safetensors HF export.
+Set `trainer.enable_token_export=true` in the recipe so the final observation can
+join sampled tokens to every training step. Plan one prepared run per allocated node;
+this wrapper does not coordinate competing GPU or port reservations.
 It launches ordinary `rl @ prepared/rl.toml`; scientific settings stay in that config.
 Prepare a new directory for each attempt. Keep failed directories intact.
 
@@ -86,7 +89,15 @@ Slurm terminal evidence remain separate checks. FP32 runs also prepare and pin t
 native final-readback config before training; unsupported readback settings fail early.
 The runner owns its observation identity and process controls, so remove inherited
 `PRIME_RL_OBSERVATION_*`, `PRIME_RL_SUPERVISOR_ID`, `PRIME_RL_PARITY_*` and
-`PRIME_RL_PORT_BASE` values rather than overriding them in component environments.
+`PRIME_RL_EXACT_*` or `PRIME_RL_PORT_BASE` values rather than overriding them in
+component environments. Configure the selected Python runtime outside the recipe;
+authored `PATH`, `PYTHONPATH` and `PYTHONHOME` overrides are rejected. Native component
+children use that same Python interpreter and retain observed trainer source identity.
+
+`--timeout-seconds` limits the native process lifetime. Cleanup and the existing
+30-second final observation drain follow, then streamed artifact inventories are
+collected. The enclosing execution stage must allow and enforce time for that work;
+this flag is not a deadline for the complete preparation and collection operation.
 
 ## `sft` — SFT training
 

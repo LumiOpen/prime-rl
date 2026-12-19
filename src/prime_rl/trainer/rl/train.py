@@ -2,6 +2,7 @@ import prime_rl._compat  # noqa: F401 — patch ring_flash_attn compat before im
 
 from contextlib import nullcontext
 import time
+import sys
 from datetime import timedelta
 from pathlib import Path
 
@@ -45,7 +46,7 @@ from prime_rl.utils.parity_capture import (
     trainer_optimizer,
     trainer_optimizer_complete,
 )
-from prime_rl.utils.rl_observation import audit, emit
+from prime_rl.utils.rl_observation import audit, emit, file_identity
 from prime_rl.trainer.model import (
     forward,
     setup_tokenizer,
@@ -161,7 +162,8 @@ def train(config: TrainerConfig):
     loading_from_ckpt_later = config.ckpt and checkpoint_step is not None
     parity_journal = trainer_start(config, world)
     audit(lambda: emit("prepared_trainer_started", _durable=True,
-                       rank=world.rank, world_size=world.world_size, parent=str(Path(config.model.name).resolve())))
+                       rank=world.rank, world_size=world.world_size, parent=str(Path(config.model.name).resolve()),
+                       trainer_module=file_identity(__file__), python_executable=str(Path(sys.executable).resolve())))
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     trainer_loaded(parity_journal, config, model)
 

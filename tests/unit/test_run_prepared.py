@@ -27,7 +27,11 @@ def bundle(tmp_path):
         "seq_len": 128,
         "weight_broadcast": {"type": "filesystem"},
         "ckpt": {},
-        "trainer": {"model": {"impl": "hf", "attn": "flash_attention_2"}, "optim": {"lr": 4e-7}},
+        "trainer": {
+            "model": {"impl": "hf", "attn": "flash_attention_2"},
+            "optim": {"lr": 4e-7},
+            "enable_token_export": True,
+        },
         "orchestrator": {
             "batch_size": 8,
             "group_size": 2,
@@ -186,6 +190,63 @@ def test_inherited_controls_are_not_silently_reused(bundle, monkeypatch, key):
         prepared.prepare_run(bundle[0])
 
 
+@pytest.mark.parametrize(
+    "key", ["PATH", "PYTHONPATH", "PYTHONHOME", "PRIME_RL_EXACT_WEIGHT_READBACK_DIR", "PRIME_RL_OBSERVATION_UNKNOWN"]
+)
+def test_authored_runtime_and_diagnostic_redirects_fail_before_launch(bundle, key):
+    output, _, paths = bundle
+    science = tomllib.loads(paths[0].read_text())
+    science["trainer"]["env_vars"] = {key: "foreign-runtime"}
+    paths[0].write_text(tomli_w.dumps(science))
+    new = output.parent / "redirected"
+    prepare(*paths, new, pin_parent=True)
+    with pytest.raises(ValueError, match="remove"):
+        prepared.prepare_run(new)
+
+
+def test_missing_token_observation_is_rejected_before_native_launch(bundle):
+    output, _, paths = bundle
+    science = tomllib.loads(paths[0].read_text())
+    science["trainer"]["enable_token_export"] = False
+    paths[0].write_text(tomli_w.dumps(science))
+    new = output.parent / "no-tokens"
+    prepare(*paths, new, pin_parent=True)
+    with pytest.raises(ValueError, match="enable_token_export=true"):
+        prepared.prepare_run(new)
+
+
+def test_runtime_rejects_a_module_resolved_outside_selected_checkout(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(prepared.importlib.util, "find_spec", lambda module: SimpleNamespace(origin="/foreign/code.py"))
+    with pytest.raises(ValueError, match="outside"):
+        prepared.runtime_identity(Path(prepared.__file__).resolve().parents[3])
+
+
+@pytest.mark.parametrize("field", ["trainer_module", "python_executable"])
+def test_actual_trainer_source_and_interpreter_must_match_selection(field):
+    config = {
+        "max_steps": 1,
+        "trainer_ranks": [0],
+        "checkpoint_path": "/checkpoint",
+        "export_path": "/export",
+        "parent_directory": "/parent",
+    }
+    runtime = {
+        "python_executable": "/python",
+        "module_origins": {"prime_rl.trainer.rl.train": {"path": "/trainer.py", "sha256": "a" * 64, "bytes": 1}},
+    }
+    rows = rows_for(config)
+    rows[0]["payload"].update(
+        trainer_module=runtime["module_origins"]["prime_rl.trainer.rl.train"],
+        python_executable=runtime["python_executable"],
+    )
+    prepared.join_completion(rows, "test", config, runtime)
+    rows[0]["payload"][field] = "foreign"
+    with pytest.raises(ValueError, match="different trainer source or Python"):
+        prepared.join_completion(rows, "test", config, runtime)
+
+
 def rows_for(configured, identity="test"):
     rows = []
     for rank in configured["trainer_ranks"]:
@@ -296,7 +357,9 @@ physical = {"rank": 0, "tensor_parallel_size": 1, "generation": 0,
 initial = obs.emit("request_consistency_initialized", engine_id=engine,
                    weight_update_consistency="request_drain", workers=[physical], observed_workers=[state])
 common = {"rank": 0, "world_size": 1}
-obs.emit("prepared_trainer_started", parent=report["parent"]["directory"], **common)
+obs.emit("prepared_trainer_started", parent=report["parent"]["directory"],
+         trainer_module=report["runtime"]["module_origins"]["prime_rl.trainer.rl.train"],
+         python_executable=report["runtime"]["python_executable"], **common)
 for step in range(1, report["configured"]["max_steps"] + 1):
     record_request(worker, sample(), identity=f"request-{step}", consistency={
         "weight_update_consistency": "request_drain", "consistency_generation": 0, "consistency_engine_id": engine})
