@@ -83,7 +83,9 @@ class HFTransformersProbeWorker(FileSystemWeightUpdateWorker):
             from prime_rl.utils.fp32_arithmetic_probe import run_fp32_arithmetic_probe
 
             precision["arithmetic_probe"] = run_fp32_arithmetic_probe(
-                model.attention_instances[0], Path(capture_root) / f"fp32-arithmetic-rank-{self.rank}"
+                model.attention_instances[0],
+                Path(capture_root) / f"fp32-arithmetic-rank-{self.rank}",
+                linear_layer=model.model.layers[0].self_attn.q_proj,
             )
         self._prime_transformers_probe_observer = HiddenObserver(
             model,

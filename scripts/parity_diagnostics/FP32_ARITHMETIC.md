@@ -1,6 +1,6 @@
 # FP32 arithmetic screen
 
-`prime_rl.utils.fp32_arithmetic_probe.run_fp32_arithmetic_probe(layer, directory)`
+`prime_rl.utils.fp32_arithmetic_probe.run_fp32_arithmetic_probe(layer, directory, linear_layer=q_proj)`
 runs inside the native FP32 ROCm worker on an actual model attention layer. It
 executes PyTorch FP32 GEMM and the installed `TritonAttentionImpl.forward`, with
 fresh synthetic FP32 KV storage and the native metadata API. A dispatch witness
@@ -34,6 +34,14 @@ reduction dimension. Its dyadic products and partial sums remain exactly
 representable in FP32; the alternating-sign result is ±0.125. Emulated TF32
 operand rounding removes the perturbation and returns zero. This probes the
 selected PyTorch GEMM dispatch for that geometry, not every model projection.
+
+Two additional cases use M=1 and M=4 rows from those same operands. They invoke
+the live worker projection's `UnquantizedLinearMethod.apply` with private synthetic
+FP32 weights and witness its dispatch to frozen `rocm_unquantized_gemm`. They retain
+the native class, source hashes, shape, reference, control and actual output under
+`native_linear_m1` and `native_linear_m4`. The bound and reduced-mantissa control
+requirement are unchanged. This exercises the native decode-shaped linear route;
+it does not mutate model weights or claim coverage of every projection geometry.
 
 The deterministic cohort uses four causal query/key positions, grouped attention
 heads and values near ±1. The QK case alternates `1 + 2^-12` and `1` in queries,

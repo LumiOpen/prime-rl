@@ -8,6 +8,31 @@ import torch
 from prime_rl.utils import fp32_arithmetic_probe as probe
 
 
+@pytest.mark.parametrize("rows", [1, 4])
+def test_decode_linear_reference_control_and_mutation(rows):
+    inputs, weight = probe.decode_linear_inputs(rows)
+    assert inputs.shape == (rows, 1024) and weight.shape == (64, 1024)
+    assert inputs.is_contiguous() and weight.is_contiguous()
+    reference = inputs.double() @ weight.double().T
+    control = probe.round_tf32(inputs).double() @ probe.round_tf32(weight).double().T
+    expected = torch.full((rows, 64), 0.125, dtype=torch.float64)
+    expected[:, 1::2] *= -1
+    expected[1::2] *= -1
+    assert torch.equal(reference, expected) and torch.equal(control, torch.zeros_like(control))
+    # This checks only the reference/control policy, not the native GPU dispatch.
+    assert probe.assess(reference.float(), reference, control)["passed"]
+    actual = reference.float()
+    actual[0, 0] += 2 * probe.ABSOLUTE_ERROR_LIMIT
+    assert not probe.assess(actual, reference, control)["passed"]
+    assert not probe.assess(control.float(), reference, control)["passed"]
+
+
+@pytest.mark.parametrize("rows", [0, 2, 8, True])
+def test_decode_linear_rejects_unreviewed_shape(rows):
+    with pytest.raises(ValueError, match="M=1 or M=4"):
+        probe.decode_linear_inputs(rows)
+
+
 def test_gemm_fp64_reference_rejects_tf32_operand_control():
     left, right = probe.gemm_inputs()
     assert left.shape == (64, 1024) and right.shape == (1024, 64)

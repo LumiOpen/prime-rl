@@ -20,6 +20,8 @@ FROZEN_SOURCES = {
     "backend": "20b4dd5f8c15cd2d6f9598268368f5fc572f2c980eb75327c5992100c49ff3ed",
     "kernel": "992a2bc892e2e2b43fbd3c8163816ccf7e97ced56cb542bd827adb0ddb2df9fa",
     "softmax_helpers": "8c730611e7b3c5fb7579ec7846d56a2ab7e348ce06b39136da22072ecc363c95",
+    "linear": "10b1ebae493158ca1074aef37a9f466f4e8e536c5a71d91c5b66062095ce3a44",
+    "linear_utils": "8d732d33cbc9ebcf18eba9ec3ef3ecedd46d0fc1405beff97d2854fadb7532fd",
 }
 
 
@@ -43,6 +45,13 @@ def gemm_inputs():
     right[1::2] = -1
     right[:, 1::2] *= -1
     return left, right
+
+
+def decode_linear_inputs(rows):
+    """Use the same adversarial operand construction at decode-sized M."""
+    need(type(rows) is int and rows in (1, 4), "Decode linear screen supports M=1 or M=4")
+    left, right = gemm_inputs()
+    return left[:rows].contiguous(), right.T.contiguous()
 
 
 def attention_inputs(head_size, num_heads, num_kv_heads, case):
@@ -141,7 +150,7 @@ def _metadata(module, query, key):
     )
 
 
-def run_fp32_arithmetic_probe(attention_layer, output_directory):
+def run_fp32_arithmetic_probe(attention_layer, output_directory, *, linear_layer=None):
     """Call inside the FP32 worker on an actual layer; never changes math policy."""
     need(torch.cuda.is_available() and torch.version.hip is not None, "Actual ROCm GPU worker required")
     need(
@@ -153,6 +162,8 @@ def run_fp32_arithmetic_probe(attention_layer, output_directory):
     import triton._C.libtriton as native_compiler
     import triton.backends.amd.compiler as compiler
     from safetensors.torch import save_file
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.layers import utils as linear_utils
     from vllm.v1.attention.backends import triton_attn
     from vllm.v1.attention.ops import triton_attention_helpers, triton_unified_attention
 
@@ -182,6 +193,8 @@ def run_fp32_arithmetic_probe(attention_layer, output_directory):
         "compiler": _source(compiler),
         "native_compiler": _source(native_compiler),
         "softmax_helpers": _source(triton_attention_helpers),
+        "linear": _source(linear),
+        "linear_utils": _source(linear_utils),
     }
     need(
         all(sources[name]["sha256"] == pin for name, pin in FROZEN_SOURCES.items()),
@@ -193,6 +206,19 @@ def run_fp32_arithmetic_probe(attention_layer, output_directory):
     )
     device = attention_layer._k_scale.device
     need(device.type == "cuda", "Actual worker attention layer must reside on the GPU")
+    need(
+        linear_layer is not None
+        and type(linear_layer.quant_method) is linear.UnquantizedLinearMethod
+        and getattr(linear_layer.quant_method.apply, "__func__", None) is linear.UnquantizedLinearMethod.apply
+        and linear_layer.weight.dtype == torch.float32
+        and linear_layer.weight.device == device,
+        "Decode arithmetic screen requires the live worker's native FP32 unquantized linear method",
+    )
+    need(
+        linear.dispatch_unquantized_gemm is linear_utils.dispatch_unquantized_gemm
+        and linear.dispatch_unquantized_gemm() is linear_utils.rocm_unquantized_gemm,
+        "Decode linear dispatch differs from the frozen ROCm implementation",
+    )
     directory = Path(output_directory)
     directory.mkdir(parents=True, exist_ok=False)
     report = {
@@ -230,6 +256,59 @@ def run_fp32_arithmetic_probe(attention_layer, output_directory):
                     "gemm.actual": actual,
                 }
             )
+            for rows in (1, 4):
+                case = f"native_linear_m{rows}"
+                inputs, weight = decode_linear_inputs(rows)
+                reference = inputs.double() @ weight.double().T
+                control = round_tf32(inputs).double() @ round_tf32(weight).double().T
+                private = torch.nn.Module()
+                private.register_parameter("weight", torch.nn.Parameter(weight.to(device), requires_grad=False))
+                calls = []
+                dispatch = linear.dispatch_unquantized_gemm
+
+                def witnessed_linear_dispatch():
+                    selected = dispatch()
+                    need(selected is linear_utils.rocm_unquantized_gemm, "Live linear selected a different kernel path")
+                    calls.append(selected.__module__ + "." + selected.__qualname__)
+                    return selected
+
+                linear.dispatch_unquantized_gemm = witnessed_linear_dispatch
+                try:
+                    actual = linear_layer.quant_method.apply(private, inputs.to(device), bias=None)
+                finally:
+                    need(
+                        linear.dispatch_unquantized_gemm is witnessed_linear_dispatch, "Linear dispatch witness changed"
+                    )
+                    linear.dispatch_unquantized_gemm = dispatch
+                torch.cuda.synchronize(device)
+                need(
+                    actual.dtype == torch.float32 and len(calls) == 1, "Native linear did not execute one FP32 dispatch"
+                )
+                actual = actual.cpu()
+                report["cases"][case] = {
+                    **assess(actual, reference, control),
+                    "m": rows,
+                    "n": weight.shape[0],
+                    "k": weight.shape[1],
+                    "live_layer_class": type(linear_layer).__module__ + "." + type(linear_layer).__qualname__,
+                    "method_class": type(linear_layer.quant_method).__module__
+                    + "."
+                    + type(linear_layer.quant_method).__qualname__,
+                    "native_dispatch_calls": calls,
+                    "weight_scope": "private synthetic weights; live model weights are unchanged",
+                }
+                tensors.update(
+                    {
+                        f"{case}.{key}": tensor
+                        for key, tensor in (
+                            ("inputs", inputs),
+                            ("weight", weight),
+                            ("reference", reference),
+                            ("control", control),
+                            ("actual", actual),
+                        )
+                    }
+                )
             for case, stage in (("qk_resolution", "qk"), ("pv_resolution", "pv")):
                 q, k, v = attention_inputs(impl.head_size, impl.num_heads, impl.num_kv_heads, case)
                 reference = attention_reference(q, k, v, impl.scale)
