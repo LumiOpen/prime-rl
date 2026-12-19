@@ -372,7 +372,7 @@ def test_late_alarm_during_failure_formatting_preserves_report_and_handlers(tmp_
 def test_first_final_collection_stop_is_not_lost(tmp_path, incomplete):
     class DrainInspector(Inspector):
         def scan(self, final=False):
-            if not final and signal.getsignal(signal.SIGALRM).__name__ == "drain_expired":
+            if not final and getattr(signal.getsignal(signal.SIGALRM), "__name__", None) == "drain_expired":
                 if incomplete:
                     raise supervision.Incomplete("missing evidence")
                 raise supervision.Stop("retained inconclusive stop", "inconclusive_fixture")
@@ -469,6 +469,29 @@ def test_alarm_arriving_while_disabling_drain_timer_cannot_escape(tmp_path, monk
         return original(timer, seconds, *args)
 
     monkeypatch.setattr(signal, "setitimer", at_boundary)
+    report = run(tmp_path)
+    assert delivered
+    assert "FinalDrainTimeout" in report["final_drain_error"]
+    assert report["outcome"] == "failed"
+    assert json.loads((tmp_path / "report.json").read_text()) == report
+    assert signal.getsignal(signal.SIGALRM) is previous
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
+
+
+def test_immediate_alarm_while_arming_drain_preserves_report(tmp_path, monkeypatch):
+    original = signal.setitimer
+    delivered = False
+    previous = signal.getsignal(signal.SIGALRM)
+
+    def at_arming(timer, seconds, *args):
+        nonlocal delivered
+        handler = signal.getsignal(signal.SIGALRM)
+        if seconds > 0 and getattr(handler, "__name__", None) == "drain_expired" and not delivered:
+            delivered = True
+            signal.raise_signal(signal.SIGALRM)
+        return original(timer, seconds, *args)
+
+    monkeypatch.setattr(signal, "setitimer", at_arming)
     report = run(tmp_path)
     assert delivered
     assert "FinalDrainTimeout" in report["final_drain_error"]

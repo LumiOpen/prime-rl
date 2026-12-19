@@ -292,8 +292,8 @@ def supervise(
             raise FinalDrainTimeout("Final evidence drain exceeded its declared timeout")
 
         signal.signal(signal.SIGALRM, drain_expired)
-        signal.setitimer(signal.ITIMER_REAL, final_drain_timeout_seconds)
         try:
+            signal.setitimer(signal.ITIMER_REAL, final_drain_timeout_seconds)
             try:
                 # One shared budget covers both scans and their error handling.
                 try:
