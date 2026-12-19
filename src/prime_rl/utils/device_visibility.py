@@ -24,6 +24,13 @@ def physical_gpu_ids(environment: Mapping[str, str], *, rocm: bool) -> list[int]
     if not rocm:
         value = environment.get("CUDA_VISIBLE_DEVICES")
         return None if value is None else _ordinals(value, "CUDA_VISIBLE_DEVICES")
+    if "GPU_DEVICE_ORDINAL" in environment and not any(
+        name in environment for name in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+    ):
+        raise ValueError(
+            "GPU_DEVICE_ORDINAL alone is unsupported; provide the allocation's ROCR_VISIBLE_DEVICES, "
+            "HIP_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES instead of discovering all GPUs"
+        )
     aliases = [
         _ordinals(environment[name], name)
         for name in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")

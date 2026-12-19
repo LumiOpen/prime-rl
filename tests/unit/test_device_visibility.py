@@ -28,6 +28,7 @@ def test_rocm_composes_physical_and_logical_visibility(environment, expected):
 @pytest.mark.parametrize(
     "environment, message",
     [
+        ({"GPU_DEVICE_ORDINAL": "2,5"}, "GPU_DEVICE_ORDINAL alone is unsupported"),
         ({"HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "1"}, "disagree"),
         ({"HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": "0"}, "disagree"),
         ({"ROCR_VISIBLE_DEVICES": "2,5", "HIP_VISIBLE_DEVICES": "2"}, "outside"),
