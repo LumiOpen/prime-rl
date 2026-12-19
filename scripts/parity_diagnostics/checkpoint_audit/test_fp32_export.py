@@ -1,5 +1,7 @@
 """FP32 exports must preserve saved updates, not just BF16-rounded weights."""
 
+import json
+
 import audit_tensors
 import pytest
 import torch
@@ -20,6 +22,9 @@ def fp32_fixture(tmp_path, declaration='"float32"', change_state=lambda app: Non
         if key.startswith(audit_tensors.MODEL)
     }
     save_file(weights, export / "model.safetensors")
+    export_config = json.loads((export / "config.json").read_text())
+    export_config["dtype"] = "float32"
+    (export / "config.json").write_text(json.dumps(export_config))
     return checkpoint, export, config, weights
 
 
@@ -104,3 +109,25 @@ def test_explicit_bf16_keeps_native_cast_contract(tmp_path):
     config.write_text(config.read_text().replace("[trainer.model]\n", '[trainer.model]\ncompute_dtype = "bfloat16"\n'))
     report = audit_tensors.audit(checkpoint, export, config, lambda row: None)
     assert report["status"] == "passed" and report["export_dtype"] == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    "fields,accepted",
+    [
+        ({"dtype": "float32"}, True),
+        ({"torch_dtype": "float32"}, True),
+        ({"dtype": "float32", "torch_dtype": "float32"}, True),
+        ({}, False),
+        ({"dtype": "bfloat16"}, False),
+        ({"dtype": "float32", "torch_dtype": "bfloat16"}, False),
+        ({"dtype": None}, False),
+    ],
+)
+def test_fp32_export_metadata_must_preserve_auto_reload_precision(tmp_path, fields, accepted):
+    checkpoint, export, config, _ = fp32_fixture(tmp_path)
+    (export / "config.json").write_text(json.dumps({"tie_word_embeddings": False, **fields}))
+    if accepted:
+        assert audit_tensors.audit(checkpoint, export, config, lambda row: None)["status"] == "passed"
+    else:
+        with pytest.raises(ValueError, match="metadata must explicitly declare float32"):
+            audit_tensors.audit(checkpoint, export, config, lambda row: None)

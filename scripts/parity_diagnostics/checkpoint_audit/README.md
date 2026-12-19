@@ -29,6 +29,10 @@ the export or accepts a BF16 roundtrip as exact FP32. It hashes all input files 
 loads one logical tensor at a time; allow memory for the largest tensor and its
 exported/cast copies.
 
+FP32 exports must also declare `float32` in their HF dtype metadata, without a
+conflicting alias. The sampler must still request FP32 explicitly: vLLM's `auto`
+policy can select reduced precision even with FP32 metadata.
+
 Supported inputs are single-run, non-resumed AdamW checkpoints with a no-warmup
 cosine schedule, an untied HF model with FP32 optimization state, and a stable BF16
 or explicitly configured FP32 safetensors export at the configured final step.

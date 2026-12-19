@@ -252,6 +252,12 @@ def audit(checkpoint, export, config_path, emit):
     checkpoint_files, checkpoint_stamps = inventory(checkpoint)
     export_files, export_stamps = inventory(export)
     model_config = read_json(export / "config.json")
+    if export_dtype_name == "float32":
+        dtype_fields = [model_config[key] for key in ("dtype", "torch_dtype") if key in model_config]
+        need(
+            bool(dtype_fields) and all(value == "float32" for value in dtype_fields),
+            "FP32 HF export metadata must explicitly declare float32",
+        )
     need(
         model_config.get("tie_word_embeddings") is False,
         "Tied/unknown embeddings require explicit native conversion audit",
