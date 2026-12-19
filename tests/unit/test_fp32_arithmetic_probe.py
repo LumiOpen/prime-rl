@@ -109,3 +109,18 @@ def test_attention_reference_matches_independent_closed_form(case):
         expected = [1 + epsilon, epsilon / 2, (1 + 2 * epsilon) / 3, epsilon / 2]
     for row, value in enumerate(expected):
         assert (reference[row] - value).abs().max().item() < 1e-15
+
+
+def test_v2_screen_allows_cpu_sdpa_operation_order_rounding():
+    q, k, v = probe.attention_inputs(128, 16, 4, "qk_resolution")
+    reference = probe.attention_reference(q, k, v, 128**-0.5)
+    control = probe.attention_reference(q, k, v, 128**-0.5, reduced_stage="qk")
+    actual = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(0, 1),
+        k.repeat_interleave(4, dim=1).transpose(0, 1),
+        v.repeat_interleave(4, dim=1).transpose(0, 1),
+        is_causal=True,
+        scale=128**-0.5,
+    ).transpose(0, 1)
+    assert probe.POLICY == "fp32-adversarial-arithmetic-v2"
+    assert probe.assess(actual, reference, control)["passed"]
