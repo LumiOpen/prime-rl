@@ -54,6 +54,15 @@ def process_snapshot(required=()):
     return result
 
 
+def live_thread_group(pid, state):
+    if state != "Z":
+        return True
+    try:
+        return any(path.name != str(pid) for path in Path(f"/proc/{pid}/task").iterdir())
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
 class OwnedProcesses:
     """Track PID start times so cleanup cannot signal a reused unrelated PID."""
 
@@ -93,7 +102,7 @@ class OwnedProcesses:
             roots |= children
         for pid in roots:
             self.known[pid] = snapshot[pid][1]
-        return {pid for pid in roots if snapshot[pid][2] != "Z"}
+        return {pid for pid in roots if live_thread_group(pid, snapshot[pid][2])}
 
     def terminate(self, timeout=20):
         signaled = self.cleanup_pids
@@ -215,7 +224,9 @@ def supervise(
     def preserve_failure(error):
         nonlocal outcome, reason
         new_reason = f"{type(error).__name__}: {error}"
-        if not isinstance(error, Incomplete) and (not isinstance(error, Stop) or error.outcome.startswith("failed")):
+        if outcome == "awaiting_independent_completion_checks" or (
+            not isinstance(error, Incomplete) and (not isinstance(error, Stop) or error.outcome.startswith("failed"))
+        ):
             outcome = error.outcome if isinstance(error, Stop) else "failed"
             reason = new_reason if reason is None else reason + " | " + new_reason
 
@@ -245,9 +256,6 @@ def supervise(
             raise Stop("Authored config changed before final collection")
         if process.returncode != 0:
             raise Stop(f"Native launcher exited {process.returncode}")
-        observation_result = inspector.scan(final=True)
-        if observation_result["samples_from_observed_trainer_reload"] == 0:
-            outcome = "inconclusive_no_observed_reload"
         interrupted_once = True
     except BaseException as error:
         interrupted_once = True
@@ -257,13 +265,15 @@ def supervise(
         reason = f"{type(error).__name__}: {error}"
         outcome = error.outcome if isinstance(error, Stop) else "failed"
         try:
-            # A signal can arrive after fork but before Popen/ownership assignment.
-            # The inherited launch marker still identifies those new processes.
+            # The marker can recover post-exec children. A pre-exec child may
+            # not yet have it, so a lost Popen handle cannot prove full cleanup.
             if owned is None:
                 owned = OwnedProcesses(None if process is None else process.pid, ownership_id)
             cleanup_pids = owned.terminate()
             if process is not None:
                 process.wait(timeout=5)
+            else:
+                raise Stop("Native launch handle unavailable; pre-exec process ownership remains unknown")
             owned_processes_stopped = True
         except BaseException as error:
             cleanup_error = f"{type(error).__name__}: {error}"
@@ -284,24 +294,32 @@ def supervise(
         signal.signal(signal.SIGALRM, drain_expired)
         signal.setitimer(signal.ITIMER_REAL, final_drain_timeout_seconds)
         try:
-            # One shared budget covers both scans, including a first scan that
-            # the main deadline interrupted before it started.
             try:
-                inspector.scan()
-            except FinalDrainTimeout:
-                raise
+                # One shared budget covers both scans and their error handling.
+                try:
+                    inspector.scan()
+                except FinalDrainTimeout:
+                    raise
+                except Exception as error:
+                    preserve_failure(error)
+                observation_result = inspector.scan(final=True)
+                final_drain_error = None
+                if (
+                    outcome == "awaiting_independent_completion_checks"
+                    and observation_result["samples_from_observed_trainer_reload"] == 0
+                ):
+                    outcome = "inconclusive_no_observed_reload"
             except Exception as error:
+                final_drain_error = f"{type(error).__name__}: {error}"
                 preserve_failure(error)
-            drained = inspector.scan(final=True)
-            observation_result = drained
-            final_drain_error = None
-        except Exception as error:
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        except FinalDrainTimeout as error:
+            # A one-shot alarm may arrive while handling another scan failure
+            # or entering the timer-disabling finally block.
+            signal.setitimer(signal.ITIMER_REAL, 0)
             final_drain_error = f"{type(error).__name__}: {error}"
             preserve_failure(error)
-            if outcome == "awaiting_independent_completion_checks":
-                outcome, reason = "failed", final_drain_error
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
         report = {
             "schema_version": 1,
             "qualification": "UNQUALIFIED_DIAGNOSTIC",

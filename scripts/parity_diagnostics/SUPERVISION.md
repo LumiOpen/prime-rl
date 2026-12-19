@@ -31,12 +31,19 @@ for known owned processes. Unreadable unrelated processes may be skipped. A
 descriptor-close failure retains the preceding signal/read failure separately.
 There is no numeric-PID signal fallback.
 
-The native deadline covers training and its first terminal inspection. After a
-stop, cleanup runs before final collection. The two final scans share a separate
+The native deadline covers training and child shutdown. After a
+stop, cleanup runs before final collection. The live and terminal scans share a separate
 bounded collection budget; a collection timeout cannot erase an earlier
 scientific failure or prevent writing the terminal report. Original signal
 handlers are restored. Choose a final-drain budget that fits the allocation's
 remaining collection time.
+
+Zombie thread-group leaders with live worker threads still count as running.
+If launch is interrupted before `Popen` returns its handle, marker-based cleanup
+may recover post-exec children, but pre-exec ownership remains unknown. The report
+records a cleanup failure and never claims that all owned processes stopped.
+Independently inspect and clean the scheduler step in that case; unrelated new
+children of the supervisor are never adopted as owned.
 
 A zero native exit, stopped owned processes and completed observation are only
 permission to perform independent completion checks. Token exports are produced

@@ -64,7 +64,8 @@ def test_slow_collection_is_bounded_before_and_after_deadline(tmp_path, final_on
     report = run(tmp_path, SlowInspector(), deadline_seconds=0.3)
     assert time.monotonic() - started < 3
     assert report["outcome"] == "failed"
-    assert "cutoff" in report["reason"]
+    if not final_only:
+        assert "cutoff" in report["reason"]
     assert "FinalDrainTimeout" in report["final_drain_error"]
     assert report["owned_processes_stopped"] is True
     assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
@@ -155,7 +156,7 @@ def test_signals_during_final_collection_preserve_report(tmp_path):
         def scan(self, final=False):
             if final:
                 self.final_scans += 1
-                if self.final_scans == 2:
+                if self.final_scans == 1:
                     os.kill(os.getpid(), signal.SIGTERM)
                     os.kill(os.getpid(), signal.SIGHUP)
             return super().scan(final)
@@ -341,3 +342,137 @@ def test_pidfd_close_cannot_mask_primary_send_error(monkeypatch):
     finally:
         child.terminate()
         child.wait(timeout=2)
+
+
+def test_late_alarm_during_failure_formatting_preserves_report_and_handlers(tmp_path):
+    class SlowFailure(supervision.Stop):
+        def __str__(self):
+            time.sleep(1)
+            return "late failure"
+
+    class LateInspector(Inspector):
+        def scan(self, final=False):
+            if final:
+                raise SlowFailure("deferred failure formatting")
+            return super().scan(final)
+
+    signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGALRM)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+    started = time.monotonic()
+    report = run(tmp_path, LateInspector())
+    assert time.monotonic() - started < 3
+    assert "FinalDrainTimeout" in report["final_drain_error"]
+    assert report["outcome"] == "failed"
+    assert json.loads((tmp_path / "report.json").read_text()) == report
+    assert {sig: signal.getsignal(sig) for sig in signals} == previous
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_first_final_collection_stop_is_not_lost(tmp_path, incomplete):
+    class DrainInspector(Inspector):
+        def scan(self, final=False):
+            if not final and signal.getsignal(signal.SIGALRM).__name__ == "drain_expired":
+                if incomplete:
+                    raise supervision.Incomplete("missing evidence")
+                raise supervision.Stop("retained inconclusive stop", "inconclusive_fixture")
+            return super().scan(final)
+
+    report = run(tmp_path, DrainInspector())
+    assert report["outcome"] == ("failed" if incomplete else "inconclusive_fixture")
+    assert ("missing evidence" if incomplete else "retained inconclusive stop") in report["reason"]
+    assert report["observation"]["samples_from_observed_trainer_reload"] == 1
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_one_final_observation_controls_the_reported_outcome(tmp_path, first):
+    class ChangingInspector(Inspector):
+        final_scans = 0
+
+        def scan(self, final=False):
+            if final:
+                self.final_scans += 1
+                return {"samples_from_observed_trainer_reload": first if self.final_scans == 1 else 1 - first}
+
+    inspector = ChangingInspector()
+    report = run(tmp_path, inspector)
+    assert inspector.final_scans == 1
+    assert report["observation"]["samples_from_observed_trainer_reload"] == first
+    assert report["outcome"] == (
+        "awaiting_independent_completion_checks" if first else "inconclusive_no_observed_reload"
+    )
+
+
+def test_zombie_leader_with_live_thread_is_owned_and_terminated():
+    code = (
+        "import ctypes,threading,time; "
+        "threading.Thread(target=lambda:time.sleep(20)).start(); "
+        "ctypes.CDLL(None).pthread_exit(None)"
+    )
+    child = subprocess.Popen([sys.executable, "-c", code])
+    try:
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            state = supervision.process_snapshot().get(child.pid)
+            if state and state[2] == "Z":
+                break
+            assert child.poll() is None
+            time.sleep(0.01)
+        else:
+            pytest.fail("Fixture did not produce its zombie thread-group leader before deadline")
+        owned = supervision.OwnedProcesses(child.pid, "cpu-live-thread-fixture")
+        assert child.pid in owned.refresh()
+        assert child.pid in owned.terminate(timeout=0.3)
+        assert child.wait(timeout=2) == -signal.SIGTERM
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=2)
+
+
+def test_lost_preexec_launch_handle_keeps_cleanup_unknown(tmp_path, monkeypatch):
+    children = []
+
+    def interrupted_popen(*args, **kwargs):
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(10)
+            os._exit(0)
+        children.append(pid)
+        raise supervision.Stop("launch interrupted before Popen returned")
+
+    monkeypatch.setattr(subprocess, "Popen", interrupted_popen)
+    try:
+        report = run(tmp_path)
+        assert report["outcome"] == "failed"
+        assert report["native_exit_code"] is None
+        assert report["owned_processes_stopped"] is None
+        assert "pre-exec process ownership remains unknown" in report["cleanup_error"]
+        assert children[0] not in report["cleanup_pids"]
+    finally:
+        for pid in children:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+
+def test_alarm_arriving_while_disabling_drain_timer_cannot_escape(tmp_path, monkeypatch):
+    original = signal.setitimer
+    delivered = False
+    previous = signal.getsignal(signal.SIGALRM)
+
+    def at_boundary(timer, seconds, *args):
+        nonlocal delivered
+        handler = signal.getsignal(signal.SIGALRM)
+        if seconds == 0 and getattr(handler, "__name__", None) == "drain_expired" and not delivered:
+            delivered = True
+            signal.raise_signal(signal.SIGALRM)
+        return original(timer, seconds, *args)
+
+    monkeypatch.setattr(signal, "setitimer", at_boundary)
+    report = run(tmp_path)
+    assert delivered
+    assert "FinalDrainTimeout" in report["final_drain_error"]
+    assert report["outcome"] == "failed"
+    assert json.loads((tmp_path / "report.json").read_text()) == report
+    assert signal.getsignal(signal.SIGALRM) is previous
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
