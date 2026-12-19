@@ -60,6 +60,34 @@ uv run rl @ examples/basic/reverse-text/rl.toml --dry-run                       
   the runtime image or through `NLTK_DATA`; missing or corrupt assets fail before
   sampling, and loaders never download them automatically.
 
+### Run a prepared configuration
+
+Use native preparation to bind a recipe, local model and site settings once. Add
+`--pin-parent` when the preparation will be executed; it records the complete local
+parent inventory and requires trainer, orchestrator and inference to use that parent.
+Configuration-only preparation remains available without the flag.
+
+```bash
+uv run python -m prime_rl.utils.prepare_rl --config recipe.toml --bindings bindings.json --site site.toml --output prepared --pin-parent
+uv run python -m prime_rl.utils.run_prepared prepared --timeout-seconds 3600
+```
+
+Run the second command inside the intended allocation. This boundary supports a
+fresh, single-node managed filesystem `request_drain` run with one full-model trainer,
+a finite configured horizon, a full trainer checkpoint and a safetensors HF export.
+It launches ordinary `rl @ prepared/rl.toml`; scientific settings stay in that config.
+Prepare a new directory for each attempt. Keep failed directories intact.
+
+`run-completion.json` records the submitted and effective configs, parent and native
+source inventories, each rank's observed optimizer steps, final saved artifacts,
+closed training observations and the original process-supervision report. Completion
+is unqualified: checkpoint tensor auditing, evaluation, dependency/container proof and
+Slurm terminal evidence remain separate checks. FP32 runs also prepare and pin the
+native final-readback config before training; unsupported readback settings fail early.
+The runner owns its observation identity and process controls, so remove inherited
+`PRIME_RL_OBSERVATION_*`, `PRIME_RL_SUPERVISOR_ID`, `PRIME_RL_PARITY_*` and
+`PRIME_RL_PORT_BASE` values rather than overriding them in component environments.
+
 ## `sft` — SFT training
 
 Launches torchrun internally — never call torchrun directly.

@@ -3,6 +3,7 @@ import prime_rl._compat  # noqa: F401 — patch ring_flash_attn compat before im
 from contextlib import nullcontext
 import time
 from datetime import timedelta
+from pathlib import Path
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -44,6 +45,7 @@ from prime_rl.utils.parity_capture import (
     trainer_optimizer,
     trainer_optimizer_complete,
 )
+from prime_rl.utils.rl_observation import audit, emit
 from prime_rl.trainer.model import (
     forward,
     setup_tokenizer,
@@ -158,6 +160,8 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing model ({config.model})")
     loading_from_ckpt_later = config.ckpt and checkpoint_step is not None
     parity_journal = trainer_start(config, world)
+    audit(lambda: emit("prepared_trainer_started", _durable=True,
+                       rank=world.rank, world_size=world.world_size, parent=str(Path(config.model.name).resolve())))
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     trainer_loaded(parity_journal, config, model)
 
@@ -591,6 +595,8 @@ def train(config: TrainerConfig):
         trainer_optimizer(parity_journal, optimizer)
         optimizer.step()
         trainer_optimizer_complete(parity_journal, optimizer)
+        audit(lambda: emit("prepared_trainer_optimizer_step", _durable=True,
+                           rank=world.rank, world_size=world.world_size, step=progress.step))
         optimizer.zero_grad()
 
         # Update learning rate scheduler
@@ -806,11 +812,17 @@ def train(config: TrainerConfig):
         if not (config.ckpt and config.ckpt.weights_only):
             logger.info("Writing final checkpoint")
             ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress)
+            audit(lambda: emit("prepared_trainer_final_checkpoint", _durable=True,
+                               rank=world.rank, world_size=world.world_size, step=progress.step,
+                               path=str(ckpt_manager.get_ckpt_path(progress.step).resolve())))
         ckpt_manager.maybe_clean()
 
     if config.max_concurrent_runs == 1 and weight_ckpt_manager is not None:
         logger.info("Writing final weight checkpoint")
         weight_ckpt_manager.save(progress.step, model, tokenizer)
+        audit(lambda: emit("prepared_trainer_final_export", _durable=True,
+                           rank=world.rank, world_size=world.world_size, step=progress.step,
+                           path=str(weight_ckpt_manager.get_step_path(progress.step).resolve())))
         weight_ckpt_manager.maybe_clean()
 
     logger.info(f"Peak memory: {max(to_col_format(monitor.history)['perf/peak_memory']):.1f} GiB")

@@ -109,14 +109,8 @@ async def run_engine(engine, *, export, step, output, timeout_s):
     }
 
 
-def prepare(config_path, export, output, step):
-    import tomli_w
-
-    from prime_rl.configs.inference import InferenceConfig
-    from prime_rl.utils.config import to_toml_dict
-
-    need(type(step) is int and step > 0, "step must identify a positive completed optimizer update")
-    config = InferenceConfig.model_validate(tomllib.loads(Path(config_path).read_text()))
+def validate_readback_config(config):
+    """Reject unsupported fresh-engine readbacks without rewriting inference science."""
     need(
         config.model.dtype == "float32"
         and config.model.enforce_eager
@@ -135,6 +129,17 @@ def prepare(config_path, export, output, step):
         "isolated parity cannot share this engine",
     )
     need("PRIME_RL_SUPERVISOR_ID" not in config.env_vars, "configuration cannot replace process ownership")
+
+
+def prepare(config_path, export, output, step):
+    import tomli_w
+
+    from prime_rl.configs.inference import InferenceConfig
+    from prime_rl.utils.config import to_toml_dict
+
+    need(type(step) is int and step > 0, "step must identify a positive completed optimizer update")
+    config = InferenceConfig.model_validate(tomllib.loads(Path(config_path).read_text()))
+    validate_readback_config(config)
     metadata = json.loads((Path(export) / "config.json").read_text())
     declared = [metadata[key] for key in ("dtype", "torch_dtype") if key in metadata]
     need(declared and all(value == "float32" for value in declared), "final HF export must declare FP32")

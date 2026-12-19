@@ -84,7 +84,7 @@ def resolve(document: dict, run_dir: Path) -> tuple[dict, dict]:
     return submitted, effective
 
 
-def prepare(config: Path, bindings: Path, site: Path, output: Path) -> dict:
+def prepare(config: Path, bindings: Path, site: Path, output: Path, *, pin_parent: bool = False) -> dict:
     output = output.absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Preparation output must be new: {output}")
@@ -99,6 +99,18 @@ def prepare(config: Path, bindings: Path, site: Path, output: Path) -> dict:
     submitted, effective = resolve(merge_site(science, location), output / "run")
     files = {**sources, "bindings.json": (json.dumps(values, sort_keys=True, indent=2) + "\n").encode(),
              "rl.toml": _bytes(submitted), "rl.effective.toml": _bytes(effective)}
+    if pin_parent:
+        from prime_rl.utils.rl_observation import checkpoint_manifest
+        from prime_rl.utils.run_prepared import inventory
+
+        components = [effective.get(name) for name in ("trainer", "inference", "orchestrator")]
+        if not all(isinstance(component, dict) for component in components):
+            raise ValueError("--pin-parent requires managed trainer, inference and orchestrator configurations")
+        parents = [Path(component["model"]["name"]).resolve() for component in components]
+        if not all(parent == parents[0] and parent.is_dir() for parent in parents):
+            raise ValueError("--pin-parent requires the same local parent for trainer, inference and orchestrator")
+        checkpoint_manifest(parents[0])
+        files["parent.json"] = (json.dumps(inventory(parents[0]), sort_keys=True, indent=2) + "\n").encode()
     report = {"schema_version": 1, "status": "native_combined_config_validated", "scope": "configuration_only",
               "run_dir": str(output / "run"), "bound_names": sorted(science_used | site_used),
               "producer": {"module_sha256": _sha(Path(__file__).read_bytes()),
@@ -126,9 +138,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("config", "bindings", "site", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--pin-parent", action="store_true", help="Pin the local parent bytes for a prepared run")
     args = parser.parse_args()
     try:
-        result = prepare(args.config, args.bindings, args.site, args.output)
+        result = prepare(args.config, args.bindings, args.site, args.output, pin_parent=args.pin_parent)
     except (OSError, ValueError, AssertionError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))
