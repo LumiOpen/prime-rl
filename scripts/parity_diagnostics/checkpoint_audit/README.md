@@ -1,0 +1,63 @@
+# Audit a checkpoint on CPU
+
+Check that a completed training checkpoint has consistent AdamW state and that its
+HF export matches the saved model. This reads local files; it needs no GPU,
+scheduler, model download or running inference server.
+
+Run after training has stopped, using immutable inputs and a new output directory:
+
+```bash
+uv run python scripts/parity_diagnostics/checkpoint_audit/audit_tensors.py \
+  --checkpoint outputs/run/checkpoints/step_7/trainer \
+  --export outputs/run/weights/step_7 \
+  --config outputs/run/configs/rl.toml \
+  --output audits/run-step-7
+```
+
+`report.json` contains the outcome, input hashes, runtime versions and counts.
+`tensor-records.jsonl` contains each tensor's result. A failed audit returns a
+nonzero exit code and retains available records. Existing output directories are
+never overwritten.
+
+The audit checks complete saved DCP chunk coverage, model and optimizer-moment
+finiteness, optimizer counters, progress and scheduler state. It compares every
+model tensor with its HF export, byte for byte after the native BF16 cast,
+including signed zero. It hashes all input files and loads one logical tensor at
+a time; allow memory for the largest tensor and its exported/cast copies.
+
+Supported inputs are single-run, non-resumed AdamW checkpoints with a no-warmup
+cosine schedule, an untied HF model trained in FP32, and a stable BF16 safetensors
+export at the configured final step. Every saved model tensor must have optimizer
+state. LoRA, frozen saved tensors, persistent buffers, renamed parameters, tied
+embeddings and other dtype conversions are rejected. Unsupported formats need an
+explicit audit implementation.
+
+A passing report verifies these saved artifacts. It does not establish successful
+process cleanup, trainer/sampler numerical agreement, evaluation quality or release
+eligibility; reports retain `UNQUALIFIED_DIAGNOSTIC` and disable descendant reuse.
+
+For a faster counter-only readback:
+
+```bash
+uv run python scripts/parity_diagnostics/checkpoint_audit/inspect_optimizer.py \
+  --checkpoint outputs/run/checkpoints/step_7/trainer \
+  --config outputs/run/configs/rl.toml \
+  --output audits/run-step-7-counters.json
+```
+
+Create the output parent first. This smaller check covers declared optimizer
+counters, progress and scheduler values; use the full audit to check tensors and
+model-to-optimizer coverage.
+
+The tools require Python 3.12, PyTorch and safetensors. To use an existing CPU
+Python environment without installing the full training stack, replace `uv run
+python` with `uv run --no-project --python /path/to/python python`.
+
+Run the CPU tests from the repository root:
+
+```bash
+uv run python -m pytest --noconftest scripts/parity_diagnostics/checkpoint_audit -q
+```
+
+Tests create tiny checkpoints, including an actual two-process Gloo/DTensor DCP
+save, and check corruption, missing state, unsupported formats and failed reports.

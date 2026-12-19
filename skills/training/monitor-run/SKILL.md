@@ -36,6 +36,14 @@ Default cadence: **1 hour** (researcher can override). At each check-in:
 
 In W&B, each project auto-gets an **"overview" saved view** (train / eval / stability / performance sections) on its first run — use it for a quick check instead of the auto-generated default workspace.
 
+### Inspecting a completed checkpoint
+
+After the training processes have stopped and the checkpoint is immutable, use the
+[CPU checkpoint audit](../../../scripts/parity_diagnostics/checkpoint_audit/README.md)
+to check supported AdamW DCP checkpoints and their HF exports. Retain the report
+and per-tensor records; a passing artifact audit does not establish training or
+trainer/sampler numerical qualification.
+
 ### Restarting a run
 
 **Never restart unless the researcher explicitly asked.** Confirm the exact restart command and the conditions that warrant one.

@@ -242,6 +242,8 @@ uv run rl @ rl.toml --max-steps 10 --ckpt
 uv run rl @ rl.toml --max-steps 20 --ckpt.resume-step 10
 ```
 
+For completed full-finetune runs, the [CPU checkpoint audit](../scripts/parity_diagnostics/checkpoint_audit/README.md) checks saved AdamW state and compares the DCP model with its HF export. Check the supported format before running it.
+
 ### Serving Checkpoints
 
 HF-compatible weight snapshots are written under `<output_dir>/weights/step_N/` whenever a full checkpoint runs (or you can write weights-only via `--ckpt.weights-only` for cheaper snapshots). Upload directly:
