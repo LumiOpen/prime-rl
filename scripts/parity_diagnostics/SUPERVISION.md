@@ -26,7 +26,10 @@ existing process alarm. The report path is reserved before launch. Ownership is
 tracked with an inherited random marker and PID start times; cleanup signals only
 verified owned processes through pidfds. One target's syscall failure is retained
 and does not skip other independently verified targets. Unexpected process-table
-read failures remain cleanup failures. There is no numeric-PID signal fallback.
+read failures remain cleanup failures, including unreadable identities or markers
+for known owned processes. Unreadable unrelated processes may be skipped. A
+descriptor-close failure retains the preceding signal/read failure separately.
+There is no numeric-PID signal fallback.
 
 The native deadline covers training and its first terminal inspection. After a
 stop, cleanup runs before final collection. The two final scans share a separate

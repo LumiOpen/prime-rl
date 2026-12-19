@@ -254,7 +254,7 @@ def test_unknown_process_read_error_retains_path_and_errno(monkeypatch):
     owner.ownership_marker = b"absent-marker"
     owner.known = {}
     target = os.getpid()
-    monkeypatch.setattr(supervision, "process_snapshot", lambda: {target: (1, start_time(target), "S")})
+    monkeypatch.setattr(supervision, "process_snapshot", lambda required=(): {target: (1, start_time(target), "S")})
     original = Path.read_bytes
 
     def fail(path):
@@ -267,3 +267,77 @@ def test_unknown_process_read_error_retains_path_and_errno(monkeypatch):
         owner.refresh()
     assert failure.value.errno == errno.EINVAL
     assert owner.known == {}
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_unreadable_known_process_identity_is_not_a_clean_exit(monkeypatch, known):
+    target = os.getpid()
+    original = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if str(path) == f"/proc/{target}/stat":
+            raise PermissionError(errno.EACCES, "unreadable stat")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    if known:
+        with pytest.raises(PermissionError, match="owned process identity"):
+            supervision.process_snapshot({target})
+    else:
+        assert target not in supervision.process_snapshot()
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_unreadable_known_process_marker_is_not_a_clean_exit(monkeypatch, known):
+    target = os.getpid()
+    owner = supervision.OwnedProcesses.__new__(supervision.OwnedProcesses)
+    owner.root_pid = target if known else None
+    owner.known = {target: start_time(target)} if known else {}
+    owner.ownership_marker = b"absent-marker"
+    monkeypatch.setattr(supervision, "process_snapshot", lambda required=(): {target: (1, start_time(target), "S")})
+    original = Path.read_bytes
+
+    def unreadable(path):
+        if str(path) == f"/proc/{target}/environ":
+            raise PermissionError(errno.EACCES, "unreadable environ")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    if known:
+        with pytest.raises(PermissionError, match="owned process marker"):
+            owner.refresh()
+    else:
+        assert owner.refresh() == set()
+
+
+def test_pidfd_close_cannot_mask_primary_send_error(monkeypatch):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+    try:
+        owner = supervision.OwnedProcesses.__new__(supervision.OwnedProcesses)
+        owner.known = {child.pid: start_time(child.pid)}
+        owner.cleanup_pids = set()
+        owner.cleanup_events = []
+        calls = iter([[child.pid], []])
+        owner.refresh = lambda: next(calls)
+        close = os.close
+
+        def bad_send(*args):
+            raise OSError(errno.EINVAL, "send failed")
+
+        def bad_close(fd):
+            close(fd)
+            raise OSError(errno.EIO, "close failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(signal, "pidfd_send_signal", bad_send)
+            patch.setattr(os, "close", bad_close)
+            with pytest.raises(supervision.Stop, match="syscall failures"):
+                owner.terminate(timeout=0.1)
+        assert [(row["operation"], row["errno"]) for row in owner.cleanup_events] == [
+            ("pidfd_send_signal", errno.EINVAL),
+            ("pidfd_close", errno.EIO),
+        ]
+        assert child.poll() is None
+    finally:
+        child.terminate()
+        child.wait(timeout=2)

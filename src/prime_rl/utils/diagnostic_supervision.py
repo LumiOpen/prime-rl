@@ -35,14 +35,20 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def process_snapshot():
+def process_snapshot(required=()):
     result = {}
-    for path in Path("/proc").glob("[0-9]*/stat"):
+    paths = set(Path("/proc").glob("[0-9]*/stat")) | {Path(f"/proc/{pid}/stat") for pid in required}
+    for path in paths:
         try:
             fields = path.read_text().rsplit(") ", 1)[1].split()
             result[int(path.parent.name)] = (int(fields[1]), int(fields[19]), fields[0])
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
+        except (FileNotFoundError, ProcessLookupError):
             continue
+        except PermissionError as error:
+            if int(path.parent.name) in required:
+                raise PermissionError(
+                    error.errno, f"Reading owned process identity {path}: {error.strerror}"
+                ) from error
         except OSError as error:
             raise OSError(error.errno, f"Reading process identity {path}: {error.strerror}") from error
     return result
@@ -60,7 +66,8 @@ class OwnedProcesses:
         self.refresh()
 
     def refresh(self):
-        snapshot = process_snapshot()
+        required = set(self.known) | ({self.root_pid} if self.root_pid is not None else set())
+        snapshot = process_snapshot(required)
         if self.root_pid in snapshot and self.root_pid not in self.known:
             self.known[self.root_pid] = snapshot[self.root_pid][1]
         roots = {pid for pid, start in self.known.items() if pid in snapshot and snapshot[pid][1] == start}
@@ -70,8 +77,13 @@ class OwnedProcesses:
                 path = Path(f"/proc/{pid}/environ")
                 if path.stat().st_uid == os.getuid() and self.ownership_marker in path.read_bytes().split(b"\0"):
                     roots.add(pid)
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
+            except (FileNotFoundError, ProcessLookupError):
                 continue
+            except PermissionError as error:
+                if pid in roots:
+                    raise PermissionError(
+                        error.errno, f"Reading owned process marker {path}: {error.strerror}"
+                    ) from error
             except OSError as error:
                 raise OSError(error.errno, f"Reading ownership marker {path}: {error.strerror}") from error
         while True:
@@ -86,6 +98,23 @@ class OwnedProcesses:
     def terminate(self, timeout=20):
         signaled = self.cleanup_pids
         failures = {}
+
+        def retain_failure(operation, pid, sig, error):
+            key = (operation, pid, self.known[pid], int(sig), error.errno)
+            if key not in failures:
+                event = {
+                    "operation": operation,
+                    "pid": pid,
+                    "starttime_ticks": self.known[pid],
+                    "signal": int(sig),
+                    "outcome": "failed",
+                    "errno": error.errno,
+                    "error_type": type(error).__name__,
+                    "error": str(error),
+                }
+                failures[key] = event
+                self.cleanup_events.append(event)
+
         until = time.monotonic() + timeout
         while active := self.refresh():
             sig = signal.SIGTERM if time.monotonic() < until else signal.SIGKILL
@@ -97,7 +126,7 @@ class OwnedProcesses:
                     descriptor = os.pidfd_open(pid)
                     try:
                         operation = "recheck_process_identity"
-                        current = process_snapshot().get(pid)
+                        current = process_snapshot({pid}).get(pid)
                         if current is not None and current[1] == self.known[pid]:
                             operation = "pidfd_send_signal"
                             signal.pidfd_send_signal(descriptor, sig)
@@ -111,32 +140,22 @@ class OwnedProcesses:
                                     "outcome": "sent",
                                 }
                             )
+                    except ProcessLookupError:
+                        pass
+                    except OSError as error:
+                        retain_failure(operation, pid, sig, error)
                     finally:
                         try:
                             os.close(descriptor)
-                        except OSError:
-                            operation = "pidfd_close"
-                            raise
+                        except OSError as error:
+                            retain_failure("pidfd_close", pid, sig, error)
                 except ProcessLookupError:
                     pass
                 except OSError as error:
                     # A per-target failure must not prevent cleanup of other
                     # independently verified owned processes. It never becomes
                     # success, even if that target exits by another mechanism.
-                    key = (operation, pid, self.known[pid], int(sig), error.errno)
-                    if key not in failures:
-                        event = {
-                            "operation": operation,
-                            "pid": pid,
-                            "starttime_ticks": self.known[pid],
-                            "signal": int(sig),
-                            "outcome": "failed",
-                            "errno": error.errno,
-                            "error_type": type(error).__name__,
-                            "error": str(error),
-                        }
-                        failures[key] = event
-                        self.cleanup_events.append(event)
+                    retain_failure(operation, pid, sig, error)
             if time.monotonic() >= until + 5:
                 raise Stop(
                     "Owned native processes survived cleanup; per-target failures=" + repr(list(failures.values()))
