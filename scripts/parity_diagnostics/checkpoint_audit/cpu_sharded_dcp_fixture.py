@@ -1,12 +1,10 @@
 """Tiny two-process CPU DTensor/DCP producer for the local audit test."""
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import torch.distributed as dist
-
 from test_audit_tensors import fixture
-
 
 dist.init_process_group("gloo")
 try:

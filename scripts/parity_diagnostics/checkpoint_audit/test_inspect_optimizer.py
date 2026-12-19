@@ -1,13 +1,10 @@
 """Real tiny CPU DCP files exercise the scalar reader and its refusal paths."""
 
-from pathlib import Path
-
 import pytest
 import torch
+from inspect_optimizer import inspect
 from torch.distributed.checkpoint import save
 from torch.distributed.checkpoint.state_dict import get_state_dict
-
-from inspect_optimizer import inspect
 
 
 def checkpoint(tmp_path, change=lambda state: None):
@@ -20,13 +17,19 @@ def checkpoint(tmp_path, change=lambda state: None):
         optimizer.zero_grad()
         scheduler.step()
     weights, optimizers = get_state_dict(model, [optimizer])
-    state = {"app": {"model": weights, "optimizers": optimizers,
-                     "scheduler": scheduler.state_dict(), "progress": {"step": 7}}}
+    state = {
+        "app": {
+            "model": weights,
+            "optimizers": optimizers,
+            "scheduler": scheduler.state_dict(),
+            "progress": {"step": 7},
+        }
+    }
     change(state)
     target = tmp_path / "checkpoints" / "step_7" / "trainer"
     save(state, checkpoint_id=target)
     config = tmp_path / "rl.toml"
-    config.write_text('''max_steps = 7
+    config.write_text("""max_steps = 7
 [trainer]
 max_steps = 7
 [trainer.optim]
@@ -38,7 +41,7 @@ weights_only = false
 type = "cosine"
 warmup_steps = 0
 min_lr = 1.5e-7
-''')
+""")
     return target, config
 
 
@@ -54,16 +57,19 @@ def test_seven_actual_cpu_updates_and_no_model_tensor_read(tmp_path):
     assert report["release_eligible"] is report["descendant_reuse_allowed"] is False
 
 
-@pytest.mark.parametrize("value", [6., 8., float("nan"), float("inf"), torch.tensor([7., 7.])])
+@pytest.mark.parametrize("value", [6.0, 8.0, float("nan"), float("inf"), torch.tensor([7.0, 7.0])])
 def test_partial_nonfinite_and_nonscalar_counter_refused(tmp_path, value):
     def change(state):
         state["app"]["optimizers"]["state"]["weight"]["step"] = torch.as_tensor(value)
+
     target, config = checkpoint(tmp_path, change)
     with pytest.raises(ValueError, match="counter"):
         inspect(target, config)
 
 
-@pytest.mark.parametrize("fault", ["counter_missing", "extra_counter", "member_missing", "duplicated_member", "scheduler", "progress"])
+@pytest.mark.parametrize(
+    "fault", ["counter_missing", "extra_counter", "member_missing", "duplicated_member", "scheduler", "progress"]
+)
 def test_inconsistent_saved_state_refused(tmp_path, fault):
     def change(state):
         app = state["app"]
@@ -71,7 +77,7 @@ def test_inconsistent_saved_state_refused(tmp_path, fault):
         if fault == "counter_missing":
             del optimizers["state"]["bias"]["step"]
         elif fault == "extra_counter":
-            optimizers["state"]["foreign"] = {"step": torch.tensor(7.)}
+            optimizers["state"]["foreign"] = {"step": torch.tensor(7.0)}
         elif fault == "member_missing":
             optimizers["param_groups"][0]["params"].remove("bias")
         elif fault == "duplicated_member":
@@ -80,6 +86,7 @@ def test_inconsistent_saved_state_refused(tmp_path, fault):
             app["scheduler"]["last_epoch"] = 6
         elif fault == "progress":
             app["progress"]["step"] = 6
+
     target, config = checkpoint(tmp_path, change)
     with pytest.raises(ValueError):
         inspect(target, config)

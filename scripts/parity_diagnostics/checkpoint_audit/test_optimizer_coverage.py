@@ -1,9 +1,8 @@
 """A finite exported tensor does not establish that the optimizer trained it."""
 
+import audit_tensors
 import pytest
 import torch
-
-import audit_tensors
 from test_audit_tensors import fixture
 
 
