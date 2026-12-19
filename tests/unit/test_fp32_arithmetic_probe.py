@@ -125,3 +125,12 @@ def test_v2_screen_allows_cpu_sdpa_operation_order_rounding():
     ).transpose(0, 1)
     assert probe.POLICY == "fp32-adversarial-arithmetic-v2"
     assert probe.assess(actual, reference, control)["passed"]
+
+
+def test_pv_control_rounds_native_unnormalized_operand_before_division():
+    q, k, v = probe.attention_inputs(128, 4, 2, "pv_resolution")
+    control = probe.attention_reference(q, k, v, 128**-0.5, reduced_stage="pv")
+    for row, expected in enumerate([1, 0, 1 / 3, 0]):
+        assert (control[row] - expected).abs().max().item() < 1e-15
+    reference = probe.attention_reference(q, k, v, 128**-0.5)
+    assert (control - reference).abs().max().item() == 2**-12

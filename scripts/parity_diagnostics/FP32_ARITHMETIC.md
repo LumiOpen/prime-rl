@@ -55,7 +55,9 @@ the tensor reference.
 
 Nearest-even rounding to a ten-bit mantissa removes the QK perturbation. Its
 control deviation is at least about `4.88e-4` over the tested head sizes. The PV
-control separately rounds probabilities and value operands; its maximum
+control separately rounds the unnormalized exponential operand and values,
+then divides by the unchanged row normalizer, matching the frozen kernel's
+operation order for this single-tile cohort. Its maximum
 separation is exactly `2^-12`, or 64 screening bounds. These are **emulated
 operand-rounding controls**, not measurements of a GPU TF32 kernel. Passing does
 not identify the compiler instruction sequence, exclude every compensated

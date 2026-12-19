@@ -19,6 +19,7 @@ MIN_CONTROL_ERROR = 64 * ABSOLUTE_ERROR_LIMIT
 FROZEN_SOURCES = {
     "backend": "20b4dd5f8c15cd2d6f9598268368f5fc572f2c980eb75327c5992100c49ff3ed",
     "kernel": "992a2bc892e2e2b43fbd3c8163816ccf7e97ced56cb542bd827adb0ddb2df9fa",
+    "softmax_helpers": "8c730611e7b3c5fb7579ec7846d56a2ab7e348ce06b39136da22072ecc363c95",
 }
 
 
@@ -82,11 +83,15 @@ def attention_reference(q, k, v, scale, *, reduced_stage=None):
     scores = (query @ key.transpose(-2, -1)) * scale
     causal = torch.ones(q.shape[0], k.shape[0], dtype=torch.bool, device=q.device).triu(1)
     scores.masked_fill_(causal, -math.inf)
-    probability = torch.softmax(scores, dim=-1)
     if reduced_stage == "pv":
-        probability = round_tf32(probability.float()).double()
+        exponent = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
+        normalizer = exponent.sum(dim=-1, keepdim=True)
+        exponent = round_tf32(exponent.float()).double()
         value = round_tf32(value.float()).double()
-    return (probability @ value).transpose(0, 1).contiguous()
+        result = (exponent @ value) / normalizer
+    else:
+        result = torch.softmax(scores, dim=-1) @ value
+    return result.transpose(0, 1).contiguous()
 
 
 def assess(actual, reference, control):
