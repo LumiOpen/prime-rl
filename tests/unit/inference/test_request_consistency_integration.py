@@ -71,6 +71,42 @@ def worker(path):
     return value
 
 
+async def initialize_native_app(engine, mode):
+    source = Path(__file__).parents[3] / "src/prime_rl/inference/vllm/server.py"
+    node = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "custom_init_app_state"
+    )
+
+    async def upstream(engine, state, args, tasks):
+        state.serving_tokens = None
+        state.upstream_initialized = True
+
+    namespace = {
+        "init_app_state": upstream,
+        "settings": lambda: None,
+        "logger": NS(info=lambda *args: None),
+        "EngineClient": object,
+        "State": NS,
+        "Namespace": NS,
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
+    state = NS()
+    args = NS(liveness_timeout_seconds=10, request_drain_timeout_s=1)
+    if mode is not None:
+        args.weight_update_consistency = mode
+    await namespace["custom_init_app_state"](engine, state, args, ())
+    assert state.upstream_initialized and state.liveness_timeout_seconds == 10
+    return state
+
+
+@pytest.mark.parametrize("mode", [None, "async"])
+def test_native_app_initialization_keeps_default_and_async_without_consistency_callbacks(mode):
+    state = asyncio.run(initialize_native_app(object(), mode))
+    assert not hasattr(state, "request_consistency") and not hasattr(state, "consistency_engine_id")
+
+
 def test_native_config_defaults_and_strict_overrides():
     assert InferenceConfig().weight_update_consistency == "async"
     assert ClientConfig().weight_update_consistency is None
@@ -271,6 +307,151 @@ def test_actual_port_orders_fence_load_reset_and_never_resumes_failed_reset(tmp_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("failure", ["schema", "fence", "load", "reset", "resume", "completion_record"])
+@pytest.mark.parametrize("successful_reload", [False, True])
+def test_durable_api_poison_rejects_interval_even_without_requests_or_physical_loads(
+    tmp_path,
+    monkeypatch,
+    failure,
+    successful_reload,
+):
+    import torch
+    from safetensors.torch import save_file
+
+    async def run():
+        value = worker(checkpoint(tmp_path, "base", b"base"))
+        target = checkpoint(tmp_path, "target", b"target")
+        events, syncs = [], []
+        actual_fsync = obs.os.fsync
+
+        def durable(fd):
+            syncs.append(fd)
+            actual_fsync(fd)
+
+        monkeypatch.setattr(obs.os, "fsync", durable)
+
+        class Engine:
+            output_processor = NS(request_states={})
+            failure = None
+
+            async def collective_rpc(self, method, args=()):
+                if method == "request_consistency_bind":
+                    return [bind_worker(value, *args)]
+                if method == "rl_observation_state":
+                    return [obs.worker_state(value)]
+                assert method == "request_consistent_update_weights"
+                return [reload_worker(value, *args)]
+
+            async def pause_generation(self, **kwargs):
+                events.append("fence")
+                if self.failure == "fence":
+                    raise RuntimeError("fence failed")
+
+            async def reset_prefix_cache(self, **kwargs):
+                events.append("reset")
+                return self.failure != "reset"
+
+            async def resume_generation(self):
+                events.append("resume")
+                if self.failure == "resume":
+                    raise RuntimeError("resume failed")
+                if self.failure == "completion_record":
+
+                    def fail_write(data):
+                        raise OSError("completion journal unavailable")
+
+                    monkeypatch.setattr(obs._writer[1], "write", fail_write)
+
+        engine = Engine()
+        state = await initialize_native_app(engine, "request_drain")
+        gate, owner = state.request_consistency, state.consistency_engine_id
+        port = gate._port
+        if successful_reload:
+            request = ReloadRequest("successful", str(target), obs.checkpoint_manifest(target)["content_sha256"], 1, 0)
+            assert (await gate.reload(request))["status"] == "completed"
+        prior = obs.verify_consistency_chain(obs.read_journals(tmp_path / "observations"))
+        previous = port.previous_reload_receipt
+        engine.failure = failure
+        if failure == "schema":
+            target = checkpoint(tmp_path, "incomplete", b"target")
+            save_file({"unexpected": torch.zeros(2, 3)}, str(target / "model.safetensors"))
+        if failure == "load":
+
+            def fail_load(path):
+                with obs.observe_reload(value, path, value.model_runner.model):
+                    raise RuntimeError("physical load failed")
+
+            value.update_weights_from_path = fail_load
+        before = obs.read_journals(tmp_path / "observations")
+        request = ReloadRequest(
+            "failed",
+            str(target),
+            obs.checkpoint_manifest(target)["content_sha256"],
+            2 if successful_reload else 1,
+            int(successful_reload),
+        )
+        with pytest.raises(ConsistencyPoisoned):
+            await gate.reload(request)
+        rows = obs.read_journals(tmp_path / "observations")
+        failures = [row for row in rows if row["event"] == "request_consistency_poisoned"]
+        if failure == "completion_record":
+            assert not failures
+            status = gate.status(reload_id="failed")
+            assert status["state"] == "poisoned" and status["poison_receipt"] is None
+            assert "completion journal unavailable" in status["poison_record_error"]
+            assert status["current_generation"] == int(successful_reload)
+            assert status["operation"]["result"]["status"] == "failed"
+            assert port.previous_reload_receipt == previous
+            assert "resume" in events
+            assert not any(row["event"] == "request_consistent_reload_completed" for row in rows[len(before) :])
+            with pytest.raises(ValueError, match="orphan or unacknowledged"):
+                obs.verify_consistency_chain(rows)
+            with pytest.raises(ConsistencyPoisoned):
+                await gate.close(str(uuid.uuid4()), int(successful_reload))
+            return
+        assert len(failures) == 1
+        row = failures[0]
+        assert row["payload"] == {
+            "weight_update_consistency": "request_drain",
+            "engine_id": owner,
+            "generation": int(successful_reload),
+            "previous_reload_receipt": previous,
+            "operation": "reload",
+            "phase": {
+                "schema": "loading",
+                "fence": "fencing",
+                "load": "loading",
+                "reset": "resetting",
+                "resume": "resuming",
+            }[failure],
+            "request": vars(request),
+            "reason": row["payload"]["reason"],
+        }
+        assert row["payload"]["reason"]
+        assert len(syncs) == 2
+        assert gate.status()["poison_receipt"] == row["receipt"]
+        assert gate.status()["poison_record_error"] is None
+        assert not any(row["event"] == "request_started" for row in rows)
+        if failure in {"schema", "fence"}:
+            assert [row for row in rows[len(before) :] if row["event"].startswith("worker_load_")] == []
+            assert worker_consistency_state(value)["generation"] == int(successful_reload)
+        for verifier in (
+            lambda: obs.verify_consistency_chain(rows),
+            lambda: obs.verify_terminal_consistency(rows),
+            lambda: obs.verify_terminal_consistency(rows, prior),
+        ):
+            with pytest.raises(ValueError, match="poisoned engine"):
+                verifier()
+        with pytest.raises(ConsistencyPoisoned):
+            await gate.reload(request)
+        with pytest.raises(ConsistencyPoisoned):
+            await gate.close(str(uuid.uuid4()), int(successful_reload))
+        assert len(obs.read_journals(tmp_path / "observations")) == len(rows)
+        assert gate.status()["state"] == "poisoned"
+
+    asyncio.run(run())
+
+
 def test_route_default_deny_including_websockets():
     async def run():
         reached, messages = [], []
@@ -406,6 +587,7 @@ def native_serving_class():
 def test_exact_native_generation_holds_lease_until_terminal_output(outcome, tmp_path):
     async def run():
         events, release, admitted = [], asyncio.Event(), asyncio.Event()
+        generated_ids = []
 
         class Port:
             async def fence(self):
@@ -422,7 +604,9 @@ def test_exact_native_generation_holds_lease_until_terminal_output(outcome, tmp_
             async def resume(self):
                 events.append("resume")
 
-        gate = RequestConsistency(Port(), 1)
+        journal = VllmReloadPort(None, str(uuid.uuid4()))
+        journal.previous_reload_receipt = "a" * 64
+        gate = RequestConsistency(Port(), 1, on_poison=journal.record_poison)
         value = worker(checkpoint(tmp_path, "base", b"base"))
 
         class Engine:
@@ -433,6 +617,7 @@ def test_exact_native_generation_holds_lease_until_terminal_output(outcome, tmp_
                 return [obs.worker_state(value)]
 
             async def generate(self, *args, **kwargs):
+                generated_ids.append(args[2])
                 admitted.set()
                 await release.wait()
                 yield NS(finished=outcome != "unfinished", outputs=[])
@@ -440,7 +625,7 @@ def test_exact_native_generation_holds_lease_until_terminal_output(outcome, tmp_
         serving = object.__new__(native_serving_class())
         serving.engine_client = Engine()
         serving.request_consistency = gate
-        serving.consistency_engine_id = "frontend"
+        serving.consistency_engine_id = journal.owner
         serving.model_config = NS(enable_return_routed_experts=False)
         serving.models = NS(model_name=lambda lora: "model")
         serving.force_no_detokenize = False
@@ -483,6 +668,16 @@ def test_exact_native_generation_holds_lease_until_terminal_output(outcome, tmp_
                 await task
                 assert (await reload)["generation_after"] == 1
                 assert events == ["fence", "load", "reset", "resume"]
+        rows = obs.read_journals(tmp_path / "observations")
+        poisons = [row for row in rows if row["event"] == "request_consistency_poisoned"]
+        if outcome == "terminal":
+            assert not poisons
+        else:
+            assert len(poisons) == 1
+            assert poisons[0]["payload"]["request"] == {"request_id": generated_ids[0]}
+            starts = [row for row in rows if row["event"] == "request_started"]
+            assert len(starts) == 1 and starts[0]["payload"]["request_id"] == generated_ids[0]
+            assert generated_ids == ["generate-tokens-one"]
 
     asyncio.run(run())
 

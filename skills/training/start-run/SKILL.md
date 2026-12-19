@@ -111,6 +111,12 @@ Verify retained attempts using their pinned source version. The sampler-only
 Never append closure records to historical evidence. Off-policy cancellation during
 the terminal tail fails the attempt and must remain visible in its results.
 
+A retained `request_consistency_poisoned` record fails interval and terminal
+verification even before requests or loads start. `poison_record_error` on
+`GET /consistent/status` means failure recording was incomplete. Use status for
+diagnosis only, never closure proof, and never treat a missing poison record as
+proof of health.
+
 OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly.
 
 ```bash

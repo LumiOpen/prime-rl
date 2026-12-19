@@ -433,6 +433,8 @@ def read_journals(directory):
 
 def verify_consistency_chain(rows):
     """Validate the retained API lifetime and acknowledged physical reload chain."""
+    if any(row["event"] == "request_consistency_poisoned" for row in rows):
+        raise ValueError("request_drain retains a poisoned engine lifetime")
     initial = [row for row in rows if row["event"] == "request_consistency_initialized"]
     if len(initial) != 1:
         raise ValueError("request_drain requires exactly one retained initial engine binding")
@@ -584,6 +586,8 @@ def verify_consistency_chain(rows):
 
 def verify_terminal_consistency(rows, consistency=None):
     """Require a durable native API terminal receipt; optimizer completion is separate."""
+    if any(row["event"] == "request_consistency_poisoned" for row in rows):
+        raise ValueError("request_drain retains a poisoned engine lifetime")
     consistency = verify_consistency_chain(rows) if consistency is None else consistency
     closed = [row for row in rows if row["event"] == "request_consistency_closed"]
     if len(closed) != 1:

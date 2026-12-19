@@ -148,6 +148,131 @@ def test_native_closure_journal_fsync_precedes_ack_and_failure_poisoned(tmp_path
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("failure", ["request", "close_timeout", "close_fence", "close_record"])
+def test_terminal_uncertainty_records_one_durable_poison_with_original_identity(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv(obs.ENV, str(tmp_path))
+    monkeypatch.setenv(obs.ID_ENV, str(uuid.uuid4()))
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
+
+    async def scenario():
+        engine = QueuedEngine()
+        port = VllmReloadPort(None, str(uuid.uuid4()))
+        port.previous_reload_receipt = "b" * 64
+
+        def close(*args):
+            if failure == "close_record":
+                raise OSError("closure unavailable")
+            return port.record_close(*args)
+
+        gate = RequestConsistency(engine, 0.01, on_close=close, on_poison=port.record_poison)
+        entered = asyncio.Event()
+
+        async def pending(identity):
+            async with gate.request(request_id=identity) as lease:
+                lease.mark_submitted()
+                entered.set()
+                await asyncio.Event().wait()
+
+        active = None
+        close_id = str(uuid.uuid4())
+        if failure in {"request", "close_timeout"}:
+            active = asyncio.create_task(pending("admitted-request"))
+            await entered.wait()
+        if failure == "request":
+            active.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await active
+        else:
+            if failure == "close_fence":
+                engine.fail = "fence"
+            with pytest.raises(ConsistencyPoisoned):
+                await gate.close(close_id, 0)
+        if active is not None and not active.done():
+            active.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await active
+        rows = obs.read_journals(tmp_path)
+        assert len(rows) == 1
+        poison = rows[0]
+        assert poison["event"] == "request_consistency_poisoned"
+        assert poison["payload"]["engine_id"] == port.owner
+        assert poison["payload"]["previous_reload_receipt"] == "b" * 64
+        assert poison["payload"]["generation"] == 0
+        assert (
+            poison["payload"]["phase"]
+            == {
+                "request": "awaiting_terminal",
+                "close_timeout": "draining",
+                "close_fence": "fencing",
+                "close_record": "recording",
+            }[failure]
+        )
+        assert poison["payload"]["request"] == (
+            {"request_id": "admitted-request"}
+            if failure == "request"
+            else {"close_id": close_id, "expected_generation": 0}
+        )
+        assert gate.status()["poison_receipt"] == poison["receipt"]
+        assert gate.status()["active_requests"] == 0
+        with pytest.raises(ConsistencyPoisoned):
+            async with gate.request():
+                pytest.fail("poison reopened admission")
+        with pytest.raises(ConsistencyPoisoned):
+            await gate.close(close_id, 0)
+        assert "load" not in engine.events and "resume" not in engine.events
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("recorder_failure", ["raise", "none", "cancel", "fsync"])
+def test_poison_recorder_failure_stays_closed_without_success_receipt(tmp_path, monkeypatch, recorder_failure):
+    monkeypatch.setenv(obs.ENV, str(tmp_path))
+    monkeypatch.setenv(obs.ID_ENV, str(uuid.uuid4()))
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
+
+    async def scenario():
+        engine = QueuedEngine()
+        engine.fail = "fence"
+        calls = []
+        port = VllmReloadPort(None, str(uuid.uuid4()))
+        port.previous_reload_receipt = "c" * 64
+
+        def fail_sync(fd):
+            raise OSError("poison fsync failed")
+
+        def recorder(**kwargs):
+            calls.append(kwargs)
+            assert gate.status()["state"] == "poisoned"
+            if recorder_failure == "raise":
+                raise OSError("poison recorder failed")
+            if recorder_failure == "cancel":
+                raise asyncio.CancelledError()
+            if recorder_failure == "fsync":
+                monkeypatch.setattr(obs.os, "fsync", fail_sync)
+                return port.record_poison(**kwargs)
+            return None
+
+        gate = RequestConsistency(engine, 1, on_close=port.record_close, on_poison=recorder)
+        with pytest.raises(ConsistencyPoisoned, match="poison observation failed"):
+            await gate.reload(operation())
+        status = gate.status(reload_id="reload-1")
+        assert status["operation"]["result"]["status"] == "failed"
+        assert status["state"] == "poisoned" and status["poison_receipt"] is None
+        assert status["poison_record_error"]
+        with pytest.raises(ConsistencyPoisoned):
+            await gate.close(str(uuid.uuid4()), 0)
+        with pytest.raises(ConsistencyPoisoned):
+            async with gate.request():
+                pytest.fail("recorder failure reopened admission")
+        assert len(calls) == 1
+        assert engine.events == ["fence"]
+        if recorder_failure == "fsync":
+            with pytest.raises(ValueError, match="poisoned engine"):
+                obs.verify_consistency_chain(obs.read_journals(tmp_path))
+
+    asyncio.run(scenario())
+
+
 def native_app(gate):
     router = APIRouter()
     source = (Path(__file__).parents[2] / "src/prime_rl/inference/vllm/server.py").read_text()

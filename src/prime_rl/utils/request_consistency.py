@@ -69,7 +69,8 @@ class ReloadPort(Protocol):
 
 
 class RequestLease:
-    def __init__(self):
+    def __init__(self, request_id=None):
+        self.request_id = request_id
         self._submitted = False
         self._terminal = False
         self._closed = False
@@ -95,7 +96,13 @@ class _Operation:
 
 
 class RequestConsistency:
-    def __init__(self, port: ReloadPort, drain_timeout_s: float, on_close: Callable | None = None):
+    def __init__(
+        self,
+        port: ReloadPort,
+        drain_timeout_s: float,
+        on_close: Callable | None = None,
+        on_poison: Callable | None = None,
+    ):
         if isinstance(drain_timeout_s, bool) or not math.isfinite(drain_timeout_s) or drain_timeout_s <= 0:
             raise ValueError("drain_timeout_s must be finite and positive")
         self._port = port
@@ -109,6 +116,9 @@ class RequestConsistency:
         self._operations: dict[str, _Operation] = {}
         self._cleanups: set[asyncio.Task] = set()
         self._on_close = on_close
+        self._on_poison = on_poison
+        self._poison_receipt: str | None = None
+        self._poison_record_error: str | None = None
         self._closed = False
         self._close_request: dict | None = None
         self._close_task: asyncio.Task | None = None
@@ -123,20 +133,37 @@ class RequestConsistency:
         if self._closed:
             raise ConsistencyClosed("Request-consistent engine admission is permanently closed")
 
-    def _poison(self, reason):
-        if self._failure is None:
+    def _poison(self, reason, *, operation, phase, request=None):
+        first = self._failure is None
+        if first:
             self._failure = reason + "; restart the full engine from a complete checkpoint"
         self._state = "poisoned"
         self._condition.notify_all()
+        if first and self._on_poison is not None:
+            try:
+                receipt = self._on_poison(
+                    generation=self._generation,
+                    operation=operation,
+                    phase=phase,
+                    request=request,
+                    reason=reason,
+                )
+                if not isinstance(receipt, str) or not receipt:
+                    raise ValueError("Native poison observer did not retain a failure receipt")
+                self._poison_receipt = receipt
+            except (Exception, asyncio.CancelledError) as error:
+                # Admission stays poisoned even when its required journal is unavailable.
+                self._poison_record_error = f"{type(error).__name__}: {error}"
+                self._failure += "; poison observation failed: " + self._poison_record_error
 
     @asynccontextmanager
-    async def request(self):
+    async def request(self, request_id=None):
         async with self._condition:
             while self._active is not None:
                 self._check_admission()
                 await self._condition.wait()
             self._check_admission()
-            lease = RequestLease()
+            lease = RequestLease(request_id)
             self._readers += 1
         returned = False
         try:
@@ -156,7 +183,12 @@ class RequestConsistency:
         async with self._condition:
             lease._closed = True
             if lease._submitted and not lease._terminal:
-                self._poison("Submitted request exited without observed native terminal output")
+                self._poison(
+                    "Submitted request exited without observed native terminal output",
+                    operation="request",
+                    phase="awaiting_terminal",
+                    request={"request_id": lease.request_id},
+                )
             self._readers -= 1
             self._condition.notify_all()
 
@@ -195,6 +227,8 @@ class RequestConsistency:
             "active_requests": self._readers,
             "active_reload_id": self._active,
             "error": self._failure,
+            "poison_receipt": self._poison_receipt,
+            "poison_record_error": self._poison_record_error,
             "close_operation": None
             if self._close_request is None or self._close_request["close_id"] != close_id
             else {"request": copy.deepcopy(self._close_request), "result": copy.deepcopy(self._close_result)},
@@ -233,6 +267,7 @@ class RequestConsistency:
         return copy.deepcopy(result)
 
     async def _run_close(self):
+        phase = "draining"
         try:
             async with asyncio.timeout(self._drain_timeout_s):
                 async with self._condition:
@@ -240,7 +275,9 @@ class RequestConsistency:
                         self._check_healthy()
                         await self._condition.wait()
                     self._check_healthy()
+                phase = "fencing"
                 await self._port.fence()
+                phase = "recording"
                 receipt = self._on_close(self._close_request["close_id"], self._generation)
                 if not isinstance(receipt, str) or not receipt:
                     raise ValueError("Native terminal observer did not retain a closure receipt")
@@ -255,7 +292,12 @@ class RequestConsistency:
                     }
         except (Exception, asyncio.CancelledError) as error:
             async with self._condition:
-                self._poison(f"Terminal close failed: {type(error).__name__}: {error}")
+                self._poison(
+                    f"Terminal close failed: {type(error).__name__}: {error}",
+                    operation="close",
+                    phase=phase,
+                    request=dict(self._close_request),
+                )
                 self._close_result = {**self._close_request, "status": "failed", "error": self._failure}
         return copy.deepcopy(self._close_result)
 
@@ -308,5 +350,10 @@ class RequestConsistency:
             return await self._finish(operation, "completed")
         except (Exception, asyncio.CancelledError) as error:
             async with self._condition:
-                self._poison(f"Reload failed during {self._state}: {type(error).__name__}: {error}")
+                self._poison(
+                    f"Reload failed during {self._state}: {type(error).__name__}: {error}",
+                    operation="reload",
+                    phase=self._state,
+                    request=asdict(operation.request),
+                )
             return await self._finish(operation, "failed", error=self._failure)

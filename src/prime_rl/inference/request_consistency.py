@@ -204,6 +204,23 @@ class VllmReloadPort:
             )
         )
 
+    def record_poison(self, *, generation, operation, phase, request, reason):
+        require_request_consistency_observation()
+        return audit(
+            lambda: emit(
+                "request_consistency_poisoned",
+                _durable=True,
+                weight_update_consistency="request_drain",
+                engine_id=self.owner,
+                generation=generation,
+                previous_reload_receipt=self.previous_reload_receipt,
+                operation=operation,
+                phase=phase,
+                request=request,
+                reason=reason,
+            )
+        )
+
     async def load(self, request):
         states = await self.engine.collective_rpc(
             "request_consistent_update_weights", args=(asdict(request), self.owner)

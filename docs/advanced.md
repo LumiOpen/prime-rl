@@ -216,6 +216,17 @@ from a known complete checkpoint with a new run identity; restarting only the AP
 frontend is rejected by worker ownership checks. A drain timeout before any engine
 mutation returns `not_started`; the client fails that attempt without changing its
 mode or replaying an ambiguous mutation.
+
+The server durably records its first poison as `request_consistency_poisoned` with
+engine, generation, operation-phase, and request metadata; schema validation can
+poison the engine before any physical load starts. Both retained interval and
+terminal verifiers reject poison even when no requests or loads began. Recorder
+failure also poisons the engine, fails the operation, and reports
+`poison_record_error` on `GET /consistent/status`; a missing record never proves
+health. Treat `/consistent/status` as operational diagnosis only, not evidence
+that admission closed; native terminal closure and acknowledgment are separately
+required.
+
 Choose environment/request deadlines that allow generation and the measured drain
 and reload time. Ordinary rollout cancellation, timeout or shutdown can therefore
 stop this diagnostic. The client reconciles a lost POST response in a separate

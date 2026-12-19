@@ -257,7 +257,9 @@ async def custom_init_app_state(
         state.consistency_engine_id = str(uuid.uuid4())
         port = VllmReloadPort(engine_client, state.consistency_engine_id)
         await port.initialize()
-        state.request_consistency = RequestConsistency(port, args.request_drain_timeout_s, on_close=port.record_close)
+        state.request_consistency = RequestConsistency(
+            port, args.request_drain_timeout_s, on_close=port.record_close, on_poison=port.record_poison
+        )
         logger.info("Request-consistent inference engine initialized: %s", state.consistency_engine_id)
 
     # Swap in our ServingTokens subclass for /inference/v1/generate so the

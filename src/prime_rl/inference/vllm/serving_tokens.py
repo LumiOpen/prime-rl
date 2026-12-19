@@ -292,7 +292,7 @@ class PrimeRlServingTokens(ServingTokens):
         parity_journal = await sampler_begin(self.engine_client, request, raw_request, sampling_params, lora_request)
 
         try:
-            async with gate.request() if gate is not None else nullcontext(None) as lease:
+            async with gate.request(request_id=request_id) if gate is not None else nullcontext(None) as lease:
                 consistency = (
                     None
                     if gate is None
