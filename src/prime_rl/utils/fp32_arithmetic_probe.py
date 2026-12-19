@@ -35,10 +35,10 @@ def round_tf32(value):
 
 
 def gemm_inputs():
-    left = torch.ones(64, 128, dtype=torch.float32)
+    left = torch.ones(64, 1024, dtype=torch.float32)
     left[:, ::2] += 2**-12
     left[1::2] *= -1
-    right = torch.ones(128, 64, dtype=torch.float32)
+    right = torch.ones(1024, 64, dtype=torch.float32)
     right[1::2] = -1
     right[:, 1::2] *= -1
     return left, right

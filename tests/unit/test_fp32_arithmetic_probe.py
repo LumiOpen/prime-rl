@@ -10,6 +10,7 @@ from prime_rl.utils import fp32_arithmetic_probe as probe
 
 def test_gemm_fp64_reference_rejects_tf32_operand_control():
     left, right = probe.gemm_inputs()
+    assert left.shape == (64, 1024) and right.shape == (1024, 64)
     reference = left.double() @ right.double()
     control = probe.round_tf32(left).double() @ probe.round_tf32(right).double()
     result = probe.assess(left @ right, reference, control)

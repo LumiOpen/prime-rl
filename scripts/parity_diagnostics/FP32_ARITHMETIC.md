@@ -29,6 +29,12 @@ reference by at least **64 times this bound**. The GEMM, QK-resolution and
 PV-resolution cases must all pass. This is an arithmetic screen, not a replacement
 for the existing full-model scientific parity limits.
 
+The GEMM uses `64 × 1024` and `1024 × 64` operands to exercise a substantial
+reduction dimension. Its dyadic products and partial sums remain exactly
+representable in FP32; the alternating-sign result is ±0.125. Emulated TF32
+operand rounding removes the perturbation and returns zero. This probes the
+selected PyTorch GEMM dispatch for that geometry, not every model projection.
+
 The deterministic cohort uses four causal query/key positions, grouped attention
 heads and values near ±1. The QK case alternates `1 + 2^-12` and `1` in queries,
 and ±1 in keys. For head sizes 16–128, every product and any dot-product partial
