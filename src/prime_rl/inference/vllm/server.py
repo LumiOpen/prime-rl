@@ -257,12 +257,19 @@ def custom_build_app(args: Namespace, supported_tasks: tuple, model_config=None)
     """
     Wrap build_app to include our custom router.
     """
+    if getattr(args, "weight_update_consistency", "async") == "request_drain":
+        # vLLM may finalize its middleware stack before returning the application.
+        args = Namespace(
+            **{
+                **vars(args),
+                "middleware": [
+                    *args.middleware,
+                    "prime_rl.inference.request_consistency.RequestConsistencyRoutes",
+                ],
+            }
+        )
     app = _original_build_app(args, supported_tasks, model_config)
     app.include_router(router)
-    if getattr(args, "weight_update_consistency", "async") == "request_drain":
-        from prime_rl.inference.request_consistency import RequestConsistencyRoutes
-
-        app.add_middleware(RequestConsistencyRoutes)
     return app
 
 

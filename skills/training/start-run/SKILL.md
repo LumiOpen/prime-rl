@@ -88,6 +88,10 @@ The runtime requires a writable `PRIME_RL_OBSERVATION_DIR`, fresh UUID
 `PRIME_RL_OBSERVATION_ID`, and `PRIME_RL_OBSERVATION_REQUIRED=1`; config authoring
 does not. Finish admitted requests before the strict final observer audit. Its
 closed-evidence checks must not replace the separate live crossing guard.
+For a new serving runtime, check native app construction and route restrictions
+before model work. In `request_drain`, use `/consistent/status` and the native
+token endpoint for smoke checks; the chat-completion check below applies to the
+asynchronous mode. A startup failure is not permission to remove the route guard.
 
 OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly.
 
