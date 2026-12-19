@@ -24,7 +24,7 @@ class Inspector:
             return {"samples_from_observed_trainer_reload": 1}
 
 
-def run(tmp_path, inspector=None, command=None, deadline_seconds=3):
+def run(tmp_path, inspector=None, command=None, deadline_seconds=3, **kwargs):
     config = tmp_path / "config.toml"
     config.write_text("max_steps=7\n")
     return supervision.supervise(
@@ -36,6 +36,7 @@ def run(tmp_path, inspector=None, command=None, deadline_seconds=3):
         supervision.sha(config),
         poll_interval=0.01,
         final_drain_timeout_seconds=0.1,
+        **kwargs,
     )
 
 
@@ -49,6 +50,23 @@ def test_complete_native_lifetime_retains_separate_qualification(tmp_path):
     assert report["export_and_evaluation_verified"] is False
     assert report["release_eligible"] is False
     assert json.loads((tmp_path / "report.json").read_text()) == report
+
+
+@pytest.mark.parametrize("require_consumed_reload", [True, False])
+def test_explicit_no_rollout_diagnostic_retains_operation_scope(tmp_path, require_consumed_reload):
+    class NoRollouts(Inspector):
+        def scan(self, final=False):
+            return {"samples_from_observed_trainer_reload": 0, "operation": "final_sampler_readback"}
+
+    command = [sys.executable, "-c", "pass"]
+    report = run(tmp_path, NoRollouts(), command=command, require_consumed_reload=require_consumed_reload)
+    expected = (
+        "inconclusive_no_observed_reload" if require_consumed_reload else "awaiting_independent_completion_checks"
+    )
+    assert report["outcome"] == expected
+    assert report["native_command"] == command
+    assert report["require_consumed_reload"] is require_consumed_reload
+    assert report["observation"]["samples_from_observed_trainer_reload"] == 0
 
 
 @pytest.mark.parametrize("final_only", [False, True])

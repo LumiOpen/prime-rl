@@ -33,14 +33,26 @@ per-tensor source and resident hashes, a second complete resident pass, immutabl
 source checks, and a physical-load lock and generation check around the operation.
 
 For the final step, first verify training shutdown and pass the native checkpoint
-audit. Then start a **fresh** diagnostic inference process with the audited export
-as its model, a new observation UUID/directory, a new readback directory, and
-`PRIME_RL_EXACT_RELOAD_ARTIFACT_KIND="hf_export"`. Use the existing
-`RequestConsistencyClient` to initialize, explicitly reload that same export with
-the final update number, and close the diagnostic engine. Retain generation 1's
-`post_update_fp32` report and join its checkpoint identity to the auditor. Initial
-loading alone is not this final reload check. Never reopen or append to the
-training sampler's closed lifetime.
+audit. Then run one command in the allocated GPU environment:
+
+```bash
+uv run python scripts/parity_diagnostics/sampler_readback.py \
+  --config fp32-inference.toml --export outputs/run/weights/step_7 \
+  --step 7 --output readbacks/run-step-7 --timeout-seconds 900
+```
+
+The command derives fresh observation, cache and readback paths from its new
+output directory. It owns a fresh native engine, explicitly reloads the export
+through the serving request-drain port, and closes the engine. It uses the native
+diagnostic supervisor for process ownership and bounded cleanup. It never reopens
+the training sampler's closed lifetime or requests rollout samples.
+
+`report.json` appears only after successful shutdown and binds the authored and
+effective configuration, native command, generation 1 `post_update_fp32` report,
+reload/closure receipts and complete observation journal inventory. Worker reports,
+`operation.json` and `supervisor.json` remain available on failure. The hub joins
+the export identity to the checkpoint auditor and observes the scheduler step
+separately. Initial loading alone is not the final reload check.
 
 This proves equality to the selected source. The checkpoint auditor separately
 proves that the source matches the saved training update. Numerical parity,

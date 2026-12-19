@@ -187,10 +187,13 @@ def supervise(
     shutdown_grace=30,
     binding=None,
     final_drain_timeout_seconds=30,
+    require_consumed_reload=True,
 ):
     report_path = Path(report_path)
     if not math.isfinite(final_drain_timeout_seconds) or final_drain_timeout_seconds <= 0:
         raise ValueError("Final drain timeout must be finite and positive")
+    if type(require_consumed_reload) is not bool:
+        raise ValueError("Consumed reload requirement must be explicit boolean")
     if signal.getitimer(signal.ITIMER_REAL)[0]:
         raise Stop("Supervisor cannot replace an existing process alarm")
     # Reserve the exact report before launching any native work.
@@ -306,6 +309,7 @@ def supervise(
                 final_drain_error = None
                 if (
                     outcome == "awaiting_independent_completion_checks"
+                    and require_consumed_reload
                     and observation_result["samples_from_observed_trainer_reload"] == 0
                 ):
                     outcome = "inconclusive_no_observed_reload"
@@ -338,6 +342,8 @@ def supervise(
             "token_metrics": inspector.metrics,
             "observation": observation_result,
             "binding": binding,
+            "native_command": list(command),
+            "require_consumed_reload": require_consumed_reload,
             "optimizer_completion_verified": False,
             "export_and_evaluation_verified": False,
             "release_eligible": False,

@@ -55,6 +55,13 @@ native exit code means unknown, including when cleanup failed before reaping.
 
 CPU regression tests (no training conftest):
 
+Ordinary RL requires consumed samples from an observed reload. The separate
+final-export readback command sets `require_consumed_reload=False`, because it
+requests no rollout samples; its inspector and final collector instead require
+the explicit generation-1 comparison and closed engine. The supervisor retains
+this choice and its actual command. This changes no ordinary numerical or
+consumption rule and does not itself qualify the diagnostic result.
+
 ```bash
 uv run python -m pytest --noconftest -q tests/unit/test_diagnostic_supervision.py
 ```
