@@ -21,13 +21,18 @@ never overwritten.
 
 The audit checks complete saved DCP chunk coverage, model and optimizer-moment
 finiteness, optimizer counters, progress and scheduler state. It compares every
-model tensor with its HF export, byte for byte after the native BF16 cast,
-including signed zero. It hashes all input files and loads one logical tensor at
-a time; allow memory for the largest tensor and its exported/cast copies.
+model tensor with its HF export, byte for byte at the configured export dtype,
+including signed zero. `trainer.model.compute_dtype` selects both native compute
+and export precision: absent or `bfloat16` checks the native BF16 cast; explicit
+`float32` checks the original FP32 bytes. The auditor never infers precision from
+the export or accepts a BF16 roundtrip as exact FP32. It hashes all input files and
+loads one logical tensor at a time; allow memory for the largest tensor and its
+exported/cast copies.
 
 Supported inputs are single-run, non-resumed AdamW checkpoints with a no-warmup
-cosine schedule, an untied HF model trained in FP32, and a stable BF16 safetensors
-export at the configured final step. Every saved model tensor must have optimizer
+cosine schedule, an untied HF model with FP32 optimization state, and a stable BF16
+or explicitly configured FP32 safetensors export at the configured final step.
+Every saved model tensor must have optimizer
 state. LoRA, frozen saved tensors, persistent buffers, renamed parameters, tied
 embeddings and other dtype conversions are rejected. Unsupported formats need an
 explicit audit implementation.

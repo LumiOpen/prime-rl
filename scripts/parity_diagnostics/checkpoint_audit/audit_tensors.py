@@ -1,7 +1,9 @@
 """Read owned native DCP tensors and compare the final HF export, one tensor at a time.
 
-Supported: Prime-RL 1d52466, untied HF models, AdamW, FP32 model/moments,
-BF16 safetensors export with unchanged parameter names. Every saved model tensor
+Supported: Prime-RL AdamW DCP layout, untied HF models, FP32 model/moments,
+BF16 or explicitly configured FP32 exports with unchanged parameter names. The
+export dtype follows trainer.model.compute_dtype (native default: bfloat16),
+never the tensor payload. Every saved model tensor
 must be an optimizer parameter. Persistent buffers and frozen saved tensors need
 a separate typed audit and are unsupported here. No conversion is invented.
 Run after independent terminal checks, with immutable checkpoint/config/export.
@@ -202,17 +204,21 @@ def tensor_summary(value):
     }
 
 
-def compare_bf16(trainer, exported):
-    need(exported.dtype == torch.bfloat16, "Unsupported HF dtype; expected actual BF16 export")
+def compare_export(trainer, exported, expected_dtype):
+    need(exported.dtype == expected_dtype, "HF dtype differs from authored compute/export dtype")
     need(trainer.shape == exported.shape, "HF tensor shape differs from DCP")
     cast_hash, different_bytes, cast_nonfinite = hashlib.sha256(), 0, 0
     for source, target in zip(tensor_blocks(trainer), tensor_blocks(exported), strict=True):
-        cast = source.to(torch.bfloat16)
+        cast = source.to(expected_dtype)
         cast_hash.update(bytes_view(cast))
         cast_nonfinite += int((~torch.isfinite(cast)).sum().item())
         different_bytes += int((cast.view(torch.uint8) != target.view(torch.uint8)).sum().item())
     return {
-        "comparison": "exact_contiguous_bytes_after_native_bfloat16_cast",
+        "comparison": (
+            "exact_contiguous_bytes_native_float32"
+            if expected_dtype == torch.float32
+            else "exact_contiguous_bytes_after_native_bfloat16_cast"
+        ),
         "equal": different_bytes == 0,
         "different_bytes": different_bytes,
         "cast_nonfinite_elements": cast_nonfinite,
@@ -230,6 +236,12 @@ def audit(checkpoint, export, config_path, emit):
         "Unsupported native implementation or LoRA conversion",
     )
     need(trainer["model"]["optimization_dtype"] == "float32", "Expected authored FP32 optimization")
+    export_dtype_name = trainer["model"].get("compute_dtype", "bfloat16")
+    need(
+        isinstance(export_dtype_name, str) and export_dtype_name in {"bfloat16", "float32"},
+        "Unsupported authored compute/export dtype",
+    )
+    export_dtype = getattr(torch, export_dtype_name)
     need(
         trainer["ckpt"]["weights"]["save_format"] == "safetensors"
         and not trainer["ckpt"]["weights"].get("save_adapter_separately", False),
@@ -299,7 +311,7 @@ def audit(checkpoint, export, config_path, emit):
                 "saved_dcp_chunks": len(keys[key].chunks),
                 "dcp": tensor_summary(value),
                 "hf": tensor_summary(exported),
-                **compare_bf16(value, exported),
+                **compare_export(value, exported, export_dtype),
             }
         row["passed"] = (
             row["equal"]
@@ -346,8 +358,10 @@ def audit(checkpoint, export, config_path, emit):
         "torch_version": torch.__version__,
         "safetensors_version": safetensors.__version__,
         "host_byteorder": sys.byteorder,
-        "native_semantics_commit": "1d524660653065775b007bae53f09e24196da7c5",
-        "scope": "Complete model/moment finiteness and same-name HF BF16-cast byte checks, with outcomes in per-tensor records; native saved counters checked separately inside this report. Public DCP selective loading compatibility observed only for this inspection runtime. No native execution authentication, terminal shutdown, forward equivalence, tokenizer semantics or numerical trainer/sampler qualification.",
+        "native_layout_base_commit": "1d524660653065775b007bae53f09e24196da7c5",
+        "export_dtype": export_dtype_name,
+        "export_policy": "trainer.model.compute_dtype; absent means bfloat16",
+        "scope": "Complete model/moment finiteness and same-name HF byte checks at the authored compute/export dtype, with outcomes in per-tensor records; native saved counters checked separately inside this report. Public DCP selective loading compatibility observed only for this inspection runtime. No native execution authentication, terminal shutdown, forward equivalence, tokenizer semantics or numerical trainer/sampler qualification.",
         "release_eligible": False,
         "descendant_reuse_allowed": False,
     }
