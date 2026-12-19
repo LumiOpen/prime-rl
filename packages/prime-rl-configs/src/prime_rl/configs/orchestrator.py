@@ -611,6 +611,14 @@ class OrchestratorConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def validate_request_drain_evaluation(self):
+        if self.model.client.weight_update_consistency == "request_drain" and self.eval is not None:
+            raise ValueError(
+                "request_drain supports token training requests; use a separate frozen endpoint for chat evaluation"
+            )
+        return self
+
+    @model_validator(mode="after")
     def auto_setup_session_headers(self):
         """Ensure X-Session-ID header is always set for sticky DP-aware routing at the inference router."""
         self.model.client.extra_headers_from_state.setdefault("X-Session-ID", "trajectory_id")

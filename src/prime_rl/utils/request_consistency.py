@@ -8,6 +8,8 @@ A poisoned service requires a fresh engine loaded from a complete checkpoint.
 import asyncio
 import copy
 import math
+import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from typing import Protocol
@@ -23,6 +25,10 @@ class ReloadConflict(ValueError):
 
 class InvalidReload(ValueError):
     """The requested operation is not a complete immutable identity."""
+
+
+class ConsistencyClosed(RuntimeError):
+    """This engine lifetime has permanently stopped accepting work."""
 
 
 @dataclass(frozen=True)
@@ -89,7 +95,7 @@ class _Operation:
 
 
 class RequestConsistency:
-    def __init__(self, port: ReloadPort, drain_timeout_s: float):
+    def __init__(self, port: ReloadPort, drain_timeout_s: float, on_close: Callable | None = None):
         if isinstance(drain_timeout_s, bool) or not math.isfinite(drain_timeout_s) or drain_timeout_s <= 0:
             raise ValueError("drain_timeout_s must be finite and positive")
         self._port = port
@@ -102,10 +108,20 @@ class RequestConsistency:
         self._active: str | None = None
         self._operations: dict[str, _Operation] = {}
         self._cleanups: set[asyncio.Task] = set()
+        self._on_close = on_close
+        self._closed = False
+        self._close_request: dict | None = None
+        self._close_task: asyncio.Task | None = None
+        self._close_result: dict | None = None
 
     def _check_healthy(self):
         if self._failure is not None:
             raise ConsistencyPoisoned(self._failure)
+
+    def _check_admission(self):
+        self._check_healthy()
+        if self._closed:
+            raise ConsistencyClosed("Request-consistent engine admission is permanently closed")
 
     def _poison(self, reason):
         if self._failure is None:
@@ -117,9 +133,9 @@ class RequestConsistency:
     async def request(self):
         async with self._condition:
             while self._active is not None:
-                self._check_healthy()
+                self._check_admission()
                 await self._condition.wait()
-            self._check_healthy()
+            self._check_admission()
             lease = RequestLease()
             self._readers += 1
         returned = False
@@ -154,7 +170,7 @@ class RequestConsistency:
                 if operation.request != request:
                     raise ReloadConflict("Reload ID already belongs to a different payload")
             else:
-                self._check_healthy()
+                self._check_admission()
                 if self._active is not None:
                     raise ReloadConflict("Another reload is still active")
                 if request.expected_generation != self._generation:
@@ -170,7 +186,7 @@ class RequestConsistency:
             raise ConsistencyPoisoned(result["error"])
         return {**copy.deepcopy(result), "current_generation": self._generation}
 
-    def status(self, reload_id: str | None = None) -> dict:
+    def status(self, reload_id: str | None = None, close_id: str | None = None) -> dict:
         operation = self._operations.get(reload_id if reload_id is not None else self._active)
         return {
             "mode": "request_drain",
@@ -179,6 +195,9 @@ class RequestConsistency:
             "active_requests": self._readers,
             "active_reload_id": self._active,
             "error": self._failure,
+            "close_operation": None
+            if self._close_request is None or self._close_request["close_id"] != close_id
+            else {"request": copy.deepcopy(self._close_request), "result": copy.deepcopy(self._close_result)},
             "operation": None
             if operation is None
             else {
@@ -186,6 +205,59 @@ class RequestConsistency:
                 "result": copy.deepcopy(operation.result),
             },
         }
+
+    async def close(self, close_id: str, expected_generation: int) -> dict:
+        uuid.UUID(close_id)
+        if type(expected_generation) is not int or expected_generation < 0:
+            raise ValueError("Expected close generation must be a nonnegative integer")
+        request = {"close_id": close_id, "expected_generation": expected_generation}
+        async with self._condition:
+            self._check_healthy()
+            if self._close_request is not None:
+                if request != self._close_request:
+                    raise ReloadConflict("This engine already has a different terminal close identity")
+            else:
+                if self._active is not None or expected_generation != self._generation:
+                    raise ReloadConflict("Close requires the acknowledged current generation with no active reload")
+                if self._on_close is None:
+                    raise ValueError("Terminal close requires a durable native closure observer")
+                self._closed = True
+                self._state = "closing"
+                self._close_request = request
+                self._close_task = asyncio.create_task(self._run_close())
+                self._condition.notify_all()
+            task = self._close_task
+        result = await asyncio.shield(task)
+        if result["status"] != "closed":
+            raise ConsistencyPoisoned(result["error"])
+        return copy.deepcopy(result)
+
+    async def _run_close(self):
+        try:
+            async with asyncio.timeout(self._drain_timeout_s):
+                async with self._condition:
+                    while self._readers:
+                        self._check_healthy()
+                        await self._condition.wait()
+                    self._check_healthy()
+                await self._port.fence()
+                receipt = self._on_close(self._close_request["close_id"], self._generation)
+                if not isinstance(receipt, str) or not receipt:
+                    raise ValueError("Native terminal observer did not retain a closure receipt")
+                async with self._condition:
+                    self._check_healthy()
+                    self._state = "closed"
+                    self._close_result = {
+                        **self._close_request,
+                        "status": "closed",
+                        "generation": self._generation,
+                        "closure_receipt": receipt,
+                    }
+        except (Exception, asyncio.CancelledError) as error:
+            async with self._condition:
+                self._poison(f"Terminal close failed: {type(error).__name__}: {error}")
+                self._close_result = {**self._close_request, "status": "failed", "error": self._failure}
+        return copy.deepcopy(self._close_result)
 
     async def _drain(self) -> bool:
         try:
@@ -211,7 +283,7 @@ class RequestConsistency:
             }
             operation.result = result
             self._active = None
-            if self._failure is None:
+            if self._failure is None and not self._closed:
                 self._state = "open"
             self._condition.notify_all()
             return result

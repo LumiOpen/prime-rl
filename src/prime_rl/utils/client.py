@@ -211,6 +211,11 @@ class StaticInferencePool:
     async def stop(self) -> None:
         await self._scorer.aclose()
 
+    async def close_policy_requests(self, timeout_s: float) -> dict:
+        if self._consistency is None:
+            raise ValueError("Terminal policy closure requires request_drain")
+        return await self._consistency.close(timeout_s)
+
 
 async def setup_inference_pool(
     client_config: ClientConfig,

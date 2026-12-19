@@ -93,6 +93,24 @@ before model work. In `request_drain`, use `/consistent/status` and the native
 token endpoint for smoke checks; the chat-completion check below applies to the
 asynchronous mode. A startup failure is not permission to remove the route guard.
 
+At the final authored batch, `request_drain` stops scheduling, finishes admitted
+rollouts, joins the current weight update and permanently closes policy admission.
+The existing `inference.request_drain_timeout_s` also bounds this terminal phase.
+A timeout, poisoned request or incomplete tail fails the attempt; keep its full
+journals and checkpoints. Full RL verification requires the native closure and
+orchestrator acknowledgement. It does not prove optimizer completion or qualify
+the final exported model. Do not issue a final reload or trim journals to make
+shutdown pass. Asynchronous runs keep their existing shutdown behavior.
+Strict runs require a positive authored `max_steps`. The standalone orchestrator
+defaults its drain budget to 300 seconds during setup; combined RL config derives
+it from inference. A standalone client and server each enforce their own budget,
+so configure them consistently. After acknowledged closure, ordinary component
+cleanup has its own bounded timeout and still fails the process if it expires.
+Verify retained attempts using their pinned source version. The sampler-only
+`verify_consistency_chain` checks a non-terminal prefix; it cannot certify shutdown.
+Never append closure records to historical evidence. Off-policy cancellation during
+the terminal tail fails the attempt and must remain visible in its results.
+
 OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly.
 
 ```bash

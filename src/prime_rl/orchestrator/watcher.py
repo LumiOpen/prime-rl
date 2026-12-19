@@ -45,6 +45,7 @@ class WeightWatcher:
         self.task: asyncio.Task | None = None
         self.update_lock = asyncio.Lock()
         self.stopped = asyncio.Event()
+        self._strict_stopping = asyncio.Event()
 
     async def start(self) -> None:
         self.task = asyncio.current_task()
@@ -55,7 +56,34 @@ class WeightWatcher:
                     await self.apply_policy_update(next_step)
                 await asyncio.sleep(self.poll_interval)
         except asyncio.CancelledError:
+            if self.config.model.client.weight_update_consistency == "request_drain":
+                raise
             return
+
+    def request_drain(self) -> None:
+        self._strict_stopping.set()
+        self.stopped.set()
+
+    async def finish_drain(self) -> None:
+        self.request_drain()
+        if self.task is not None:
+            await asyncio.shield(self.task)
+            self.task = None
+
+    async def _wait_for_stable_or_stop(self, path) -> bool:
+        stable = asyncio.create_task(wait_for_path(path))
+        stopping = asyncio.create_task(self._strict_stopping.wait())
+        try:
+            await asyncio.wait({stable, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if self._strict_stopping.is_set():
+                return False
+            await stable
+            return True
+        finally:
+            for task in (stable, stopping):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stable, stopping, return_exceptions=True)
 
     async def stop(self) -> None:
         self.stopped.set()
@@ -86,12 +114,18 @@ class WeightWatcher:
                     "Training is progressing normally."
                 )
                 t0 = time.perf_counter()
-                await wait_for_path(stable_marker)
+                if self.config.model.client.weight_update_consistency == "request_drain":
+                    if not await self._wait_for_stable_or_stop(stable_marker):
+                        return
+                else:
+                    await wait_for_path(stable_marker)
                 self.last_wait_for_ckpt_time = time.perf_counter() - t0
                 get_logger().info(
                     f"Orchestrator resumed: checkpoint {next_step} ready (after {format_time(self.last_wait_for_ckpt_time)})"
                 )
 
+            if self._strict_stopping.is_set():
+                return
             # Drain off-policy rollouts BEFORE pausing the inference engines.
             # Aborting a rollout triggers vLLM's KV-connector cleanup (NIXL's
             # ``_reqs_not_processed``), which is only propagated to the workers
@@ -110,6 +144,8 @@ class WeightWatcher:
                         f"Observer {type(observer).__name__}.on_version_pending({next_step}) raised: {exc!r}"
                     )
 
+            if self._strict_stopping.is_set():
+                return
             get_logger().debug(f"Updating weights to step {next_step}")
             t1 = time.perf_counter()
             await self.inference.update_weights(weights_path, lora_name=self.lora_name, step=next_step)

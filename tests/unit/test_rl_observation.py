@@ -556,6 +556,17 @@ def test_previous_run_cannot_verify_as_new_or_unspecified_run(observed, monkeypa
         "orphan_completion",
         "failed_load",
         "orphan_start",
+        "missing_closure",
+        "duplicate_closure",
+        "wrong_close_generation",
+        "wrong_close_predecessor",
+        "late_request",
+        "missing_close_ack",
+        "duplicate_close_ack",
+        "wrong_ack_receipt",
+        "wrong_ack_id",
+        "self_ack",
+        "wrong_close_pid",
     ],
 )
 def test_strict_observer_requires_closed_acknowledged_engine_chain(observed, tmp_path, monkeypatch, defect):
@@ -638,6 +649,37 @@ def test_strict_observer_requires_closed_acknowledged_engine_chain(observed, tmp
         obs.emit("worker_load_failed", rank=0, nonce="failed", error="partial_load")
     if defect == "orphan_start":
         obs.emit("worker_load_started", rank=0, nonce="incomplete", previous=loaded, checkpoint=loaded["checkpoint"])
+    if defect != "missing_closure":
+        for _ in range(2 if defect == "duplicate_closure" else 1):
+            close_id = str(uuid.uuid4())
+            pid = obs.os.getpid()
+            with monkeypatch.context() as closure_process:
+                if defect == "wrong_close_pid":
+                    closure_process.setattr(obs.os, "getpid", lambda: pid + 2)
+                closure_receipt = obs.emit(
+                    "request_consistency_closed",
+                    _durable=True,
+                    engine_id=engine,
+                    close_id=close_id,
+                    generation=2 if defect == "wrong_close_generation" else 1,
+                    previous_reload_receipt="unknown" if defect == "wrong_close_predecessor" else reload_receipt,
+                    weight_update_consistency="request_drain",
+                )
+            if defect != "missing_close_ack":
+                with monkeypatch.context() as orchestrator_process:
+                    if defect != "self_ack":
+                        orchestrator_process.setattr(obs.os, "getpid", lambda: pid + 1)
+                    for _ in range(2 if defect == "duplicate_close_ack" else 1):
+                        obs.emit(
+                            "request_consistency_close_acknowledged",
+                            _durable=True,
+                            engine_id=engine,
+                            close_id=str(uuid.uuid4()) if defect == "wrong_ack_id" else close_id,
+                            generation=1,
+                            closure_receipt="wrong" if defect == "wrong_ack_receipt" else closure_receipt,
+                        )
+    if defect == "late_request":
+        record_request(worker, sample(), consistency=consistency)
     if defect is None:
         result = obs.verify(observed)
         assert result["samples_from_observed_trainer_reload"] == 1

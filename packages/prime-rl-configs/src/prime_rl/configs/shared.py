@@ -123,6 +123,9 @@ class ClientConfig(BaseConfig):
     weight_update_consistency: Literal["async", "request_drain"] | None = None
     """Derived from inference.weight_update_consistency by RLConfig. Set explicitly for a separately launched request-consistent server."""
 
+    request_drain_timeout_s: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Terminal lifecycle budget, derived from managed inference; defaults to 300 seconds for a standalone strict client."""
+
     wait_for_ready_timeout: int = 1800
     """Seconds to wait at startup for the inference pool to become ready. Applies to both the static health check and elastic DNS-based discovery."""
 
@@ -164,6 +167,8 @@ class ClientConfig(BaseConfig):
     def validate_request_consistency(self) -> None:
         if self.weight_update_consistency != "request_drain":
             return
+        if self.request_drain_timeout_s is None:
+            self.request_drain_timeout_s = 300.0
         if (
             self.is_elastic
             or self.router_url

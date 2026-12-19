@@ -777,6 +777,13 @@ class RLConfig(BaseConfig):
             if client.weight_update_consistency is not None and client.weight_update_consistency != mode:
                 raise ValueError("orchestrator client and inference weight_update_consistency differ")
             client.weight_update_consistency = mode
+            if mode == "request_drain":
+                if (
+                    client.request_drain_timeout_s is not None
+                    and client.request_drain_timeout_s != self.inference.request_drain_timeout_s
+                ):
+                    raise ValueError("orchestrator client and inference request_drain_timeout_s differ")
+                client.request_drain_timeout_s = self.inference.request_drain_timeout_s
             self.inference.validate_request_consistency()
         if client.weight_update_consistency == "request_drain":
             client.validate_request_consistency()

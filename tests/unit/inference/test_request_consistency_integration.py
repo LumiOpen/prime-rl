@@ -108,6 +108,7 @@ def test_combined_config_derives_one_mode_and_rejects_disagreement():
     source = {"trainer": {}, "orchestrator": {}, "inference": {"weight_update_consistency": "request_drain"}}
     config = RLConfig.model_validate(source)
     assert config.orchestrator.model.client.weight_update_consistency == "request_drain"
+    assert config.orchestrator.model.client.request_drain_timeout_s == config.inference.request_drain_timeout_s
     assert config.weight_broadcast.type == config.inference.weight_broadcast.type == "filesystem"
     assert config.trainer.weight_broadcast.type == config.orchestrator.weight_broadcast.type == "filesystem"
     source["orchestrator"] = {"model": {"client": {"weight_update_consistency": "async"}}}
@@ -115,6 +116,32 @@ def test_combined_config_derives_one_mode_and_rejects_disagreement():
         RLConfig.model_validate(source)
     source["orchestrator"] = {"eval": {"env": [{"id": "reverse-text"}]}}
     with pytest.raises(ValueError, match="separate frozen"):
+        RLConfig.model_validate(source)
+    source["orchestrator"] = {"model": {"client": {"request_drain_timeout_s": 1}}}
+    with pytest.raises(ValueError, match="request_drain_timeout_s differ"):
+        RLConfig.model_validate(source)
+
+
+def test_standalone_strict_orchestrator_rejects_chat_evaluation():
+    from prime_rl.configs.orchestrator import OrchestratorConfig
+
+    evaluation = {"env": [{"id": "reverse-text"}]}
+    assert OrchestratorConfig(eval=evaluation).eval is not None
+    with pytest.raises(ValueError, match="separate frozen endpoint"):
+        OrchestratorConfig(model={"client": {"weight_update_consistency": "request_drain"}}, eval=evaluation)
+
+
+def test_managed_drain_budget_preserves_unset_versus_explicit_client_timeout():
+    from prime_rl.configs.rl import RLConfig
+
+    source = {
+        "trainer": {},
+        "orchestrator": {"model": {"client": {"weight_update_consistency": "request_drain"}}},
+        "inference": {"weight_update_consistency": "request_drain", "request_drain_timeout_s": 600},
+    }
+    assert RLConfig.model_validate(source).orchestrator.model.client.request_drain_timeout_s == 600
+    source["orchestrator"]["model"]["client"]["request_drain_timeout_s"] = 300
+    with pytest.raises(ValueError, match="request_drain_timeout_s differ"):
         RLConfig.model_validate(source)
 
 

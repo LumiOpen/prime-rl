@@ -42,7 +42,7 @@ def digest(value):
     ).hexdigest()
 
 
-def emit(event, **payload):
+def emit(event, *, _durable=False, **payload):
     """One exclusively created journal per process/directory, serialized across threads."""
     global _writer
     root = Path(os.environ[ENV]).resolve()
@@ -69,8 +69,19 @@ def emit(event, **payload):
             "payload": payload,
         }
         row["receipt"] = digest(row)
-        _writer[1].write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
-        _writer[1].flush()
+        try:
+            _writer[1].write(json.dumps(row, sort_keys=True, allow_nan=False) + "\n")
+            _writer[1].flush()
+            if _durable:
+                os.fsync(_writer[1].fileno())
+                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        except BaseException:
+            _writer[1].close()
+            raise
         _writer[2] += 1
         _writer[3] = row["receipt"]
         return row["receipt"]
@@ -571,6 +582,60 @@ def verify_consistency_chain(rows):
     }
 
 
+def verify_terminal_consistency(rows, consistency=None):
+    """Require a durable native API terminal receipt; optimizer completion is separate."""
+    consistency = verify_consistency_chain(rows) if consistency is None else consistency
+    closed = [row for row in rows if row["event"] == "request_consistency_closed"]
+    if len(closed) != 1:
+        raise ValueError("request_drain requires exactly one terminal closure receipt")
+    row = closed[0]
+    payload = row["payload"]
+    uuid.UUID(payload["close_id"])
+    initial = next(r for r in rows if r["receipt"] == consistency["initial_receipt"])
+    previous = consistency["reload_receipts"][-1] if consistency["reload_receipts"] else initial["receipt"]
+    generation = consistency["generations"][-1]
+    if (
+        payload.get("weight_update_consistency") != "request_drain"
+        or payload.get("engine_id") != consistency["engine_id"]
+        or type(payload.get("generation")) is not int
+        or payload["generation"] != generation
+        or payload.get("previous_reload_receipt") != previous
+        or (row["host"], row["pid"]) != (initial["host"], initial["pid"])
+    ):
+        raise ValueError("Terminal closure does not bind the acknowledged engine generation")
+    for candidate in rows:
+        if candidate["event"] in {
+            "request_consistency_initialized",
+            "request_consistent_reload_completed",
+            "request_started",
+            "request_completed",
+        }:
+            if (candidate["host"], candidate["pid"]) != (row["host"], row["pid"]) or candidate["sequence"] >= row[
+                "sequence"
+            ]:
+                raise ValueError("Sampler evidence is outside the terminal API closure interval")
+    acknowledgements = [r for r in rows if r["event"] == "request_consistency_close_acknowledged"]
+    expected_ack = {
+        "engine_id": payload["engine_id"],
+        "close_id": payload["close_id"],
+        "generation": generation,
+        "closure_receipt": row["receipt"],
+    }
+    if (
+        len(acknowledgements) != 1
+        or acknowledgements[0]["payload"] != expected_ack
+        or (acknowledgements[0]["host"], acknowledgements[0]["pid"]) == (row["host"], row["pid"])
+    ):
+        raise ValueError("Terminal API closure lacks its exact native orchestrator acknowledgement")
+    return {
+        **consistency,
+        "terminal_closure_receipt": row["receipt"],
+        "close_id": payload["close_id"],
+        "terminal_acknowledgement_receipt": acknowledgements[0]["receipt"],
+        "scope": "API request/reload journal closed through the bound terminal receipt; worker evidence checked by receipt joins; optimizer completion remains separate",
+    }
+
+
 def verify(directory, observation_id=None):
     """Join an observed single-run prefix; this does not establish run completion."""
     from collections import Counter, defaultdict
@@ -599,6 +664,7 @@ def verify(directory, observation_id=None):
         if len(engines) > 1 or not all(isinstance(value, str) and value for value in engines):
             raise ValueError("Observation journals mix request consistency engine lifetimes")
         consistency_summary = verify_consistency_chain(rows)
+        consistency_summary = verify_terminal_consistency(rows, consistency_summary)
     for row in rows:
         event, payload = row["event"], row["payload"]
         if event == "request_started":

@@ -166,6 +166,10 @@ class Orchestrator:
         # True after the final train step ships — pipeline winds down without
         # scheduling new train rollouts
         self.draining = False
+        self.request_drain = config.model.client.weight_update_consistency == "request_drain"
+        self.terminal_timeout: asyncio.Timeout | None = None
+        self.terminal_deadline: float | None = None
+        self.terminal_closed = False
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
         self.last_batch_at = None
@@ -196,6 +200,13 @@ class Orchestrator:
         """Install envs, load models/pools, resume from checkpoint, and
         construct the pipeline components."""
         config = self.config
+        if self.request_drain:
+            from prime_rl.utils.rl_observation import require_request_consistency_observation
+
+            config.model.client.validate_request_consistency()
+            if config.max_steps is None or config.max_steps < 1:
+                raise ValueError("request_drain requires a positive authored max_steps")
+            require_request_consistency_observation()
         set_default_executor()
 
         # Persist the resolved config alongside the run
@@ -450,8 +461,37 @@ class Orchestrator:
         # logs a forced-cleanup warning instead of a clean-exit success.
         clean_exit = False
         try:
-            await self.main_loop()
+            if self.request_drain:
+                async with asyncio.timeout(None) as timeout:
+                    self.terminal_timeout = timeout
+                    await self.main_loop()
+                    if self.terminal_deadline is None:
+                        raise RuntimeError("Strict orchestrator stopped without reaching its authored final batch")
+                    await self.watcher.finish_drain()
+                    if self.dispatcher.drain_failure is not None:
+                        raise RuntimeError(self.dispatcher.drain_failure)
+                    remaining = self.terminal_deadline - asyncio.get_running_loop().time()
+                    closure = await self.policy_inference.close_policy_requests(remaining)
+                    from prime_rl.utils.rl_observation import audit, emit
+
+                    receipt = audit(
+                        lambda: emit(
+                            "request_consistency_close_acknowledged",
+                            _durable=True,
+                            **{key: closure[key] for key in ("engine_id", "close_id", "generation", "closure_receipt")},
+                        )
+                    )
+                    if not isinstance(receipt, str):
+                        raise RuntimeError("Request-consistent closure lacks its durable orchestrator acknowledgement")
+                    self.terminal_closed = True
+                    get_logger().info(f"Request-consistent policy admission closed: {closure}")
+            else:
+                await self.main_loop()
             clean_exit = True
+        except BaseException:
+            if self.request_drain:
+                get_logger().exception("Request-consistent orchestrator failed")
+            raise
         finally:
             elapsed = format_time(time.perf_counter() - start_time)
             if clean_exit:
@@ -482,7 +522,20 @@ class Orchestrator:
         to the train / eval sink. Both sinks return a finalized batch (or
         ``None``) from ``add()``; we just dispatch on the result."""
         while not self.stopped.is_set():
-            if self.draining and self.dispatcher.is_idle:
+            if self.request_drain and self.draining:
+                if self.dispatcher.drain_failure is not None:
+                    raise RuntimeError(self.dispatcher.drain_failure)
+                if (
+                    self.dispatcher.task is not None
+                    and self.dispatcher.task.done()
+                    and not self.dispatcher.producer_done.is_set()
+                ):
+                    await self.dispatcher.task
+                    raise RuntimeError("Dispatcher exited without terminal producer acknowledgement")
+                drained = self.dispatcher.producer_done.is_set() and self.dispatcher.out_q.empty()
+            else:
+                drained = self.draining and self.dispatcher.is_idle
+            if drained:
                 get_logger().info("Pipeline drained, exiting main loop")
                 self.stopped.set()
                 break
@@ -544,6 +597,8 @@ class Orchestrator:
         self.last_batch_at = now
 
         if config.max_steps is not None and step > config.max_steps:
+            if self.request_drain:
+                raise RuntimeError("Strict scheduling passed the authored final shipment")
             self.draining = True
             self.dispatcher.disable_train_scheduling()
             n_cancelled = await self.dispatcher.cancel_inflight_train_rollouts()
@@ -583,6 +638,15 @@ class Orchestrator:
         await asyncio.to_thread(save_rollouts, records, get_trace_path(config.output_dir, step, "train", "effective"))
 
         await self.sender.send(TrainingBatch(examples=batch.samples, step=step))
+        if self.request_drain and step == config.max_steps:
+            self.draining = True
+            self.dispatcher.request_drain()
+            self.watcher.request_drain()
+            self.terminal_deadline = asyncio.get_running_loop().time() + config.model.client.request_drain_timeout_s
+            self.terminal_timeout.reschedule(self.terminal_deadline)
+            get_logger().info(
+                "Final authored batch shipped; completing admitted rollouts before closing policy admission"
+            )
         self.progress.step += 1
         self.update_dispatch_gate()
         # Checkpoint the step we just shipped (resume point: continue at step + 1).
@@ -929,13 +993,16 @@ class Orchestrator:
                 self.usage_reporter.close()
 
         task = asyncio.create_task(teardown())
-        _, pending = await asyncio.wait({task}, timeout=SHUTDOWN_TIMEOUT_S)
+        timeout = SHUTDOWN_TIMEOUT_S
+        if self.request_drain and not self.terminal_closed and self.terminal_deadline is not None:
+            timeout = max(0.0, self.terminal_deadline - asyncio.get_running_loop().time())
+        _, pending = await asyncio.wait({task}, timeout=timeout)
         if pending:
             get_logger().warning(
-                f"Orchestrator shutdown did not complete within {SHUTDOWN_TIMEOUT_S}s; "
+                f"Orchestrator shutdown did not complete within {timeout}s; "
                 "forcing process exit. Training artifacts are already persisted."
             )
-            os._exit(0)
+            os._exit(1 if self.request_drain else 0)
         await task
 
 

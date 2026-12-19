@@ -469,8 +469,10 @@ def test_actual_core_mutants_fail_the_same_engine_evidence_oracle(monkeypatch, m
     elif mutation == "ignore_reset_failure":
         before, after = "if await self._port.reset_cache() is not True:", "if await self._port.reset_cache() is None:"
     else:
-        before = "except (Exception, asyncio.CancelledError) as error:\n"
-        after = before + "            await self._port.resume()\n"
+        before = 'except (Exception, asyncio.CancelledError) as error:\n            async with self._condition:\n                self._poison(f"Reload failed'
+        after = before.replace(
+            "            async with", "            await self._port.resume()\n            async with"
+        )
     assert source.count(before) == 1
     variant = types.ModuleType("request_consistency_mutant")
     monkeypatch.setitem(sys.modules, variant.__name__, variant)

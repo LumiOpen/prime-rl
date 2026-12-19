@@ -26,6 +26,7 @@ class RequestConsistencyClient:
         self.engine_id = None
         self.generation = None
         self.last_reload = None
+        self.last_close = None
 
     async def initialize(self):
         response = await self.client.get("/consistent/status", timeout=30.0)
@@ -112,3 +113,59 @@ class RequestConsistencyClient:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Unresolved {identity}; inspect /consistent/status?reload_id={request.reload_id}")
             await asyncio.sleep(0.2)
+
+    async def close(self, timeout_s):
+        """Seal this policy endpoint; reconcile response loss without replaying POST."""
+        if self.engine_id is None:
+            raise RuntimeError("Request-consistent server readiness was not checked")
+        if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("Terminal close needs a positive remaining deadline")
+        if self.last_close is not None:
+            raise RuntimeError("Close already attempted; reconcile its retained identity instead of submitting again")
+        payload = {"engine_id": self.engine_id, "close_id": str(uuid.uuid4()), "expected_generation": self.generation}
+        self.last_close = dict(payload)
+        deadline = time.monotonic() + timeout_s
+        async with asyncio.timeout(timeout_s):
+            try:
+                response = await self.client.post("/consistent/close", json=payload, timeout=min(30.0, timeout_s))
+                response.raise_for_status()
+                result = response.json()
+            except httpx.TransportError:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Unresolved terminal close: {payload}")
+                    try:
+                        response = await self.client.get(
+                            "/consistent/status", params={"close_id": payload["close_id"]}, timeout=min(30.0, remaining)
+                        )
+                    except httpx.TransportError:
+                        await asyncio.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                        continue
+                    response.raise_for_status()
+                    state = response.json()
+                    if state.get("engine_id") != self.engine_id or state.get("mode") != "request_drain":
+                        raise RuntimeError("Terminal reconciliation reached a different engine")
+                    if state.get("state") == "poisoned" or state.get("error"):
+                        raise RuntimeError(f"Terminal close failed: {state}")
+                    operation = state.get("close_operation")
+                    if operation is not None:
+                        if operation.get("request") != {
+                            key: value for key, value in payload.items() if key != "engine_id"
+                        }:
+                            raise RuntimeError("Terminal close result belongs to another identity")
+                        if operation.get("result") is not None:
+                            result = {**operation["result"], "engine_id": state["engine_id"], "mode": state["mode"]}
+                            break
+                    await asyncio.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        if (
+            result.get("mode") != "request_drain"
+            or any(result.get(key) != value for key, value in payload.items())
+            or result.get("status") != "closed"
+            or result.get("generation") != self.generation
+            or not isinstance(result.get("closure_receipt"), str)
+            or len(result["closure_receipt"]) != 64
+            or any(c not in "0123456789abcdef" for c in result["closure_receipt"])
+        ):
+            raise RuntimeError(f"Terminal close did not bind the acknowledged policy lifetime: {result}")
+        return result

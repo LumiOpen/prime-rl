@@ -190,6 +190,20 @@ class VllmReloadPort:
         await self.engine.pause_generation(mode="wait", clear_cache=False)
         self._require_empty_frontend()
 
+    def record_close(self, close_id, generation):
+        require_request_consistency_observation()
+        return audit(
+            lambda: emit(
+                "request_consistency_closed",
+                _durable=True,
+                weight_update_consistency="request_drain",
+                engine_id=self.owner,
+                close_id=close_id,
+                generation=generation,
+                previous_reload_receipt=self.previous_reload_receipt,
+            )
+        )
+
     async def load(self, request):
         states = await self.engine.collective_rpc(
             "request_consistent_update_weights", args=(asdict(request), self.owner)
@@ -245,6 +259,7 @@ class RequestConsistencyRoutes:
         ("GET", "/consistent/status"),
         ("POST", "/inference/v1/generate"),
         ("POST", "/consistent/reload"),
+        ("POST", "/consistent/close"),
     }
 
     def __init__(self, app):

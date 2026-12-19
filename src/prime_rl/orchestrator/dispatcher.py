@@ -183,6 +183,9 @@ class RolloutDispatcher:
 
         self.stopped = asyncio.Event()
         self.task: asyncio.Task | None = None
+        self.drain_requested = False
+        self.producer_done = asyncio.Event()
+        self.drain_failure: str | None = None
 
     def _train_pool_for(self, env_name: str) -> tuple[InferencePool, str, bool]:
         """``(pool, model_name, is_live)`` for *train* rollouts of this env —
@@ -236,6 +239,10 @@ class RolloutDispatcher:
         triggered eval drain naturally."""
         self.train_scheduling_disabled = True
 
+    def request_drain(self) -> None:
+        self.disable_train_scheduling()
+        self.drain_requested = True
+
     @property
     def max_off_policy_level(self) -> int:
         steps = [m.off_policy_steps for m in self.inflight.values() if m.kind == "train"]
@@ -254,6 +261,9 @@ class RolloutDispatcher:
         try:
             while not self.stopped.is_set():
                 await self.fill_inflight()
+                if self.drain_requested and not self.inflight and not self.eval_has_work:
+                    self.producer_done.set()
+                    return
                 if not self.inflight:
                     # No work — sleep briefly. Eval triggers from the
                     # orchestrator wake the next iteration via a mode flip
@@ -271,6 +281,8 @@ class RolloutDispatcher:
                 for task in done:
                     await self.handle_completed_rollout(task)
         except asyncio.CancelledError:
+            if self.drain_requested:
+                self.drain_failure = "Dispatcher cancelled before terminal producer acknowledgement"
             return
 
     async def stop(self) -> None:
@@ -481,6 +493,9 @@ class RolloutDispatcher:
         else:
             client = group.pinned_client
 
+        if self.drain_requested and group.kind == "train":
+            return False
+
         env_collection = self.train_envs if group.kind == "train" else self.eval_envs
         if env_collection is None:
             return False
@@ -497,6 +512,10 @@ class RolloutDispatcher:
             permits = group.rollouts_to_schedule
             group.rollouts_to_schedule = 0
             await self.acquire(permits)
+            if self.drain_requested and group.kind == "train":
+                self.release(permits)
+                group.rollouts_to_schedule += permits
+                return False
             task: asyncio.Task = asyncio.create_task(
                 env.run_group(
                     client=client,
@@ -510,6 +529,10 @@ class RolloutDispatcher:
             permits = 1
             group.rollouts_to_schedule -= 1
             await self.acquire(permits)
+            if self.drain_requested and group.kind == "train":
+                self.release(permits)
+                group.rollouts_to_schedule += permits
+                return False
             task = asyncio.create_task(
                 env.run_rollout(
                     client=client,
@@ -559,8 +582,12 @@ class RolloutDispatcher:
             result = task.result()
             rollouts: list[Rollout] = result if isinstance(result, list) else [result]
         except asyncio.CancelledError:
+            if self.drain_requested:
+                self.drain_failure = "Admitted rollout cancelled during terminal drain"
             return
         except Exception as exc:
+            if self.drain_requested:
+                self.drain_failure = f"Admitted rollout failed during terminal drain: {type(exc).__name__}: {exc}"
             get_logger().warning(f"Rollout task failed in group {meta.group_id} ({meta.env_name}): {exc!r}")
             task_idx = group.task_idx if group is not None else -1
             rollouts = [
@@ -688,6 +715,8 @@ class RolloutDispatcher:
                 )
 
         if tasks_to_cancel:
+            if self.drain_requested:
+                self.drain_failure = "Off-policy cancellation raced terminal drain"
             await safe_cancel_all(tasks_to_cancel)
         return cancelled
 

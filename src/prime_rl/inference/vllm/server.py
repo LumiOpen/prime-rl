@@ -59,16 +59,43 @@ router = APIRouter()
 
 
 @router.get("/consistent/status")
-async def consistency_status(request: Request, reload_id: str | None = None):
+async def consistency_status(request: Request, reload_id: str | None = None, close_id: str | None = None):
     gate = getattr(request.app.state, "request_consistency", None)
     if gate is None:
         return {"mode": "async"}
-    return {**gate.status(reload_id), "engine_id": request.app.state.consistency_engine_id}
+    return {**gate.status(reload_id, close_id), "engine_id": request.app.state.consistency_engine_id}
+
+
+@router.post("/consistent/close")
+async def consistent_close(request: Request):
+    from prime_rl.utils.request_consistency import ConsistencyPoisoned, ReloadConflict
+
+    gate = getattr(request.app.state, "request_consistency", None)
+    if gate is None:
+        raise HTTPException(409, "Server is not configured for request_drain")
+    data = await request.json()
+    if not isinstance(data, dict) or data.pop("engine_id", None) != request.app.state.consistency_engine_id:
+        raise HTTPException(409, "Close targets a different engine lifetime")
+    try:
+        result = await gate.close(**data)
+        return {**result, "mode": "request_drain", "engine_id": request.app.state.consistency_engine_id}
+    except ReloadConflict as error:
+        raise HTTPException(409, str(error)) from error
+    except (TypeError, ValueError, AttributeError) as error:
+        raise HTTPException(422, str(error)) from error
+    except ConsistencyPoisoned as error:
+        raise HTTPException(503, str(error)) from error
 
 
 @router.post("/consistent/reload")
 async def consistent_reload(request: Request):
-    from prime_rl.utils.request_consistency import ConsistencyPoisoned, InvalidReload, ReloadConflict, ReloadRequest
+    from prime_rl.utils.request_consistency import (
+        ConsistencyClosed,
+        ConsistencyPoisoned,
+        InvalidReload,
+        ReloadConflict,
+        ReloadRequest,
+    )
 
     gate = getattr(request.app.state, "request_consistency", None)
     if gate is None:
@@ -86,7 +113,7 @@ async def consistent_reload(request: Request):
         }
     except (InvalidReload, TypeError) as error:
         raise HTTPException(422, str(error)) from error
-    except ReloadConflict as error:
+    except (ReloadConflict, ConsistencyClosed) as error:
         raise HTTPException(409, str(error)) from error
     except ConsistencyPoisoned as error:
         raise HTTPException(503, str(error)) from error
@@ -230,7 +257,7 @@ async def custom_init_app_state(
         state.consistency_engine_id = str(uuid.uuid4())
         port = VllmReloadPort(engine_client, state.consistency_engine_id)
         await port.initialize()
-        state.request_consistency = RequestConsistency(port, args.request_drain_timeout_s)
+        state.request_consistency = RequestConsistency(port, args.request_drain_timeout_s, on_close=port.record_close)
         logger.info("Request-consistent inference engine initialized: %s", state.consistency_engine_id)
 
     # Swap in our ServingTokens subclass for /inference/v1/generate so the
