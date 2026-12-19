@@ -3,6 +3,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
+import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
@@ -25,10 +26,15 @@ class FileSystemWeightBroadcast(WeightBroadcast):
     """Broadcast weights into the inference engine via shared filesystem."""
 
     def __init__(
-        self, output_dir: Path, config: FileSystemWeightBroadcastConfig, lora_config: LoRAConfig | None = None
+        self,
+        output_dir: Path,
+        config: FileSystemWeightBroadcastConfig,
+        lora_config: LoRAConfig | None = None,
+        dtype: torch.dtype = torch.bfloat16,
     ):
         super().__init__(output_dir, lora_config)
         self.save_format: Literal["safetensors", "torch"] = config.save_format
+        self.dtype = dtype
         self.save_sharded = config.save_sharded if lora_config is None else False
         self.world = get_world()
         self.multi_run_manager = get_multi_run_manager()
@@ -43,7 +49,7 @@ class FileSystemWeightBroadcast(WeightBroadcast):
         adapter_only = self.lora_config is not None
 
         if not adapter_only:
-            state_dict = gather_weights_on_master(model, is_master=self.world.is_master)
+            state_dict = gather_weights_on_master(model, is_master=self.world.is_master, dtype=self.dtype)
             if isinstance(model, PreTrainedModelPrimeRL) and model.is_prime_state_dict(state_dict):
                 model.convert_to_hf(state_dict)
             else:

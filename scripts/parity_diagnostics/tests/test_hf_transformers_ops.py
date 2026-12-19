@@ -60,6 +60,30 @@ def test_actual_hf_module_inventory():
     validate_transformers_qwen3(configuration())
 
 
+def test_explicit_fp32_preserves_actual_hf_modules(monkeypatch):
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+    c = configuration()
+    c.model_config.dtype = torch.float32
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        validate_transformers_qwen3(c)
+        inspect_hf_qwen3_modules(model().float(), 2)
+        c.additional_config["fp32_lm_head"] = True
+        with pytest.raises(ValueError, match="native FP32 head"):
+            validate_transformers_qwen3(c)
+        c.additional_config.clear()
+        monkeypatch.setenv("TRITON_F32_DEFAULT", "tf32")
+        with pytest.raises(ValueError, match="TRITON_F32_DEFAULT"):
+            validate_transformers_qwen3(c)
+        monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+        torch.set_float32_matmul_precision("high")
+        with pytest.raises(ValueError, match="highest"):
+            validate_transformers_qwen3(c)
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
 @pytest.mark.parametrize("mutation", ["norm", "mlp", "missing_layer"])
 def test_replaced_operations_reject(mutation):
     actual = model()
@@ -99,7 +123,7 @@ def test_unsupported_configuration_rejects(mutation):
     elif mutation == "architecture":
         c.model_config.hf_config.architectures = ["OtherModel"]
     elif mutation == "dtype":
-        c.model_config.dtype = torch.float32
+        c.model_config.dtype = torch.float16
     elif mutation == "eager":
         c.model_config.enforce_eager = False
     elif mutation == "compile":

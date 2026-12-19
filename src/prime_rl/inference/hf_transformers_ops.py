@@ -20,8 +20,19 @@ def validate_transformers_qwen3(config):
         raise ValueError("Preserving HF operations requires the Transformers backend and dense Qwen3")
     if model.hf_config.architectures != ["Qwen3ForCausalLM"]:
         raise ValueError("Preserving HF operations supports only Qwen3ForCausalLM")
-    if model.dtype != torch.bfloat16 or not model.enforce_eager or config.compilation_config.mode != 0:
-        raise ValueError("Preserving HF operations requires eager BF16 with compilation mode NONE")
+    if (
+        model.dtype not in (torch.bfloat16, torch.float32)
+        or not model.enforce_eager
+        or config.compilation_config.mode != 0
+    ):
+        raise ValueError("Preserving HF operations requires eager BF16/FP32 with compilation mode NONE")
+    if model.dtype == torch.float32:
+        if torch.get_float32_matmul_precision() != "highest" or os.environ.get("TRITON_F32_DEFAULT") != "ieee":
+            raise ValueError(
+                "FP32 preserved HF operations require highest PyTorch matmul precision and TRITON_F32_DEFAULT=ieee"
+            )
+        if (config.additional_config or {}).get("fp32_lm_head", False):
+            raise ValueError("FP32 models use the native FP32 head; set enable_fp32_lm_head=false")
     if config.load_config.load_format not in ("auto", "safetensors", "pt", "dummy"):
         raise ValueError("Preserving HF operations requires a standard or dummy model loader")
     if model.quantization is not None or config.quant_config is not None:

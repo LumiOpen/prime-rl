@@ -331,8 +331,10 @@ class WeightCheckpointManager:
         keep_last: int | None = None,
         keep_interval: int | None = None,
         resume_step: int | None = None,
+        dtype: torch.dtype = torch.bfloat16,
     ):
         self.weights_dir = get_weights_dir(output_dir)
+        self.dtype = dtype
         self.config = config
         self.lora_config = lora_config
         self.logger = get_logger()
@@ -395,7 +397,14 @@ class WeightCheckpointManager:
                 save_state_dict(state_dict, path, self.config.save_format, self.config.save_sharded)
 
                 # Save model config, generation arguments and tokenizer
-                model.config.save_pretrained(path)
+                if self.dtype == torch.float32:
+                    from copy import deepcopy
+
+                    export_config = deepcopy(model.config)
+                    export_config.dtype = self.dtype
+                    export_config.save_pretrained(path)
+                else:
+                    model.config.save_pretrained(path)
                 if model.generation_config:
                     # training sets use_cache=False which can conflict with
                     # cache_implementation — save with use_cache=True without
@@ -446,7 +455,7 @@ class WeightCheckpointManager:
         # Gather all weights on master rank
         self.logger.debug("Gathering weights on master rank for weight checkpoint")
         start_time = time.perf_counter()
-        state_dict = gather_weights_on_master(model, self.world.is_master, dtype=torch.bfloat16)
+        state_dict = gather_weights_on_master(model, self.world.is_master, dtype=self.dtype)
         self.logger.debug(f"Gathered weights on master rank in {time.perf_counter() - start_time:.2f} seconds")
 
         # Remove tied weight keys to match original model format
@@ -518,7 +527,10 @@ class WeightCheckpointManager:
 
 
 def setup_ckpt_managers(
-    output_dir: Path, ckpt_config: CheckpointConfig | None, lora_config: LoRAConfig | None = None
+    output_dir: Path,
+    ckpt_config: CheckpointConfig | None,
+    lora_config: LoRAConfig | None = None,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[CheckpointManager | None, WeightCheckpointManager | None]:
     if ckpt_config is None:
         return None, None
@@ -532,6 +544,7 @@ def setup_ckpt_managers(
             keep_last=ckpt_config.keep_last,
             keep_interval=ckpt_config.keep_interval,
             resume_step=ckpt_config.resume_step,
+            dtype=dtype,
         )
     else:
         weight_ckpt_manager = None

@@ -166,6 +166,12 @@ SFTDeploymentConfig: TypeAlias = Annotated[
 
 
 class SFTConfig(BaseConfig):
+    @model_validator(mode="after")
+    def validate_fp32_execution(self):
+        if self.model.compute_dtype == "float32" and self.matmul_precision != "highest":
+            raise ValueError("float32 compute requires matmul_precision='highest'")
+        return self
+
     model: ModelConfig = ModelConfig()
 
     env_vars: EnvVars = {}

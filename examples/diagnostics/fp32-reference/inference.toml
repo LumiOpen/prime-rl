@@ -1,0 +1,24 @@
+preserve_hf_qwen3_ops = true
+enable_hf_qwen3_rms_norm = false
+enable_fp32_lm_head = false
+enable_prefix_caching = false
+
+[model]
+name = "${MODEL}"
+dtype = "float32"
+enforce_eager = true
+
+[parallel]
+tp = 1
+dp = 1
+
+[env_vars]
+USE_HUB_KERNELS = "NO"
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"
+TRITON_F32_DEFAULT = "ieee"
+
+[vllm_extra]
+model_impl = "transformers"
+attention_backend = "TRITON_ATTN"
+enable_chunked_prefill = false
+logprobs_mode = "raw_logprobs"

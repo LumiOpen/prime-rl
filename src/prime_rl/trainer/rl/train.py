@@ -36,7 +36,14 @@ from prime_rl.trainer.rl.loss import (
     shift_tensor_right,
 )
 from prime_rl.trainer.rl.token_export import setup_token_exporter
-from prime_rl.utils.parity_capture import (trainer_start, trainer_loaded, trainer_forward_start, trainer_forward_end, trainer_optimizer, trainer_optimizer_complete)
+from prime_rl.utils.parity_capture import (
+    trainer_start,
+    trainer_loaded,
+    trainer_forward_start,
+    trainer_forward_end,
+    trainer_optimizer,
+    trainer_optimizer_complete,
+)
 from prime_rl.trainer.model import (
     forward,
     setup_tokenizer,
@@ -133,7 +140,9 @@ def train(config: TrainerConfig):
     if config.max_concurrent_runs == 1:
         # Set up checkpoint manager for single-run
         logger.info(f"Initializing checkpoint managers ({config.ckpt})")
-        ckpt_manager, weight_ckpt_manager = setup_ckpt_managers(config.output_dir, config.ckpt, config.model.lora)
+        ckpt_manager, weight_ckpt_manager = setup_ckpt_managers(
+            config.output_dir, config.ckpt, config.model.lora, dtype=getattr(torch, config.model.compute_dtype)
+        )
 
         if config.ckpt and config.ckpt.resume_step is not None and ckpt_manager is not None:
             if config.ckpt.resume_step == -1:
@@ -189,7 +198,12 @@ def train(config: TrainerConfig):
         logger.info("Skipping weight broadcast setup (fake data mode)")
     else:
         logger.info(f"Initializing weight broadcast ({config.weight_broadcast})")
-        weight_broadcast = setup_weight_broadcast(config.output_dir, config.weight_broadcast, config.model.lora)
+        weight_broadcast = setup_weight_broadcast(
+            config.output_dir,
+            config.weight_broadcast,
+            config.model.lora,
+            dtype=getattr(torch, config.model.compute_dtype),
+        )
 
     if parallel_dims.cp_enabled:
         cp_group = parallel_dims.world_mesh["cp"].get_group()

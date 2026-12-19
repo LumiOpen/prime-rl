@@ -204,6 +204,10 @@ def runtime_profiles(provenance, trainer, inference, devices):
     result = {}
     model = trainer["model"]
     extra = inference["vllm_extra"]
+    if model.get("compute_dtype", "bfloat16") == "float32":
+        capture.require(
+            inference["model"]["dtype"] == "float32", "FP32 trainer requires FP32 sampler for same-weight capture"
+        )
     capture.require(
         model["impl"] == "hf" and model["ep"] == 1, "initial smoke qualifies the native HF FSDP path with explicit EP1"
     )
@@ -228,7 +232,8 @@ def runtime_profiles(provenance, trainer, inference, devices):
         )
         capture.require(facts["hardware"] and isinstance(facts["hardware"], dict), "identify runtime hardware")
         effective = {
-            "dtype": "torch.bfloat16" if role == "trainer" else "torch." + inference["model"]["dtype"],
+            "dtype": "torch."
+            + (model.get("compute_dtype", "bfloat16") if role == "trainer" else inference["model"]["dtype"]),
             "quantization": model["quantization"] if role == "trainer" else inference["quantization"],
             "kv_cache_dtype": None if role == "trainer" else extra.get("kv_cache_dtype", "auto"),
             "attention_backend": model["attn"] if role == "trainer" else extra["attention_backend"],

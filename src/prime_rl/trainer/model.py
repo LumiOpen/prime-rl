@@ -553,6 +553,10 @@ def get_model(
         ),
     )
     model_config.use_cache = False
+    if config.compute_dtype == "float32" and (
+        model_config.model_type != "qwen3" or model_config.architectures != ["Qwen3ForCausalLM"]
+    ):
+        raise ValueError("float32 compute currently supports dense HF Qwen3ForCausalLM")
     is_vlm_arch = is_vlm_architecture(model_config)
 
     if is_vlm_training:
@@ -749,7 +753,9 @@ def setup_processor(config: ModelConfig):
 
 
 def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
-    mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=DTYPE_MAP[config.reduce_dtype])
+    mp_policy = MixedPrecisionPolicy(
+        param_dtype=DTYPE_MAP[config.compute_dtype], reduce_dtype=DTYPE_MAP[config.reduce_dtype]
+    )
     offload_policy: OffloadPolicy = CPUOffloadPolicy(pin_memory=True) if config.fsdp_cpu_offload else OffloadPolicy()
 
     fsdp_config = {
@@ -1382,6 +1388,10 @@ def forward(
         "labels": labels,
         "temperature": temperature,
     }
+    if getattr(model.config, "_attn_implementation", None) == "eager":
+        if model.config.use_cache or mm_kwargs:
+            raise ValueError("FP32 eager training requires cache-free text packing without an attention-mask override")
+        kwargs["use_cache"] = False
 
     if mm_kwargs:
         # Forward the per-model multimodal tensors verbatim, plus the

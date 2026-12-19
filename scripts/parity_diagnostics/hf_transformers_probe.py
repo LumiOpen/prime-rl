@@ -20,6 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--tensor-parallel-size", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
     args = parser.parse_args()
     validate_hf_kernel_policy()
     if not torch.cuda.is_available():
@@ -42,14 +43,14 @@ def main():
         pad_token_id=0,
         tie_word_embeddings=False,
     )
-    model = Qwen3ForCausalLM(cfg).to(torch.bfloat16).eval()
+    model = Qwen3ForCausalLM(cfg).to(getattr(torch, args.dtype)).eval()
     model.save_pretrained(model_dir)
     del model
     llm = LLM(
         model=str(model_dir),
         skip_tokenizer_init=True,
         model_impl="transformers",
-        dtype="bfloat16",
+        dtype=args.dtype,
         enforce_eager=True,
         tensor_parallel_size=args.tensor_parallel_size,
         max_model_len=64,
@@ -117,6 +118,7 @@ def main():
         "actual_gpu_execution": True,
         "synthetic_checkpoint": True,
         "tensor_parallel_size": args.tensor_parallel_size,
+        "dtype": args.dtype,
         "scope": "Synthetic two-layer checkpoint: backend startup, preserved HF modules, parallel linears, actual prefill/decode and observer row mapping. No full-model parity qualification.",
         "torch": torch.__version__,
         "transformers": transformers.__version__,

@@ -182,7 +182,7 @@ and `inference.vllm_extra.model_impl = "transformers"`. Keep
 `inference.enable_hf_qwen3_rms_norm = false`. This bypasses the Transformers
 backend's constructor-time norm/GLU/QKV fusion while retaining individual
 parallel linears, vLLM attention and the configured head. It supports only
-unquantized BF16 dense Qwen3, PP1, no LoRA/speculation and compilation mode NONE.
+unquantized BF16/FP32 dense Qwen3, PP1, no LoRA/speculation and compilation mode NONE.
 Defaults are unchanged. A tiny actual backend forward must precede a full-model
 comparison; neither this option nor the plain Transformers backend implies HF
 numerical equivalence. The observer records its exact singleton-batch row mapping.
@@ -193,6 +193,25 @@ Use Prime's inference server or the supplied probe, which install and verify the
 worker patch. DP must be 1, and TP must divide both query and KV head counts.
 Run `scripts/parity_diagnostics/hf_transformers_probe.py --output-dir <fresh-dir>
 --tensor-parallel-size <tp>` at the intended TP before a full-model capture.
+
+For an explicitly separate FP32 baseline, set trainer `model.compute_dtype="float32"`,
+`model.attn="eager"`, `model.impl="hf"`, `model.compile="None"`, `model.ep=1`,
+`matmul_precision="highest"` and `max_concurrent_runs=1`. Keep the already-compatible
+FP32 optimization/reduction settings unchanged. This supports dense Qwen3, CP1,
+no LoRA/quantization/VLM. Native inference exports and weight broadcasts use the
+declared compute dtype, so FP32 updates survive a reload. Full-state checkpoints
+retain their optimizer precision. BF16 remains the default.
+
+Set sampler `model.dtype="float32"`, preserved HF operations and
+`enable_fp32_lm_head=false` (the ordinary head is already FP32). Start workers with
+`USE_HUB_KERNELS=NO`, `VLLM_FLOAT32_MATMUL_PRECISION=highest` and
+`TRITON_F32_DEFAULT=ieee`; Torch's matmul setting alone does not constrain Triton.
+Use an explicitly supported FP32 attention backend such as the pinned ROCm
+`TRITON_ATTN`, and retain the actual worker/compiler settings. Eager trainer
+attention uses dense quadratic masks and is a correctness baseline, not a
+long-context performance recommendation. Qualify fixed inputs, cached decoding
+and post-update reloads before accepting numerical agreement. CPU checks alone
+do not qualify a GPU runtime or an asynchronous policy-version comparison.
 
 For a controlled Qwen3 norm experiment, set
 `inference.enable_hf_qwen3_rms_norm = true` and `inference.model.enforce_eager = true`.

@@ -646,6 +646,7 @@ def test_shared_server_argument_translation_preserves_enabled_model_operations(s
     config = NS(
         enable_hf_qwen3_rms_norm=setting == "enable_hf_qwen3_rms_norm",
         preserve_hf_qwen3_ops=setting == "preserve_hf_qwen3_ops",
+        weight_update_consistency="legacy",
         weight_broadcast=NS(type="filesystem"),
         to_vllm=lambda: NS(additional_config={feature: True}, model="parent"),
     )
@@ -679,3 +680,25 @@ def test_main_and_template_in_tokenizer_config(request_data, tmp_path, monkeypat
     monkeypatch.setattr(smoke, "run", lambda request, root, plan: plan["prepared"])
     monkeypatch.setattr(sys, "argv", sys.argv[:-1])
     smoke.main()
+
+
+def test_fp32_native_preparation_records_declared_compute(request_data, tmp_path):
+    trainer = Path(request_data["trainer"])
+    trainer.write_text(
+        'matmul_precision="highest"\nenable_router_replay=false\n'
+        + trainer.read_text().replace('attn="flash_attention_2"', 'attn="eager"\ncompute_dtype="float32"')
+    )
+    inference = Path(request_data["inference"])
+    inference.write_text(
+        "enable_fp32_lm_head=false\n" + inference.read_text().replace('dtype="bfloat16"', 'dtype="float32"')
+    )
+    output = tmp_path / "fp32"
+    plan = smoke.prepare(request_data, output)
+    try:
+        for role in ("trainer", "sampler"):
+            assert plan["runtime"][role]["effective_config"]["dtype"] == "torch.float32"
+        model = plan["runtime"]["trainer"]["effective_config"]["native_model_config"]
+        assert model["compute_dtype"] == model["optimization_dtype"] == model["reduce_dtype"] == "float32"
+        assert model["attn"] == "eager"
+    finally:
+        restore_permissions(output)

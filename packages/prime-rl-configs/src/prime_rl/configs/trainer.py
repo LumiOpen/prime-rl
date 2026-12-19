@@ -18,7 +18,7 @@ from prime_rl.utils.config import BaseConfig
 
 # -- Shared trainer configs (used by both SFT and RL trainers) --
 
-AttnImplementation: TypeAlias = Literal["flash_attention_2", "flash_attention_3", "flash_attention_4", "auto"]
+AttnImplementation: TypeAlias = Literal["flash_attention_2", "flash_attention_3", "flash_attention_4", "auto", "eager"]
 EPCommBackend: TypeAlias = Literal["torch", "deepep"]
 
 
@@ -201,6 +201,9 @@ class ModelConfig(BaseModelConfig):
     optimization_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for model optimization."""
 
+    compute_dtype: Literal["bfloat16", "float32"] = "bfloat16"
+    """Forward/backward parameter dtype, also used for inference weight exports and broadcasts. Explicit float32 requires the uncompiled HF eager Qwen3 path; optimizer and reduction precision are configured separately."""
+
     reduce_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for gradient/parameter reductions."""
 
@@ -229,6 +232,25 @@ class ModelConfig(BaseModelConfig):
 
     enable_fp32_lm_head: bool = False
     """Opt into FP32 fused LM-head logits and gradient accumulation, casting final gradients to the input dtypes. Requires an unquantized, non-softcapped fused head. GPU BF16/FP16 projection requires native torch.mm(out_dtype=float32); unsupported runtimes fail rather than change precision. CPU reference execution upcasts operands. Optimization and reduction dtypes are unchanged."""
+
+    @model_validator(mode="after")
+    def validate_compute_precision(self):
+        if self.attn == "eager" and self.compute_dtype != "float32":
+            raise ValueError("model.attn='eager' requires explicit model.compute_dtype='float32'")
+        if self.compute_dtype == "float32":
+            if self.attn != "eager" or self.impl != "hf" or self.compile is not None:
+                raise ValueError("float32 compute requires model.attn='eager', impl='hf' and compile=None")
+            if (
+                self.cp != 1
+                or self.ep != 1
+                or self.lora is not None
+                or self.vlm is not None
+                or self.quantization is not None
+            ):
+                raise ValueError("float32 compute requires CP1/EP1 and no LoRA, VLM or quantization")
+            if self.optimization_dtype != "float32" or self.reduce_dtype != "float32":
+                raise ValueError("float32 compute requires explicitly compatible float32 optimization/reduction")
+        return self
 
     @model_validator(mode="after")
     def fp32_lm_head_requires_fused_unquantized(self):
@@ -569,6 +591,15 @@ WeightBroadcastConfig: TypeAlias = Annotated[
 
 
 class TrainerConfig(BaseConfig):
+    @model_validator(mode="after")
+    def validate_fp32_execution(self):
+        if self.model.compute_dtype == "float32":
+            if self.matmul_precision != "highest" or self.max_concurrent_runs != 1:
+                raise ValueError("float32 compute requires matmul_precision='highest' and max_concurrent_runs=1")
+            if self.weight_broadcast.type == "nccl" and self.weight_broadcast.quantize_in_weight_transfer:
+                raise ValueError("float32 compute requires unquantized weight transfer")
+        return self
+
     model: ModelConfig = ModelConfig()
 
     tokenizer: TokenizerConfig = TokenizerConfig()

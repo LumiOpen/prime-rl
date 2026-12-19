@@ -1,0 +1,13 @@
+matmul_precision = "highest"
+max_concurrent_runs = 1
+enable_router_replay = false
+
+[model]
+name = "${MODEL}"
+compute_dtype = "float32"
+attn = "eager"
+impl = "hf"
+compile = "None"
+ep = 1
+cp = 1
+enable_fp32_lm_head = true

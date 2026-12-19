@@ -9,11 +9,14 @@ from prime_rl.trainer.rl.broadcast.nccl import NCCLWeightBroadcast
 
 
 def setup_weight_broadcast(
-    output_dir: Path, config: WeightBroadcastConfig, lora_config: LoRAConfig | None = None
+    output_dir: Path,
+    config: WeightBroadcastConfig,
+    lora_config: LoRAConfig | None = None,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> WeightBroadcast:
     if config.type == "nccl":
-        return NCCLWeightBroadcast(output_dir, config, torch.cuda.current_device())
+        return NCCLWeightBroadcast(output_dir, config, torch.cuda.current_device(), dtype=dtype)
     elif config.type == "filesystem":
-        return FileSystemWeightBroadcast(output_dir, config, lora_config)
+        return FileSystemWeightBroadcast(output_dir, config, lora_config, dtype=dtype)
     else:
         raise ValueError(f"Invalid weight broadcast type: {config.type}")

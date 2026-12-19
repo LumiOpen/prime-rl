@@ -1,7 +1,7 @@
 import json
 import warnings
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import torch
 from huggingface_hub import split_torch_state_dict_into_shards
@@ -19,9 +19,6 @@ from transformers.utils import (
     WEIGHTS_NAME,
 )
 
-from prime_rl.trainer.lora import (
-    clean_lora_state_dict,
-)
 from prime_rl.utils.logger import get_logger
 
 
@@ -115,9 +112,11 @@ def gather_weights_on_master(
 
         cpu_state = {}
         for key, value in model.state_dict().items():
+            if value.is_floating_point():
+                value = value.to(dtype)
             if isinstance(value, DTensor):
                 # only gather after the downcast to dtype as it will be faster
-                value = cast(DTensor, value.to(dtype)).full_tensor()
+                value = value.full_tensor()
 
             if is_master:
                 key = get_fqns(model, key)
@@ -129,6 +128,8 @@ def gather_weights_on_master(
 
     # Always clean up the state dict for HF compatibility
     if any(".base_layer." in key or "lora_A" in key or "lora_B" in key for key in cpu_state.keys()):
+        from prime_rl.trainer.lora import clean_lora_state_dict
+
         cpu_state = clean_lora_state_dict(cpu_state)
 
     return cpu_state

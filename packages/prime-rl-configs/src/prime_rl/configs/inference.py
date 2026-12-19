@@ -423,7 +423,19 @@ class InferenceConfig(BaseConfig):
     """Experimental HF cast-before-gamma RMSNorm arithmetic for all sampler Qwen3 norms, including Q/K. Requires eager unquantized BF16 dense Qwen3. Leaves epsilon, weights and trainer arithmetic unchanged; requires native parity qualification."""
 
     preserve_hf_qwen3_ops: bool = False
-    """Experimental Transformers-backend path retaining HF Qwen3 norm, GLU and RoPE operations while vLLM supplies attention and individual parallel linears. Requires model_impl=transformers in vllm_extra and eager, unquantized BF16. No numerical-equivalence claim."""
+    """Experimental Transformers-backend path retaining HF Qwen3 norm, GLU and RoPE operations while vLLM supplies attention and individual parallel linears. Requires model_impl=transformers in vllm_extra and eager, unquantized BF16/FP32. FP32 requires the native head, highest PyTorch matmul precision and TRITON_F32_DEFAULT=ieee. No numerical-equivalence claim."""
+
+    @model_validator(mode="after")
+    def validate_preserved_fp32(self):
+        if self.preserve_hf_qwen3_ops and self.model.dtype == "float32":
+            if self.enable_fp32_lm_head or not self.model.enforce_eager:
+                raise ValueError("FP32 preserved HF operations require eager execution and enable_fp32_lm_head=false")
+            if (
+                self.vllm_extra.get("attention_backend") != "TRITON_ATTN"
+                or self.vllm_extra.get("kv_cache_dtype", "auto") != "auto"
+            ):
+                raise ValueError("FP32 preserved HF operations require TRITON_ATTN and unquantized auto KV-cache dtype")
+        return self
 
     vllm_extra: dict[str, Any] = {}
     """Extra arguments forwarded to vLLM. Applied as attributes on the vLLM namespace after config translation."""
