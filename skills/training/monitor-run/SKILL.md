@@ -186,3 +186,13 @@ PRIME-RL::Launcher
 ```
 
 For multi-node runs, trainer and inference processes are on separate nodes — use `srun` or `ssh` to inspect them.
+
+### Bounded diagnostic supervision
+
+For a predeclared diagnostic, use
+[`diagnostic_supervision.supervise`](../../../scripts/parity_diagnostics/SUPERVISION.md)
+with the prepared inspector and native command. Keep scientific thresholds in the
+inspector. Reserve time for cleanup and bounded final collection inside the
+allocation. A failed or incomplete terminal report blocks checkpoint handoff;
+retain unknown exit codes and the original scientific failure even if cleanup or
+collection also fails. A token export alone does not prove an optimizer update.
