@@ -226,7 +226,7 @@ def run_fp32_arithmetic_probe(attention_layer, output_directory, *, linear_layer
         "status": "started",
         "gpu_executed": False,
         "policy": POLICY,
-        "torch_version": torch.__version__,
+        "torch_version": str(torch.__version__),
         "hip_version": torch.version.hip,
         "triton_version": triton.__version__,
         "sources": sources,

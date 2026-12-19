@@ -8,9 +8,11 @@ import torch
 from prime_rl.inference.hf_transformers_ops import fp32_sampler_runtime, inspect_hf_qwen3_modules
 from prime_rl.inference.vllm.worker.filesystem import FileSystemWeightUpdateWorker
 from prime_rl.utils.hidden_observer import HiddenObserver
+from prime_rl.utils.matched_attention_rpc import rpc_metadata
 
 
 class HFTransformersProbeWorker(FileSystemWeightUpdateWorker):
+    @rpc_metadata
     def inspect_preserved_hf_operations(self, capture_root):
         from vllm.model_executor.layers.attention import Attention
         from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
