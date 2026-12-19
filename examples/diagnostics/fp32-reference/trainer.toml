@@ -2,6 +2,9 @@ matmul_precision = "highest"
 max_concurrent_runs = 1
 enable_router_replay = false
 
+[weight_broadcast]
+type = "filesystem"
+
 [model]
 name = "${MODEL}"
 compute_dtype = "float32"

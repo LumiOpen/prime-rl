@@ -25,6 +25,14 @@ def main():
     validate_hf_kernel_policy()
     if not torch.cuda.is_available():
         raise RuntimeError("This probe requires an allocated CUDA/ROCm GPU")
+    if args.dtype == "float32":
+        cache_path = os.environ.get("TRITON_CACHE_DIR")
+        if not cache_path:
+            raise ValueError("FP32 probe requires a fresh TRITON_CACHE_DIR")
+        cache = Path(cache_path)
+        cache.mkdir(parents=True, exist_ok=True)
+        if any(cache.iterdir()):
+            raise ValueError("FP32 probe requires an empty TRITON_CACHE_DIR")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     model_dir = args.output_dir / "model"
     torch.manual_seed(9127)

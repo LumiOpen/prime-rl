@@ -15,7 +15,9 @@ def setup_weight_broadcast(
     dtype: torch.dtype = torch.bfloat16,
 ) -> WeightBroadcast:
     if config.type == "nccl":
-        return NCCLWeightBroadcast(output_dir, config, torch.cuda.current_device(), dtype=dtype)
+        if dtype != torch.bfloat16:
+            raise ValueError("Explicit FP32 weight transfer currently requires filesystem transport")
+        return NCCLWeightBroadcast(output_dir, config, torch.cuda.current_device())
     elif config.type == "filesystem":
         return FileSystemWeightBroadcast(output_dir, config, lora_config, dtype=dtype)
     else:

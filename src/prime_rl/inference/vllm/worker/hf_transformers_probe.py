@@ -1,13 +1,11 @@
 """Named worker RPCs for the synthetic Transformers-backend diagnostic."""
 
-import hashlib
-import inspect
 import os
 from pathlib import Path
 
 import torch
 
-from prime_rl.inference.hf_transformers_ops import inspect_hf_qwen3_modules
+from prime_rl.inference.hf_transformers_ops import fp32_sampler_runtime, inspect_hf_qwen3_modules
 from prime_rl.inference.vllm.worker.filesystem import FileSystemWeightUpdateWorker
 from prime_rl.utils.hidden_observer import HiddenObserver
 
@@ -30,19 +28,7 @@ class HFTransformersProbeWorker(FileSystemWeightUpdateWorker):
             },
         }
         if dtype == torch.float32:
-            assert precision["parameter_dtypes"] == ["torch.float32"]
-            assert all(value == "torch.float32" for value in precision["floating_buffer_dtypes"].values())
-            assert precision["torch_matmul_precision"] == "highest" and precision["triton_f32_default"] == "ieee"
-            import triton.backends.amd.compiler
-            import triton.language.core
-
-            precision["triton_sources"] = {
-                name: hashlib.sha256(Path(inspect.getfile(module)).read_bytes()).hexdigest()
-                for name, module in (
-                    ("amd.compiler", triton.backends.amd.compiler),
-                    ("language.core", triton.language.core),
-                )
-            }
+            precision = fp32_sampler_runtime(self)
         layers = model.text_config.num_hidden_layers
         classes = inspect_hf_qwen3_modules(model.model, layers)
         assert model._prime_preserved_hf_qwen3_modules == classes
@@ -93,6 +79,12 @@ class HFTransformersProbeWorker(FileSystemWeightUpdateWorker):
                 else:
                     assert module.input_is_parallel is True and module.reduce_results is True
                 linears[name] = {"class": type(module).__name__, "weight_shape": list(module.weight.shape)}
+        if dtype == torch.float32:
+            from prime_rl.utils.fp32_arithmetic_probe import run_fp32_arithmetic_probe
+
+            precision["arithmetic_probe"] = run_fp32_arithmetic_probe(
+                model.attention_instances[0], Path(capture_root) / f"fp32-arithmetic-rank-{self.rank}"
+            )
         self._prime_transformers_probe_observer = HiddenObserver(
             model,
             Path(capture_root) / f"rank-{self.rank}",

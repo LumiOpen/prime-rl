@@ -160,6 +160,10 @@ def validate_worker_runtime(worker, plan, *, require_eager=False):
         mode = getattr(getattr(config, "compilation_config", None), "mode", None)
         native["compilation_mode"] = getattr(mode, "value", mode)
         require(native["compilation_mode"] == 0, "hidden-vector observation requires sampler compilation mode NONE")
+    if native["dtype"] == "torch.float32":
+        from prime_rl.inference.hf_transformers_ops import fp32_sampler_runtime
+
+        native["fp32_runtime"] = fp32_sampler_runtime(worker)
     return native
 
 
@@ -652,6 +656,10 @@ def trainer_start(config, world):
 def trainer_loaded(journal, config, model):
     if journal is None:
         return
+    if getattr(config.model, "compute_dtype", "bfloat16") == "float32":
+        from prime_rl.inference.hf_transformers_ops import fp32_trainer_runtime
+
+        model._prime_fp32_runtime = fp32_trainer_runtime(model)
     if hidden_vectors_enabled(journal.plan):
         require(config.model.compile is None, "hidden-vector observation requires the reviewed uncompiled trainer path")
     checkpoint = verified_checkpoint(journal.plan, journal.phase, config.model.name)
@@ -663,6 +671,11 @@ def trainer_loaded(journal, config, model):
             "cache_reset": None,
             "model_class": type(model).__module__ + "." + type(model).__qualname__,
             "native_model_config": {k: v for k, v in config.model_dump(mode="json")["model"].items() if k != "name"},
+            **(
+                {"fp32_runtime": model._prime_fp32_runtime}
+                if getattr(config.model, "compute_dtype", "bfloat16") == "float32"
+                else {}
+            ),
         },
     )
     if hidden_vectors_enabled(journal.plan):

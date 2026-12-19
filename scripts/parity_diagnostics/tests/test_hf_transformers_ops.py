@@ -80,6 +80,10 @@ def test_explicit_fp32_preserves_actual_hf_modules(monkeypatch):
         torch.set_float32_matmul_precision("high")
         with pytest.raises(ValueError, match="highest"):
             validate_transformers_qwen3(c)
+        torch.set_float32_matmul_precision("highest")
+        monkeypatch.setenv("HIPBLASLT_ALLOW_TF32", "1")
+        with pytest.raises(ValueError, match="TF32 environment"):
+            validate_transformers_qwen3(c)
     finally:
         torch.set_float32_matmul_precision(previous)
 

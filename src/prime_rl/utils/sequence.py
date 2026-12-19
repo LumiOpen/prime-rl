@@ -3,6 +3,17 @@ from __future__ import annotations
 import torch
 
 
+def validate_eager_packed_positions(position_ids: torch.Tensor) -> None:
+    """Require identical zero-reset document boundaries in HF eager and FA2."""
+    if position_ids.ndim != 2 or position_ids.shape[0] != 1 or position_ids.shape[1] == 0:
+        raise ValueError("FP32 eager packing requires one nonempty flattened token row")
+    if position_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("FP32 eager positions must be integers")
+    valid = (position_ids[:, 1:] == 0) | (position_ids[:, 1:] == position_ids[:, :-1] + 1)
+    if position_ids[0, 0].item() != 0 or not bool(valid.all()):
+        raise ValueError("FP32 eager documents must start at zero and contain contiguous positions")
+
+
 def get_cu_seqlens_from_position_ids(position_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
     """Build local-relative cumulative sequence lengths from packed position ids.
 

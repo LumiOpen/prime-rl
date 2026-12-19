@@ -1,7 +1,7 @@
 import pickle
 import time
 from pathlib import Path
-from typing import Callable, Generator
+from typing import Callable, Generator, cast
 
 import torch
 import torch.distributed as dist
@@ -163,11 +163,8 @@ class NCCLWeightBroadcastSender:
 
     def _resolve_dtensors(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
         for key, value in list(state_dict.items()):
-            if value.is_floating_point():
-                value = value.to(self.dtype)
             if isinstance(value, DTensor):
-                value = value.full_tensor()
-            state_dict[key] = value
+                state_dict[key] = cast(DTensor, value.to(self.dtype)).full_tensor()
         return state_dict
 
 

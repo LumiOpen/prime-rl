@@ -206,7 +206,12 @@ def runtime_profiles(provenance, trainer, inference, devices):
     extra = inference["vllm_extra"]
     if model.get("compute_dtype", "bfloat16") == "float32":
         capture.require(
-            inference["model"]["dtype"] == "float32", "FP32 trainer requires FP32 sampler for same-weight capture"
+            inference["model"]["dtype"] == "float32"
+            and inference["preserve_hf_qwen3_ops"]
+            and not inference["enable_fp32_lm_head"]
+            and extra["attention_backend"] == "TRITON_ATTN"
+            and extra.get("kv_cache_dtype", "auto") == "auto",
+            "FP32 capture requires a preserved-HF FP32 sampler, native head, TRITON_ATTN and auto KV-cache dtype",
         )
     capture.require(
         model["impl"] == "hf" and model["ep"] == 1, "initial smoke qualifies the native HF FSDP path with explicit EP1"

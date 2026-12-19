@@ -87,6 +87,14 @@ class FileSystemWeightUpdateWorker(Worker):
                 self.model_runner.model_config,
                 self.vllm_config,
             )
+            if str(self.vllm_config.model_config.dtype) == "torch.float32" and (
+                self.vllm_config.additional_config or {}
+            ).get("preserve_hf_qwen3_ops", False):
+                from prime_rl.inference.hf_transformers_ops import fp32_sampler_runtime
+                from prime_rl.utils.logger import get_logger
+
+                self._prime_fp32_runtime = fp32_sampler_runtime(self)
+                get_logger().info(f"FP32 sampler after weight load: {self._prime_fp32_runtime}")
         return worker_load_complete(self, weight_path, capture)
 
     def rl_observation_state(self) -> dict | None:

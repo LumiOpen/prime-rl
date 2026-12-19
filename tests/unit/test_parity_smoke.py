@@ -690,7 +690,8 @@ def test_fp32_native_preparation_records_declared_compute(request_data, tmp_path
     )
     inference = Path(request_data["inference"])
     inference.write_text(
-        "enable_fp32_lm_head=false\n" + inference.read_text().replace('dtype="bfloat16"', 'dtype="float32"')
+        "preserve_hf_qwen3_ops=true\nenable_fp32_lm_head=false\n"
+        + inference.read_text().replace('dtype="bfloat16"', 'dtype="float32"')
     )
     output = tmp_path / "fp32"
     plan = smoke.prepare(request_data, output)

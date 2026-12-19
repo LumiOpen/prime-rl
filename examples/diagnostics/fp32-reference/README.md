@@ -1,11 +1,20 @@
-# FP32 reference configuration
+# Dense Qwen3 FP32 Reference
 
-Use these component overlays for a separately named numerical baseline with dense Qwen3. Bind `${MODEL}` to an immutable checkpoint, compose with the experiment's existing trainer/inference settings, and inspect the resolved configs before execution. They select ordinary native training and inference; no layer intervention is installed.
+A slow, separately named numerical reference for dense Qwen3—not a 64k training configuration. It pairs an eager trainer with a preserved-HF vLLM `TRITON_ATTN` sampler while keeping the model, tokenizer, epsilon, and scientific thresholds unchanged.
 
-The trainer uses HF eager attention and FP32 compute. Inference uses the supported ROCm Triton backend with preserved HF operations and an ordinary FP32 output head. Keep the model, tokenizer, RMSNorm epsilon, optimizer/reduction precision and scientific acceptance limits unchanged. The declared trainer compute dtype also controls filesystem/NCCL weight broadcasts and inference checkpoint exports, preserving FP32 updates on reload.
+## Configuration
 
-Start every process with `USE_HUB_KERNELS=NO`. Sampler workers also require `VLLM_FLOAT32_MATMUL_PRECISION=highest` and `TRITON_F32_DEFAULT=ieee`. PyTorch's precision setting alone does not govern Triton attention. Record the actual worker settings and installed compiler source.
+Compose the `trainer.toml` and `inference.toml` overlays with your existing native configs and bind `${MODEL}`. A single trainer `compute_dtype` field controls both native compute and export precision.
 
-On the chosen allocation, first run the existing tiny backend probe with `--dtype float32`, then the native fixed/reloaded/rollout parity workflow. Include cached decoding and an actual post-update FP32 checkpoint. CPU tests cover packed values, gradients and loss masks, and exact native save/reload; they do not establish GPU numerical agreement. Retain the failed BF16 captures separately.
+Initial FP32 weight transfer supports **filesystem only**; NCCL transfer is currently excluded.
 
-Eager attention allocates dense quadratic masks and attention matrices. This is a correctness baseline for bounded inputs, not a proposed 64k training configuration. Same-weight agreement also does not qualify comparisons between asynchronous policy versions.
+## Before Launch
+
+- **All processes:** set `USE_HUB_KERNELS=NO` and use a fresh Triton cache for this experiment.
+- **Sampler workers:** set `VLLM_FLOAT32_MATMUL_PRECISION=highest` and `TRITON_F32_DEFAULT=ieee`.
+
+## Current Status
+
+- **Unverified on GPU:** No GPU run of this candidate has completed yet. Passing CPU checks do not establish GPU precision or accuracy.
+- **Baseline qualification:** Before treating this as a numerical baseline, collect worker-side IEEE arithmetic proof and verify post-update weight readback on GPU.
+- **Prior results:** Existing BF16 failures remain valid and should be kept separate.

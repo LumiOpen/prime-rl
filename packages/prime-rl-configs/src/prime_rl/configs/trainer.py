@@ -596,8 +596,8 @@ class TrainerConfig(BaseConfig):
         if self.model.compute_dtype == "float32":
             if self.matmul_precision != "highest" or self.max_concurrent_runs != 1:
                 raise ValueError("float32 compute requires matmul_precision='highest' and max_concurrent_runs=1")
-            if self.weight_broadcast.type == "nccl" and self.weight_broadcast.quantize_in_weight_transfer:
-                raise ValueError("float32 compute requires unquantized weight transfer")
+            if self.weight_broadcast.type != "filesystem":
+                raise ValueError("float32 compute currently requires filesystem weight transfer")
         return self
 
     model: ModelConfig = ModelConfig()

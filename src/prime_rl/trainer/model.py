@@ -1360,6 +1360,11 @@ def setup_model(
     _reset_runtime_moe_buffers(model)
     if config.enable_fp32_lm_head and not (isinstance(model.lm_head, FusedOutputLinear) and model.lm_head.fp32_output):
         raise RuntimeError("enable_fp32_lm_head did not retain an FP32 fused LM head after model setup")
+    if config.compute_dtype == "float32":
+        from prime_rl.inference.hf_transformers_ops import fp32_trainer_runtime
+
+        model._prime_fp32_runtime = fp32_trainer_runtime(model)
+        logger.info(f"FP32 trainer after setup: {model._prime_fp32_runtime}")
     return model
 
 
@@ -1388,9 +1393,10 @@ def forward(
         "labels": labels,
         "temperature": temperature,
     }
-    if getattr(model.config, "_attn_implementation", None) == "eager":
-        if model.config.use_cache or mm_kwargs:
-            raise ValueError("FP32 eager training requires cache-free text packing without an attention-mask override")
+    if hasattr(model, "_prime_fp32_runtime"):
+        from prime_rl.inference.hf_transformers_ops import validate_fp32_forward
+
+        validate_fp32_forward(model, position_ids, mm_kwargs)
         kwargs["use_cache"] = False
 
     if mm_kwargs:

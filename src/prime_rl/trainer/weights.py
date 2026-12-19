@@ -112,7 +112,7 @@ def gather_weights_on_master(
 
         cpu_state = {}
         for key, value in model.state_dict().items():
-            if value.is_floating_point():
+            if value.is_floating_point() and (isinstance(value, DTensor) or dtype == torch.float32):
                 value = value.to(dtype)
             if isinstance(value, DTensor):
                 # only gather after the downcast to dtype as it will be faster

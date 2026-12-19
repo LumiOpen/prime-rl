@@ -384,6 +384,17 @@ def test_native_sampler_attach_reload_disable_and_failure_state(tmp_path, monkey
         native = capture.validate_worker_runtime(worker, plan, require_eager=True)
         assert native["compilation_mode"] == 0 and native["tp_size"] == 1
         assert not hasattr(worker, "_prime_parity_generation")
+    with monkeypatch.context() as fp32:
+        from prime_rl.inference import hf_transformers_ops
+
+        seen = []
+        fp32.setattr(worker.vllm_config.model_config, "dtype", torch.float32)
+        fp32.setitem(plan["runtime"]["sampler"]["effective_config"], "dtype", "torch.float32")
+        fp32.setattr(
+            hf_transformers_ops, "fp32_sampler_runtime", lambda actual: seen.append(actual) or {"rank": actual.rank}
+        )
+        native = capture.validate_worker_runtime(worker, plan, require_eager=True)
+        assert seen == [worker] and native["fp32_runtime"] == {"rank": worker.rank}
     for generation in (1, 2):
         journal = capture.Journal(plan, "fixed", "sampler", f"sampler-fixture-{generation}")
         started = journal.begin("load", {"path": str(checkpoint)})

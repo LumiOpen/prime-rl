@@ -198,7 +198,7 @@ For an explicitly separate FP32 baseline, set trainer `model.compute_dtype="floa
 `model.attn="eager"`, `model.impl="hf"`, `model.compile="None"`, `model.ep=1`,
 `matmul_precision="highest"` and `max_concurrent_runs=1`. Keep the already-compatible
 FP32 optimization/reduction settings unchanged. This supports dense Qwen3, CP1,
-no LoRA/quantization/VLM. Native inference exports and weight broadcasts use the
+no LoRA/quantization/VLM. Native inference exports and filesystem weight broadcasts use the
 declared compute dtype, so FP32 updates survive a reload. Full-state checkpoints
 retain their optimizer precision. BF16 remains the default.
 
@@ -206,8 +206,11 @@ Set sampler `model.dtype="float32"`, preserved HF operations and
 `enable_fp32_lm_head=false` (the ordinary head is already FP32). Start workers with
 `USE_HUB_KERNELS=NO`, `VLLM_FLOAT32_MATMUL_PRECISION=highest` and
 `TRITON_F32_DEFAULT=ieee`; Torch's matmul setting alone does not constrain Triton.
-Use an explicitly supported FP32 attention backend such as the pinned ROCm
-`TRITON_ATTN`, and retain the actual worker/compiler settings. Eager trainer
+The initial reference requires filesystem transfer and the pinned ROCm
+`TRITON_ATTN` backend. Use a fresh `TRITON_CACHE_DIR` for each qualification
+attempt and retain the actual worker/compiler settings. Run the probe above with
+`--dtype float32`; it also captures the actual worker's GEMM and attention arithmetic
+checks described in `scripts/parity_diagnostics/FP32_ARITHMETIC.md`. Eager trainer
 attention uses dense quadratic masks and is a correctness baseline, not a
 long-context performance recommendation. Qualify fixed inputs, cached decoding
 and post-update reloads before accepting numerical agreement. CPU checks alone

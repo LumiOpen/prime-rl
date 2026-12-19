@@ -187,9 +187,15 @@ DeploymentConfig: TypeAlias = Annotated[
 class RLConfig(BaseConfig):
     @model_validator(mode="after")
     def validate_fp32_sampler(self):
-        if self.trainer is not None and self.trainer.model.compute_dtype == "float32" and self.inference is not None:
-            if self.inference.model.dtype != "float32" or not self.inference.preserve_hf_qwen3_ops:
+        if self.trainer is not None and self.trainer.model.compute_dtype == "float32":
+            if (
+                self.inference is None
+                or self.inference.model.dtype != "float32"
+                or not self.inference.preserve_hf_qwen3_ops
+            ):
                 raise ValueError("float32 trainer compute requires a float32 sampler with preserved HF operations")
+            if self.weight_broadcast is None or self.weight_broadcast.type != "filesystem":
+                raise ValueError("float32 compute currently requires filesystem weight transfer")
         return self
 
     trainer: TrainerConfig
