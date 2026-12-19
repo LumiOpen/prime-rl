@@ -182,7 +182,8 @@ def test_fp32_readback_is_native_derived_and_pinned_before_training(bundle):
 
 
 @pytest.mark.parametrize(
-    "key", ["PRIME_RL_SUPERVISOR_ID", "PRIME_RL_OBSERVATION_ID", "PRIME_RL_PORT_BASE", "PRIME_RL_PARITY_RUN"]
+    "key",
+    ["PRIME_RL_SUPERVISOR_ID", "PRIME_RL_OBSERVATION_ID", "PRIME_RL_PORT_BASE", "PRIME_RL_PARITY_RUN", "PYTHON_EXEC"],
 )
 def test_inherited_controls_are_not_silently_reused(bundle, monkeypatch, key):
     monkeypatch.setenv(key, "inherited")
@@ -191,7 +192,15 @@ def test_inherited_controls_are_not_silently_reused(bundle, monkeypatch, key):
 
 
 @pytest.mark.parametrize(
-    "key", ["PATH", "PYTHONPATH", "PYTHONHOME", "PRIME_RL_EXACT_WEIGHT_READBACK_DIR", "PRIME_RL_OBSERVATION_UNKNOWN"]
+    "key",
+    [
+        "PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHON_EXEC",
+        "PRIME_RL_EXACT_WEIGHT_READBACK_DIR",
+        "PRIME_RL_OBSERVATION_UNKNOWN",
+    ],
 )
 def test_authored_runtime_and_diagnostic_redirects_fail_before_launch(bundle, key):
     output, _, paths = bundle
@@ -223,7 +232,7 @@ def test_runtime_rejects_a_module_resolved_outside_selected_checkout(monkeypatch
         prepared.runtime_identity(Path(prepared.__file__).resolve().parents[3])
 
 
-@pytest.mark.parametrize("field", ["trainer_module", "python_executable"])
+@pytest.mark.parametrize("field", ["trainer_module", "python_executable", "python_prefix"])
 def test_actual_trainer_source_and_interpreter_must_match_selection(field):
     config = {
         "max_steps": 1,
@@ -234,12 +243,14 @@ def test_actual_trainer_source_and_interpreter_must_match_selection(field):
     }
     runtime = {
         "python_executable": "/python",
+        "python_prefix": "/selected-env",
         "module_origins": {"prime_rl.trainer.rl.train": {"path": "/trainer.py", "sha256": "a" * 64, "bytes": 1}},
     }
     rows = rows_for(config)
     rows[0]["payload"].update(
         trainer_module=runtime["module_origins"]["prime_rl.trainer.rl.train"],
         python_executable=runtime["python_executable"],
+        python_prefix=runtime["python_prefix"],
     )
     prepared.join_completion(rows, "test", config, runtime)
     rows[0]["payload"][field] = "foreign"
@@ -359,7 +370,8 @@ initial = obs.emit("request_consistency_initialized", engine_id=engine,
 common = {"rank": 0, "world_size": 1}
 obs.emit("prepared_trainer_started", parent=report["parent"]["directory"],
          trainer_module=report["runtime"]["module_origins"]["prime_rl.trainer.rl.train"],
-         python_executable=report["runtime"]["python_executable"], **common)
+         python_executable=report["runtime"]["python_executable"],
+         python_prefix=report["runtime"]["python_prefix"], **common)
 for step in range(1, report["configured"]["max_steps"] + 1):
     record_request(worker, sample(), identity=f"request-{step}", consistency={
         "weight_update_consistency": "request_drain", "consistency_generation": 0, "consistency_engine_id": engine})

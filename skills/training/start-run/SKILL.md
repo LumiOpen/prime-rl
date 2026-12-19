@@ -93,6 +93,8 @@ The runner owns its observation identity and process controls, so remove inherit
 component environments. Configure the selected Python runtime outside the recipe;
 authored `PATH`, `PYTHONPATH` and `PYTHONHOME` overrides are rejected. Native component
 children use that same Python interpreter and retain observed trainer source identity.
+Remove inherited or authored `PYTHON_EXEC` overrides as well; the selected executable
+path and environment prefix are retained without collapsing distinct virtual environments.
 
 `--timeout-seconds` limits the native process lifetime. Cleanup and the existing
 30-second final observation drain follow, then streamed artifact inventories are

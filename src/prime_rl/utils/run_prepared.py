@@ -21,6 +21,7 @@ from prime_rl.utils.rl_observation import checkpoint_manifest, digest, read_jour
 from prime_rl.utils.rl_observation import file_identity as pin
 
 CONTROL_ENV = {
+    "PYTHON_EXEC",
     "PRIME_RL_SUPERVISOR_ID",
     "PRIME_RL_OBSERVATION_DIR",
     "PRIME_RL_OBSERVATION_ID",
@@ -119,7 +120,11 @@ def runtime_identity(root):
             f"Selected runtime imports {module} outside the pinned native checkout",
         )
         origins[module] = pin(expected)
-    return {"python_executable": str(Path(sys.executable).resolve()), "module_origins": origins}
+    return {
+        "python_executable": str(Path(sys.executable).absolute()),
+        "python_prefix": sys.prefix,
+        "module_origins": origins,
+    }
 
 
 def prepare_run(directory):
@@ -331,7 +336,8 @@ def join_completion(rows, observation_id, configured, runtime=None):
         if runtime is not None:
             need(
                 rank_rows[0]["payload"].get("trainer_module") == runtime["module_origins"]["prime_rl.trainer.rl.train"]
-                and rank_rows[0]["payload"].get("python_executable") == runtime["python_executable"],
+                and rank_rows[0]["payload"].get("python_executable") == runtime["python_executable"]
+                and rank_rows[0]["payload"].get("python_prefix") == runtime["python_prefix"],
                 f"Rank {rank} executed a different trainer source or Python interpreter",
             )
         step_rows = rank_rows[1:-2]
