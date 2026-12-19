@@ -149,7 +149,15 @@ def prepare_run(directory):
         "Prepared completion requires one managed inference service",
     )
     need(
-        config.weight_broadcast.type == "filesystem" and config.inference.weight_update_consistency == "request_drain",
+        config.deployment.num_train_gpus > 0 and config.deployment.num_infer_gpus > 0,
+        "Prepared completion requires positive trainer and inference GPU counts",
+    )
+    need(
+        all(
+            component.weight_broadcast is not None and component.weight_broadcast.type == "filesystem"
+            for component in (config.trainer, config.inference, config.orchestrator)
+        )
+        and config.inference.weight_update_consistency == "request_drain",
         "Prepared completion requires filesystem request_drain observation",
     )
     trainer = config.trainer
@@ -467,7 +475,17 @@ def main():
         report = run(args.prepared, args.timeout_seconds)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.error(str(error))
-    print(json.dumps(report, indent=2, sort_keys=True))
+    summary = {
+        "status": report["status"],
+        "completion_report": str(Path(report["prepared"]["directory"]) / "run-completion.json"),
+        "parent": report["parent"]["directory"],
+        "optimizer_steps_observed": None if report["updates"] is None else report["updates"]["steps"],
+        "qualification": report["qualification"],
+        "qualified": report["qualified"],
+        "release_eligible": report["release_eligible"],
+        "failure": report["failure"],
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
     if report["status"] != "completed":
         raise SystemExit(1)
 

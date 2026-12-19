@@ -79,6 +79,26 @@ def test_exported_native_source_needs_no_git_checkout(tmp_path, monkeypatch):
         prepared.source_inventory()
 
 
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_cli_prints_concise_receipt_pointer_not_large_inventories(bundle, monkeypatch, capsys, status):
+    output, _, _ = bundle
+    report = prepared.prepare_run(output)
+    report["status"] = status
+    report["failure"] = None if status == "completed" else "retained failure"
+    monkeypatch.setattr(prepared, "run", lambda directory, timeout: report)
+    monkeypatch.setattr(sys, "argv", ["run_prepared", str(output), "--timeout-seconds", "30"])
+    if status == "failed":
+        with pytest.raises(SystemExit) as error:
+            prepared.main()
+        assert error.value.code == 1
+    else:
+        prepared.main()
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["completion_report"] == str(output / "run-completion.json")
+    assert summary["status"] == status and summary["qualified"] is False
+    assert "files" not in summary and "source" not in summary
+
+
 @pytest.mark.parametrize("change", ["weight", "tokenizer", "extra", "config", "effective", "relocate", "existing"])
 def test_preflight_refuses_changed_assets_and_existing_outputs(bundle, change, tmp_path):
     output, parent, _ = bundle
@@ -107,6 +127,32 @@ def test_configuration_only_preparation_still_works_but_requires_parent_for_laun
     prepare(*paths, new)
     with pytest.raises(ValueError, match="--pin-parent"):
         prepared.prepare_run(new)
+
+
+def test_component_owned_filesystem_config_uses_resolved_native_values(bundle):
+    output, _, paths = bundle
+    science = tomllib.loads(paths[0].read_text())
+    broadcast = science.pop("weight_broadcast")
+    for component in ("trainer", "inference", "orchestrator"):
+        science[component]["weight_broadcast"] = broadcast
+    paths[0].write_text(tomli_w.dumps(science))
+    new = output.parent / "component-owned"
+    prepare(*paths, new, pin_parent=True)
+    report = prepared.prepare_run(new)
+    assert report["configured"]["max_steps"] == 2
+
+
+@pytest.mark.parametrize("field", ["num_train_gpus", "num_infer_gpus"])
+def test_empty_component_gpu_allocation_fails_before_launch(bundle, field):
+    output, _, paths = bundle
+    site = tomllib.loads(paths[2].read_text())
+    site["deployment"][field] = 0
+    paths[2].write_text(tomli_w.dumps(site))
+    new = output.parent / "empty-allocation"
+    with pytest.raises(ValueError):
+        prepare(*paths, new, pin_parent=True)
+        prepared.prepare_run(new)
+    assert not (new / "run-completion.json").exists()
 
 
 def test_fp32_readback_is_native_derived_and_pinned_before_training(bundle):
