@@ -25,18 +25,26 @@ The trainer requires eager HF `flash_attention_2` and BF16 compute. Provider
 hashes identify the actual loaded extension and Python interface on both sides.
 
 For a separately selected matched BLAS diagnostic, add
-`"diagnostic_blas_preference": "cublas"` to the ordinary parity request. This
+`"diagnostic_blas_preference": "cublas"` and
+`"diagnostic_sampler_linear": "torch"` to the ordinary parity request. This
 native request option requires shared FA2 and is copied into both trainer and
 sampler runtime profiles. It has no production configuration default. On ROCm,
 the public PyTorch `cublas` preference selects the hipBLAS family; the actual
 getter must change from `_BlasBackend.Cublaslt` to `_BlasBackend.Cublas`.
+The second intervention sets `VLLM_ROCM_USE_SKINNY_GEMM=0` only in the owned
+sampler child's copied environment before vLLM import and environment caching.
+The plan records its inherited and selected values. The parent environment and
+all other child variables remain inherited. Startup profiling therefore already
+uses the skinny-disabled sampler setting, while BLAS preference activation still
+follows the acknowledged load. This is a combined intervention, not BLAS-only
+causal evidence.
 
 The preference activates after the acknowledged physical model load in each
 dedicated process. It remains active across sampler A/B/B reloads and throughout
 each trainer phase, including backward, activation recomputation and the native
 zero-learning-rate optimizer step. It does not change compute, optimization or
 reduction dtypes, the existing FP32 head, provider, input cohort or thresholds.
-Startup profiling before activation retains the ordinary preference. The process
+Startup profiling before activation retains the ordinary BLAS preference. The process
 is discarded on completion or failure; no preference-restoration claim is made.
 Do not reuse these diagnostic processes for serving or ordinary training.
 
@@ -90,6 +98,19 @@ active forward receipt. Rejected trainer observations are journaled before
 validation; sampler observations are journaled before the controller validates
 them. Missing or drifting preferences fail the diagnostic. Process shutdown
 receipts do not prove OS semaphore cleanup.
+
+Both roles require the actual `torch.cuda.tunable.is_enabled()` getter to be
+false and retain its value plus BLAS/TunableOp environment variables at activation
+and each observation. Trainer ranks are checked against the initialized process
+group and journal PID. Sampler receipts retain actual skinny/AITER/tgemm/triton
+flags, all projection-method coverage, Q apply and FP32-head source pins. Active
+AITER paths are rejected; false and the pinned unsupported-platform `None`
+results are distinguished from other values. The reviewed vLLM dispatch and
+apply source hashes, with these bypasses disabled, establish the PyTorch linear
+fallback for both prefill and q=1 decode. This does not identify the selected HIP
+library algorithm. Those source pins deliberately reject another vLLM revision.
+The retained head quant-method pin is inventory evidence; the unchanged FP32-head
+`_get_logits` implementation calls `torch.mm` directly rather than that method.
 
 Serial complete prefill requires one dense call per layer. A rollout of `N`
 generated tokens requires that prefill plus `N-1` varlen calls, processing

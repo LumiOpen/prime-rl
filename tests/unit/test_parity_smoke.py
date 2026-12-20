@@ -133,6 +133,7 @@ def test_shared_fa2_native_option_propagates_without_touching_training_controls(
     request_data["devices"]["sampler"] = [4]
     if blas_preference is not None:
         request_data["diagnostic_blas_preference"] = blas_preference
+        request_data["diagnostic_sampler_linear"] = "torch"
     options = {"provider_sha256": "a" * 64, "interface_sha256": "b" * 64}
     config_path = Path(request_data["inference"])
     config = tomllib.loads(config_path.read_text())
@@ -143,6 +144,7 @@ def test_shared_fa2_native_option_propagates_without_touching_training_controls(
     plan = smoke.prepare(request_data, root)
     assert diagnostic_options(plan) == options
     assert plan.get("diagnostic_blas_preference") == blas_preference
+    assert plan.get("diagnostic_sampler_linear") == ("torch" if blas_preference else None)
     for role in ("trainer", "sampler"):
         assert plan["runtime"][role]["effective_config"].get("diagnostic_blas_preference") == blas_preference
     effective = json.loads((root / "effective-configs.json").read_text())

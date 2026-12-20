@@ -275,6 +275,12 @@ def runtime_profiles(provenance, trainer, inference, devices, *, diagnostic_blas
         }
         if diagnostic_blas_preference is not None:
             effective["diagnostic_blas_preference"] = diagnostic_blas_preference
+            if role == "sampler":
+                effective["diagnostic_sampler_linear"] = "torch"
+                effective["diagnostic_linear_environment"] = {
+                    "before": os.environ.get("VLLM_ROCM_USE_SKINNY_GEMM"),
+                    "selected": "0",
+                }
         if role == "trainer":
             effective["native_model_config"] = {k: v for k, v in model.items() if k != "name"}
             effective["native_trainer_config"] = {k: v for k, v in trainer.items() if k not in ("model", "output_dir")}
@@ -302,6 +308,14 @@ def validate_request(request):
     from prime_rl.utils.parity_blas import validate_option
 
     validate_option(request.get("diagnostic_blas_preference"))
+    capture.require(
+        (request.get("diagnostic_blas_preference") is None and request.get("diagnostic_sampler_linear") is None)
+        or (
+            request.get("diagnostic_blas_preference") == "cublas"
+            and request.get("diagnostic_sampler_linear") == "torch"
+        ),
+        "Select both matched BLAS and explicit sampler torch-linear diagnostics",
+    )
     validate_producer_revisions(request["runtime"])
     capture.block0_positions(request)
     capture.attention_layers(request)
@@ -408,6 +422,7 @@ def prepare(request, output):
     }
     if request.get("diagnostic_blas_preference") is not None:
         plan["diagnostic_blas_preference"] = request["diagnostic_blas_preference"]
+        plan["diagnostic_sampler_linear"] = request["diagnostic_sampler_linear"]
     if capture.hidden_vectors_enabled(request):
         plan["capture_hidden_vectors"] = True
     if capture.attention_layers(request):
@@ -616,11 +631,15 @@ def run(request, root, plan):
     processes, receipts, cleanup_errors = [], [], []
 
     def launch(name, argv, role, extra):
+        from prime_rl.utils.parity_blas import diagnostic_environment
+
         return start_owned(
             name,
             argv,
             role,
-            {**devices_environment(request["devices"][role]), **environment, **extra},
+            diagnostic_environment(
+                plan, role, {**devices_environment(request["devices"][role]), **environment, **extra}
+            ),
             root,
             processes,
             receipts,

@@ -232,12 +232,17 @@ The paged-KV gather path supplies no serving-performance claim. Do not loosen
 tolerances or change trainer optimization/reduction dtypes to obtain a pass.
 
 If that ordinary request explicitly selects `diagnostic_blas_preference="cublas"`,
-require the same selection in both native runtime profiles. Check actual sampler
+it must also select `diagnostic_sampler_linear="torch"`. Require the same BLAS
+selection in both native runtime profiles, the declared sampler-only skinny
+disable before child import, actual TunableOp disabled getters, and inactive
+AITER/tgemm/triton bypasses with pinned dispatch/apply/head sources. Check actual sampler
 getter receipts across all A/B/B loads and request boundaries, and every trainer
 rank's activation/forward/optimizer receipts in each phase. This preference lasts
 for the owned diagnostic process, including trainer backward and recomputation;
 forced termination does not establish restoration or OS semaphore cleanup. Keep
 the inherited parent/child runtime environment and original numerical criteria.
+The sampler skinny variable is the sole declared child-environment exception;
+retain its inherited and selected values. Treat this as a combined intervention.
 No ordinary training, serving-performance or numerical-correctness claim follows
 from matched preferences alone.
 

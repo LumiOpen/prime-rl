@@ -109,6 +109,11 @@ class SharedFA2ParityWorker(FileSystemWeightUpdateWorker):
             }
         )
         self._shared_fa2 = SharedFA2Attention(instances, flash_attn_func, flash_attn_varlen_func)
+        if requested_preference(plan) is not None:
+            from prime_rl.utils.parity_blas import sampler_linear_controls, validate_sampler_linear_controls
+
+            self._shared_fa2_receipt["linear_controls"] = sampler_linear_controls(model)
+            validate_sampler_linear_controls(self._shared_fa2_receipt["linear_controls"])
         return loaded
 
     @rpc_metadata
@@ -130,5 +135,8 @@ class SharedFA2ParityWorker(FileSystemWeightUpdateWorker):
         state = {"enabled": True, "receipt": receipt, "calls": adapter.calls}
         preference = getattr(self, "_parity_blas_preference", None)
         if preference is not None:
+            from prime_rl.utils.parity_blas import sampler_linear_controls
+
             state["blas_preference"] = preference.observe(worker_state(self))
+            state["linear_controls"] = sampler_linear_controls(self.model_runner.model)
         return copy.deepcopy(state)

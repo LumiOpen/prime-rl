@@ -334,6 +334,7 @@ async def sampler_cleanup(engine, journal):
 class Journal:
     def __init__(self, plan, phase, role, engine, prior_phase=None, *, root=None):
         self.plan, self.phase, self.role, self.engine = plan, phase, role, engine
+        self.pid = os.getpid()
         self.spec = plan["phases"][phase]
         self.sequence, self.previous, self.ack, self.active = 0, None, None, None
         self.failed = False
@@ -352,7 +353,7 @@ class Journal:
                 "simulation": plan["simulation"],
                 "capture_code": file_digest(__file__),
                 "host": socket.gethostname(),
-                "pid": os.getpid(),
+                "pid": self.pid,
                 "prior_phase": prior_phase,
             },
         )

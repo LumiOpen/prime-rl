@@ -64,12 +64,15 @@ def validate_state(states, loaded, options, *, blas_preference=None):
         "Shared FA2 provider differs from the explicit plan",
     )
     if blas_preference is not None:
+        from prime_rl.utils.parity_blas import validate_sampler_linear_controls
         from prime_rl.utils.parity_blas import validate_state as validate_blas
 
         require(
             blas_preference == "cublas" and "blas_preference" in state, "Missing diagnostic BLAS preference receipt"
         )
         validate_blas(state["blas_preference"], role="sampler", rank=load["rank"], load=load)
+        validate_sampler_linear_controls(state["linear_controls"])
+        require(state["linear_controls"] == receipt["linear_controls"], "Diagnostic sampler linear controls changed")
     else:
         require("blas_preference" not in state, "Unrequested diagnostic BLAS preference")
     count = receipt["layers"]
