@@ -196,6 +196,14 @@ Keep checkpoint and sampler generation fixed across full/short/full and reversed
 requests. Join copied rows by token IDs, positions and native forward/load receipts;
 the first differing boundary is localization evidence, not a numerical fix.
 
+When that boundary is a linear projection, follow
+[the full native linear operand contract](../../../scripts/parity_diagnostics/LINEAR_OPERANDS.md).
+Retain actual Q/O input/output and resident weights under the same load receipt,
+observe the executed terminal call, and keep the selected-row evidence. Replay
+the full retained input and its exact prefix before changing any numerical knob.
+Any optional BF16 reduction flag intervention belongs to a labeled replay arm
+with guaranteed restoration; it is not a production setting change.
+
 Set each native parity request's trainer and sampler `producer_revision` to the
 exact 40-character lowercase Git commit containing the executed source. Keep
 archive hashes and diagnostic labels in separate source receipts. Native
