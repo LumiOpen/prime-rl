@@ -10,6 +10,7 @@ from safetensors.torch import load_file
 from prime_rl.utils.linear_operand_probe import (
     LinearOperandObserver,
     bf16_reduction_diagnostic,
+    linear_runtime_controls,
     observe_terminals,
 )
 
@@ -65,6 +66,15 @@ def test_bf16_replay_intervention_restores_even_after_failure():
             assert torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction is False
             raise RuntimeError("failed replay")
     assert torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction == original
+
+
+def test_linear_runtime_observation_preserves_controls(monkeypatch):
+    before = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    monkeypatch.setenv("TORCH_BLAS_PREFER_HIPBLASLT", "0")
+    observed = linear_runtime_controls()
+    assert observed["environment"]["TORCH_BLAS_PREFER_HIPBLASLT"] == "0"
+    assert observed["torch"] == torch.__version__
+    assert torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction == before
 
 
 class LinearMethod:

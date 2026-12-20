@@ -3,6 +3,7 @@
 import hashlib
 import inspect
 import json
+import os
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -122,6 +123,33 @@ def native_terminal_context():
         "fp16_reduced_precision_reduction": torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
         "float32_matmul_precision": torch.get_float32_matmul_precision(),
         "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "linear_runtime": linear_runtime_controls(),
+    }
+
+
+def linear_runtime_controls():
+    """Observe current linear environment/backend context without changing it."""
+    preferred = getattr(torch.backends.cuda, "preferred_blas_library", None)
+    environment = {
+        name: os.environ.get(name)
+        for name in (
+            "TORCH_BLAS_PREFER_HIPBLASLT",
+            "HIPBLASLT_TUNING_OVERRIDE_FILE",
+            "VLLM_BATCH_INVARIANT",
+            "VLLM_ROCM_USE_SKINNY_GEMM",
+            "VLLM_ROCM_USE_AITER",
+            "VLLM_ROCM_USE_AITER_LINEAR",
+        )
+    }
+    tuning = environment["HIPBLASLT_TUNING_OVERRIDE_FILE"]
+    return {
+        "torch": torch.__version__,
+        "hip": torch.version.hip,
+        "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "preferred_blas_backend_supported": preferred is not None,
+        "preferred_blas_backend": str(preferred()) if preferred is not None else None,
+        "environment": environment,
+        "hipblaslt_tuning_sha256": hashlib.sha256(Path(tuning).read_bytes()).hexdigest() if tuning else None,
     }
 
 

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from safetensors.torch import load_file, save
 from prime_rl.utils.attention_observer import layout, same_bytes
 from prime_rl.utils.linear_operand_probe import (
     bf16_reduction_diagnostic,
+    linear_runtime_controls,
     native_terminal_context,
     observe_terminals,
     require,
@@ -253,6 +255,12 @@ def main():
     )
     args.output.mkdir(parents=True, exist_ok=False)
     before = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    execution = {
+        "scheduler": {name: os.environ.get(name) for name in ("SLURM_JOB_ID", "SLURM_STEP_ID")},
+        "linear_runtime": linear_runtime_controls(),
+        "bf16_reduced_precision_reduction": before,
+    }
+    write(args.output / "execution.json", execution)
     try:
         with torch.inference_mode():
             results = [
@@ -280,6 +288,7 @@ def main():
                 "reports": len(results),
                 "source_sha256": sha(Path(__file__)),
                 "flag_restored": True,
+                "execution_sha256": sha(args.output / "execution.json"),
                 "scope": "Completion is not numerical equality; retain and independently review every raw comparison.",
             },
         )
