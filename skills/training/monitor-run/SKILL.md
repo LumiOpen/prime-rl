@@ -231,6 +231,16 @@ and actual decode coverage; retain raw per-token comparisons and rejected cases.
 The paged-KV gather path supplies no serving-performance claim. Do not loosen
 tolerances or change trainer optimization/reduction dtypes to obtain a pass.
 
+If that ordinary request explicitly selects `diagnostic_blas_preference="cublas"`,
+require the same selection in both native runtime profiles. Check actual sampler
+getter receipts across all A/B/B loads and request boundaries, and every trainer
+rank's activation/forward/optimizer receipts in each phase. This preference lasts
+for the owned diagnostic process, including trainer backward and recomputation;
+forced termination does not establish restoration or OS semaphore cleanup. Keep
+the inherited parent/child runtime environment and original numerical criteria.
+No ordinary training, serving-performance or numerical-correctness claim follows
+from matched preferences alone.
+
 For a predeclared diagnostic, use
 [`diagnostic_supervision.supervise`](../../../scripts/parity_diagnostics/SUPERVISION.md)
 with the prepared inspector and native command. Keep scientific thresholds in the

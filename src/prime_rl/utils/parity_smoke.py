@@ -161,6 +161,8 @@ def native_configs(request, root, checkpoints):
     inference["output_dir"] = str(root / "sampler")
     inference["parallel"] = {"tp": len(request["devices"]["sampler"]), "dp": 1}
     infer = InferenceConfig.model_validate(inference)
+    if request.get("diagnostic_blas_preference") is not None:
+        capture.require(infer.shared_fa2_diagnostic is not None, "Diagnostic BLAS preference requires shared FA2")
     if infer.shared_fa2_diagnostic is not None:
         capture.require(
             not capture.attention_layers(request), "Shared FA2 diagnostic excludes attention operand observers"
@@ -218,7 +220,7 @@ def validate_producer_revisions(provenance):
         )
 
 
-def runtime_profiles(provenance, trainer, inference, devices):
+def runtime_profiles(provenance, trainer, inference, devices, *, diagnostic_blas_preference=None):
     """Project native resolved controls; the site supplies only runtime identity/facts."""
     validate_producer_revisions(provenance)
     result = {}
@@ -271,6 +273,8 @@ def runtime_profiles(provenance, trainer, inference, devices):
             "hardware": facts["hardware"],
             "distributed_layout": {"processes": len(devices[role]), "nodes": 1},
         }
+        if diagnostic_blas_preference is not None:
+            effective["diagnostic_blas_preference"] = diagnostic_blas_preference
         if role == "trainer":
             effective["native_model_config"] = {k: v for k, v in model.items() if k != "name"}
             effective["native_trainer_config"] = {k: v for k, v in trainer.items() if k not in ("model", "output_dir")}
@@ -295,6 +299,9 @@ def runtime_profiles(provenance, trainer, inference, devices):
 
 
 def validate_request(request):
+    from prime_rl.utils.parity_blas import validate_option
+
+    validate_option(request.get("diagnostic_blas_preference"))
     validate_producer_revisions(request["runtime"])
     capture.block0_positions(request)
     capture.attention_layers(request)
@@ -373,7 +380,13 @@ def prepare(request, output):
         len(request["devices"]["trainer"]),
         request["completion_tokens"],
     )
-    runtime = runtime_profiles(request["runtime"], train, inference, request["devices"])
+    runtime = runtime_profiles(
+        request["runtime"],
+        train,
+        inference,
+        request["devices"],
+        diagnostic_blas_preference=request.get("diagnostic_blas_preference"),
+    )
     checkpoints = {key: snapshot(request["checkpoints"][key], output / key) for key in ("A", "B")}
     capture.require(
         capture.digest(checkpoints["A"]["files"]) != capture.digest(checkpoints["B"]["files"]),
@@ -393,6 +406,8 @@ def prepare(request, output):
         "chat_template": capture.digest(template),
         "phases": {},
     }
+    if request.get("diagnostic_blas_preference") is not None:
+        plan["diagnostic_blas_preference"] = request["diagnostic_blas_preference"]
     if capture.hidden_vectors_enabled(request):
         plan["capture_hidden_vectors"] = True
     if capture.attention_layers(request):

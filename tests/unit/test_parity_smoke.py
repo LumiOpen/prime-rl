@@ -119,7 +119,10 @@ def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
         smoke.prepare(request, root)
 
 
-def test_shared_fa2_native_option_propagates_without_touching_training_controls(request_data, tmp_path):
+@pytest.mark.parametrize("blas_preference", [None, "cublas"])
+def test_shared_fa2_native_option_propagates_without_touching_training_controls(
+    request_data, tmp_path, blas_preference
+):
     import tomllib
 
     import tomli_w
@@ -128,6 +131,8 @@ def test_shared_fa2_native_option_propagates_without_touching_training_controls(
     from prime_rl.utils.shared_fa2_parity import diagnostic_options
 
     request_data["devices"]["sampler"] = [4]
+    if blas_preference is not None:
+        request_data["diagnostic_blas_preference"] = blas_preference
     options = {"provider_sha256": "a" * 64, "interface_sha256": "b" * 64}
     config_path = Path(request_data["inference"])
     config = tomllib.loads(config_path.read_text())
@@ -137,6 +142,9 @@ def test_shared_fa2_native_option_propagates_without_touching_training_controls(
     root = tmp_path / "shared"
     plan = smoke.prepare(request_data, root)
     assert diagnostic_options(plan) == options
+    assert plan.get("diagnostic_blas_preference") == blas_preference
+    for role in ("trainer", "sampler"):
+        assert plan["runtime"][role]["effective_config"].get("diagnostic_blas_preference") == blas_preference
     effective = json.loads((root / "effective-configs.json").read_text())
     native = InferenceConfig.model_validate(effective["inference"])
     assert native.to_vllm().additional_config["shared_fa2_diagnostic"] == options
@@ -405,10 +413,25 @@ def test_environment_uses_one_selector(monkeypatch):
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "4,5,6,7")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("PYTHONPATH", "/pinned/native/src:/pinned/corrected-fa2")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/pinned/rocm/lib")
+    monkeypatch.setenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE")
+    parent = os.environ.copy()
     env = smoke.devices_environment([0, 1])
     assert "CUDA_VISIBLE_DEVICES" not in env and "HIP_VISIBLE_DEVICES" not in env
     assert env["ROCR_VISIBLE_DEVICES"] == "4,5"
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "0,1,2,3"
+    changed_keys = {
+        "ROCR_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "GPU_DEVICE_ORDINAL",
+        "PYTHONDONTWRITEBYTECODE",
+    }
+    assert {k: v for k, v in env.items() if k not in changed_keys} == {
+        k: v for k, v in parent.items() if k not in changed_keys
+    }
+    assert dict(os.environ) == parent
     with pytest.raises(ValueError, match="outside"):
         smoke.devices_environment([4])
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "9")

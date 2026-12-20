@@ -66,6 +66,12 @@ class SharedFA2ParityWorker(FileSystemWeightUpdateWorker):
             del self._shared_fa2
         loaded = super()._update_weights_from_path(weight_path, capture_phase, load_nonce)
         require(loaded is not None, "Shared FA2 requires an acknowledged native load")
+        from prime_rl.utils.parity_blas import ProcessBlasPreference, requested_preference, validate_state
+
+        if requested_preference(plan) is not None:
+            if not hasattr(self, "_parity_blas_preference"):
+                self._parity_blas_preference = ProcessBlasPreference(role="sampler", rank=self.rank)
+            validate_state(self._parity_blas_preference.observe(loaded), role="sampler", rank=self.rank, load=loaded)
         provider = compiled_provider_receipt(options["provider_sha256"], options["interface_sha256"])
         model = self.model_runner.model
         controls = self._shared_controls(plan)
@@ -121,4 +127,8 @@ class SharedFA2ParityWorker(FileSystemWeightUpdateWorker):
             and all(instance.forward is adapter.wrappers[index] for index, instance in adapter.instances.items()),
             "Shared FA2 all-layer wrapper ownership changed",
         )
-        return copy.deepcopy({"enabled": True, "receipt": receipt, "calls": adapter.calls})
+        state = {"enabled": True, "receipt": receipt, "calls": adapter.calls}
+        preference = getattr(self, "_parity_blas_preference", None)
+        if preference is not None:
+            state["blas_preference"] = preference.observe(worker_state(self))
+        return copy.deepcopy(state)

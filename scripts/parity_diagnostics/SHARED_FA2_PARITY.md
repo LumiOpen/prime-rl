@@ -24,6 +24,22 @@ Set `vllm_extra.model_impl="transformers"`,
 The trainer requires eager HF `flash_attention_2` and BF16 compute. Provider
 hashes identify the actual loaded extension and Python interface on both sides.
 
+For a separately selected matched BLAS diagnostic, add
+`"diagnostic_blas_preference": "cublas"` to the ordinary parity request. This
+native request option requires shared FA2 and is copied into both trainer and
+sampler runtime profiles. It has no production configuration default. On ROCm,
+the public PyTorch `cublas` preference selects the hipBLAS family; the actual
+getter must change from `_BlasBackend.Cublaslt` to `_BlasBackend.Cublas`.
+
+The preference activates after the acknowledged physical model load in each
+dedicated process. It remains active across sampler A/B/B reloads and throughout
+each trainer phase, including backward, activation recomputation and the native
+zero-learning-rate optimizer step. It does not change compute, optimization or
+reduction dtypes, the existing FP32 head, provider, input cohort or thresholds.
+Startup profiling before activation retains the ordinary preference. The process
+is discarded on completion or failure; no preference-restoration claim is made.
+Do not reuse these diagnostic processes for serving or ordinary training.
+
 Use the ordinary entry point in an already authorized allocation:
 
 ```bash
@@ -64,6 +80,17 @@ are emitted before coverage validation so rejected observations remain visible.
 Each trainer journal has a `shared_fa2_trainer_provider` event binding the
 actual Transformers FA2 dispatch and compiled provider to its load receipt.
 
+When the BLAS option is selected, every sampler start/end state additionally
+contains `blas_preference`, joined to the immutable load, actual rank/PID and
+native helper source. Each trainer rank emits `blas_preference_activated`,
+`blas_preference_forward_start`, `blas_preference_forward_end`,
+`blas_preference_optimizer_start` and `blas_preference_optimizer_complete`.
+These bind actual getter values to the phase, native load acknowledgment and
+active forward receipt. Rejected trainer observations are journaled before
+validation; sampler observations are journaled before the controller validates
+them. Missing or drifting preferences fail the diagnostic. Process shutdown
+receipts do not prove OS semaphore cleanup.
+
 Serial complete prefill requires one dense call per layer. A rollout of `N`
 generated tokens requires that prefill plus `N-1` varlen calls, processing
 `prompt_length+N-1` query tokens per layer. All layers must agree exactly.
@@ -85,6 +112,10 @@ exports, journals, process status, accepted and rejected cases, and the original
 per-token comparisons. Apply the authored thresholds and coverage criteria
 independently to fixed A, reloaded B and rollout B. Dense prefill agreement does
 not establish q=1 varlen agreement with a full-sequence trainer reduction.
+Likewise, a matching BLAS preference or exact prefix comparison does not establish
+numerical correctness, an actual selected HIP kernel, arbitrary-training accuracy
+or three-phase parity. The preference applies to all eligible GEMMs in each role,
+including the existing FP32-head path; it does not isolate Q/O projections.
 
 The [paged-backend investigation](SHARED_FA2_BACKENDS.md) describes a separate
 serving candidate and the additional tests it needs.

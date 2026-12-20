@@ -41,9 +41,12 @@ def trainer_provider(journal, config, model):
             "loaded_receipt": journal.ack["receipt"],
         },
     )
+    from prime_rl.utils.parity_blas import observe_trainer
+
+    observe_trainer(journal, "activated", activate=True)
 
 
-def validate_state(states, loaded, options):
+def validate_state(states, loaded, options, *, blas_preference=None):
     require(len(states) == len(loaded) == 1, "Shared FA2 diagnostic requires one actual worker")
     state, load = states[0], loaded[0]
     receipt = state["receipt"]
@@ -60,6 +63,15 @@ def validate_state(states, loaded, options):
         and provider["use_triton_rocm"] is False,
         "Shared FA2 provider differs from the explicit plan",
     )
+    if blas_preference is not None:
+        from prime_rl.utils.parity_blas import validate_state as validate_blas
+
+        require(
+            blas_preference == "cublas" and "blas_preference" in state, "Missing diagnostic BLAS preference receipt"
+        )
+        validate_blas(state["blas_preference"], role="sampler", rank=load["rank"], load=load)
+    else:
+        require("blas_preference" not in state, "Unrequested diagnostic BLAS preference")
     count = receipt["layers"]
     calls = {int(index): row for index, row in state["calls"].items()}
     require(
@@ -101,7 +113,11 @@ async def observe(engine, journal, event, *, output_tokens=None):
         "shared_fa2_" + event,
         {"workers": states, "forward_start_receipt": journal.active["receipt"]},
     )
-    state = validate_state(states, journal.ack["payload"]["workers"], options)
+    from prime_rl.utils.parity_blas import requested_preference
+
+    state = validate_state(
+        states, journal.ack["payload"]["workers"], options, blas_preference=requested_preference(journal.plan)
+    )
     if event == "worker_state_start":
         journal._shared_fa2_start = state
         return

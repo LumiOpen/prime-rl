@@ -730,6 +730,9 @@ def trainer_forward_start(journal, step, micro_step, sequence_lengths):
     if journal is not None:
         require(len(sequence_lengths) == 1, "packed multi-sequence probes unsupported by initial capture")
         journal.start_forward({"step": step, "micro_step": micro_step, "sequence_lengths": sequence_lengths})
+        from prime_rl.utils.parity_blas import observe_trainer
+
+        observe_trainer(journal, "forward_start")
         observer = getattr(journal, "_hidden_observer", None)
         if observer is not None:
             observer.set_context(forward_observation_context(journal, step=step, micro_step=micro_step))
@@ -739,6 +742,9 @@ def trainer_forward_end(journal):
     if journal is None:
         return None
     require(journal.active and journal.active["event"] == "forward_start", "forward completion without start")
+    from prime_rl.utils.parity_blas import observe_trainer
+
+    observe_trainer(journal, "forward_end")
     observer = getattr(journal, "_hidden_observer", None)
     if observer is not None:
         observer.clear_context(journal.active["receipt"])
@@ -747,6 +753,9 @@ def trainer_forward_end(journal):
 
 def trainer_optimizer(journal, optimizer):
     if journal is not None:
+        from prime_rl.utils.parity_blas import observe_trainer
+
+        observe_trainer(journal, "optimizer_start")
         require(
             all(group["lr"] == 0 for group in optimizer.param_groups), "optimizer learning rate changed during capture"
         )
@@ -769,6 +778,9 @@ def trainer_export(journal, record, context, temperatures):
 
 def trainer_optimizer_complete(journal, optimizer):
     if journal is not None:
+        from prime_rl.utils.parity_blas import observe_trainer
+
+        observe_trainer(journal, "optimizer_complete")
         require(
             all(group["lr"] == 0 for group in optimizer.param_groups), "optimizer learning rate changed during step"
         )
