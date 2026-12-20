@@ -323,9 +323,21 @@ vllm.v1.utils.run_api_server_worker_proc = custom_run_api_server_worker_proc
 def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | None = None):
     """Resolve the same native engine arguments for serving and diagnostics."""
     namespace = config.to_vllm()
+    if config.shared_fa2_diagnostic is not None:
+        from prime_rl.utils.parity_capture import require, settings
+        from prime_rl.utils.shared_fa2_parity import diagnostic_options
+
+        selected = settings()
+        require(selected is not None, "Shared FA2 diagnostic requires an ordinary parity_smoke plan")
+        require(
+            diagnostic_options(selected[0]) == config.shared_fa2_diagnostic.model_dump(),
+            "Shared FA2 diagnostic differs from the native parity plan",
+        )
     if vllm_extra:
         for key, value in vllm_extra.items():
-            if key == "additional_config" and (config.enable_hf_qwen3_rms_norm or config.preserve_hf_qwen3_ops):
+            if key == "additional_config" and (
+                config.enable_hf_qwen3_rms_norm or config.preserve_hf_qwen3_ops or config.shared_fa2_diagnostic
+            ):
                 for name, enabled in (
                     ("hf_qwen3_rms_norm", config.enable_hf_qwen3_rms_norm),
                     ("preserve_hf_qwen3_ops", config.preserve_hf_qwen3_ops),
@@ -334,6 +346,11 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
                         raise ValueError(f"vllm_extra cannot disable {name}")
                 value = {**getattr(namespace, "additional_config", {}), **value}
             setattr(namespace, key, value)
+    if config.shared_fa2_diagnostic is not None:
+        require(
+            namespace.additional_config.get("shared_fa2_diagnostic") == config.shared_fa2_diagnostic.model_dump(),
+            "vllm_extra cannot replace shared_fa2_diagnostic",
+        )
 
     parser = FlexibleArgumentParser(description="vLLM OpenAI-Compatible RESTful API server.")
     parser = make_arg_parser(parser)
@@ -347,6 +364,8 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
 
     # Set the worker extension class based on the broadcast backend
     args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]
+    if config.shared_fa2_diagnostic is not None:
+        args.worker_extension_cls = "prime_rl.inference.vllm.worker.shared_fa2_parity.SharedFA2ParityWorker"
     return args
 
 

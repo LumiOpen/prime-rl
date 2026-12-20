@@ -160,6 +160,15 @@ def native_configs(request, root, checkpoints):
     inference["output_dir"] = str(root / "sampler")
     inference["parallel"] = {"tp": len(request["devices"]["sampler"]), "dp": 1}
     infer = InferenceConfig.model_validate(inference)
+    if infer.shared_fa2_diagnostic is not None:
+        capture.require(
+            not capture.attention_layers(request), "Shared FA2 diagnostic excludes attention operand observers"
+        )
+        capture.require(
+            training["model"]["attn"] == "flash_attention_2"
+            and training["model"].get("compute_dtype", "bfloat16") == "bfloat16",
+            "Shared FA2 diagnostic requires the BF16 FA2 trainer",
+        )
     capture.require(
         infer.slurm is None and infer.deployment.type == "single_node", "smoke uses the caller's local allocation"
     )
@@ -256,6 +265,12 @@ def runtime_profiles(provenance, trainer, inference, devices):
             effective["native_trainer_config"] = {k: v for k, v in trainer.items() if k not in ("model", "output_dir")}
         else:
             effective["native_inference_config"] = inference
+            if inference.get("shared_fa2_diagnostic") is not None:
+                effective["attention_intervention"] = {
+                    "kind": "shared_fa2_diagnostic",
+                    **inference["shared_fa2_diagnostic"],
+                    "scope": "All-layer BF16 FA2 diagnostic with paged-KV gather; no performance claim",
+                }
         result[role] = {k: v for k, v in facts.items() if k != "hardware"}
         result[role].update(
             engine="prime-rl-trainer" if role == "trainer" else "prime-rl-vllm",

@@ -189,6 +189,14 @@ For multi-node runs, trainer and inference processes are on separate nodes — u
 
 ### Bounded diagnostic supervision
 
+For an explicitly selected all-layer BF16 shared-FA2 parity capture, follow
+[the native diagnostic contract](../../../scripts/parity_diagnostics/SHARED_FA2_PARITY.md).
+Inspect separate intervention and trainer-provider journal events alongside the
+unchanged weight-load receipts. Require complete fixed/reloaded/rollout evidence
+and actual decode coverage; retain raw per-token comparisons and rejected cases.
+The paged-KV gather path supplies no serving-performance claim. Do not loosen
+tolerances or change trainer optimization/reduction dtypes to obtain a pass.
+
 For a predeclared diagnostic, use
 [`diagnostic_supervision.supervise`](../../../scripts/parity_diagnostics/SUPERVISION.md)
 with the prepared inspector and native command. Keep scientific thresholds in the

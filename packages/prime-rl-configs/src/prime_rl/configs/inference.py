@@ -86,6 +86,14 @@ class WeightBroadcastConfig(BaseConfig):
     """Weight broadcast transport."""
 
 
+class SharedFA2DiagnosticConfig(BaseConfig):
+    provider_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    """SHA256 of the actual compiled flash-attn provider."""
+
+    interface_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    """SHA256 of flash_attn.flash_attn_interface."""
+
+
 class CPUOffloadTier(BaseConfig):
     num_bytes: int = Field(..., gt=0)
     """CPU/DRAM offload capacity. For the ``native`` backend this is vLLM's aggregate ``cpu_bytes_to_use`` (scaled across workers internally). For the ``mooncake`` backend this is the per-node store client's DRAM segment (``-global_segment_size``)."""
@@ -425,6 +433,39 @@ class InferenceConfig(BaseConfig):
     preserve_hf_qwen3_ops: bool = False
     """Experimental Transformers-backend path retaining HF Qwen3 norm, GLU and RoPE operations while vLLM supplies attention and individual parallel linears. Requires model_impl=transformers in vllm_extra and eager, unquantized BF16/FP32. FP32 requires the native head, highest PyTorch matmul precision and TRITON_F32_DEFAULT=ieee. No numerical-equivalence claim."""
 
+    shared_fa2_diagnostic: SharedFA2DiagnosticConfig | None = None
+    """Explicit all-layer BF16 FA2 intervention for parity_smoke only. Installs after each acknowledged filesystem load; gathers paged KV with CPU metadata synchronization. No serving-performance or numerical-equivalence claim."""
+
+    @model_validator(mode="after")
+    def validate_shared_fa2_diagnostic(self):
+        if self.shared_fa2_diagnostic is None:
+            return self
+        if not (
+            self.model.dtype == "bfloat16"
+            and self.model.enforce_eager
+            and self.preserve_hf_qwen3_ops
+            and self.enable_fp32_lm_head
+            and not self.enable_prefix_caching
+            and not self.enable_lora
+            and self.quantization is None
+            and self.parallel.tp == self.parallel.dp == 1
+            and self.weight_broadcast.type == "filesystem"
+            and self.weight_update_consistency == "async"
+            and self.kv_cache_offload is None
+            and not self.use_pd_kv_transfer
+            and self.vllm_extra.get("model_impl") == "transformers"
+            and self.vllm_extra.get("attention_backend") == "TRITON_ATTN"
+            and self.vllm_extra.get("kv_cache_dtype", "auto") in ("auto", "bfloat16")
+            and self.vllm_extra.get("enable_chunked_prefill") is False
+        ):
+            raise ValueError(
+                "Shared FA2 diagnostic requires eager preserved-HF BF16, existing FP32 head, TP/DP1, "
+                "filesystem async reload, TRITON_ATTN, unquantized KV, no prefix cache/chunking/LoRA/offload"
+            )
+        if "shared_fa2_diagnostic" in self.vllm_extra.get("additional_config", {}):
+            raise ValueError("Select shared_fa2_diagnostic in native configuration, not vllm_extra")
+        return self
+
     @model_validator(mode="after")
     def validate_preserved_fp32(self):
         if self.preserve_hf_qwen3_ops and self.model.dtype == "float32":
@@ -685,6 +726,10 @@ class InferenceConfig(BaseConfig):
         if self.preserve_hf_qwen3_ops:
             existing = getattr(namespace, "additional_config", None) or {}
             existing["preserve_hf_qwen3_ops"] = True
+            rsetattr(namespace, "additional_config", existing)
+        if self.shared_fa2_diagnostic is not None:
+            existing = getattr(namespace, "additional_config", None) or {}
+            existing["shared_fa2_diagnostic"] = self.shared_fa2_diagnostic.model_dump()
             rsetattr(namespace, "additional_config", existing)
 
         # Remove chat_template if not set (vLLM doesn't accept None)

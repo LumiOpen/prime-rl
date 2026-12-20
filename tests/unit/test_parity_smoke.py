@@ -117,6 +117,43 @@ def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
         smoke.prepare(request, root)
 
 
+def test_shared_fa2_native_option_propagates_without_touching_training_controls(request_data, tmp_path):
+    import tomllib
+
+    import tomli_w
+
+    from prime_rl.configs.inference import InferenceConfig
+    from prime_rl.utils.shared_fa2_parity import diagnostic_options
+
+    request_data["devices"]["sampler"] = [4]
+    options = {"provider_sha256": "a" * 64, "interface_sha256": "b" * 64}
+    config_path = Path(request_data["inference"])
+    config = tomllib.loads(config_path.read_text())
+    config.update(enable_prefix_caching=False, preserve_hf_qwen3_ops=True, shared_fa2_diagnostic=options)
+    config["vllm_extra"]["model_impl"] = "transformers"
+    config_path.write_text(tomli_w.dumps(config))
+    root = tmp_path / "shared"
+    plan = smoke.prepare(request_data, root)
+    assert diagnostic_options(plan) == options
+    effective = json.loads((root / "effective-configs.json").read_text())
+    native = InferenceConfig.model_validate(effective["inference"])
+    assert native.to_vllm().additional_config["shared_fa2_diagnostic"] == options
+    for phase, trainer in effective["trainers"].items():
+        assert trainer["model"]["optimization_dtype"] == trainer["model"]["reduce_dtype"] == "float32"
+        assert trainer["model"]["compute_dtype"] == "bfloat16"
+        assert (
+            plan["phases"][phase]["tolerance"]
+            == request_data["tolerances"]["rollout" if phase == "rollout" else "fixed"]
+        )
+    for key, value in (("enable_prefix_caching", True), ("enable_fp32_lm_head", False)):
+        with pytest.raises(ValueError, match="Shared FA2"):
+            InferenceConfig.model_validate({**config, key: value})
+    config["shared_fa2_diagnostic"]["provider_sha256"] = "unpinned"
+    with pytest.raises(ValueError):
+        InferenceConfig.model_validate(config)
+    restore_permissions(root)
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -646,6 +683,7 @@ def test_shared_server_argument_translation_preserves_enabled_model_operations(s
     config = NS(
         enable_hf_qwen3_rms_norm=setting == "enable_hf_qwen3_rms_norm",
         preserve_hf_qwen3_ops=setting == "preserve_hf_qwen3_ops",
+        shared_fa2_diagnostic=None,
         weight_update_consistency="legacy",
         weight_broadcast=NS(type="filesystem"),
         to_vllm=lambda: NS(additional_config={feature: True}, model="parent"),

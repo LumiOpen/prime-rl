@@ -567,7 +567,7 @@ async def sampler_begin(engine, request, raw_request, params, lora):
     return journal
 
 
-async def observe_workers(engine, journal, event):
+async def observe_workers(engine, journal, event, *, output_tokens=None):
     try:
         observed = await engine.collective_rpc("parity_weight_state", args=())
         require(
@@ -576,6 +576,9 @@ async def observe_workers(engine, journal, event):
             "worker weights changed outside this acknowledged load",
         )
         journal.emit(event, {"workers": observed})
+        from prime_rl.utils.shared_fa2_parity import observe
+
+        await observe(engine, journal, event, output_tokens=output_tokens)
     except BaseException as error:
         journal.fail(error)
         raise
@@ -606,7 +609,7 @@ async def sampler_complete(engine, journal, output):
         require(completion.token_ids, "empty native rollout")
         tokens = prompt + list(completion.token_ids)
         scores = [None] * len(prompt) + selected_logprobs(completion.token_ids, completion.logprobs)
-    await observe_workers(engine, journal, "worker_state_end")
+    await observe_workers(engine, journal, "worker_state_end", output_tokens=tokens)
     context = journal.end_forward()
     journal.emit(
         "sampler_record",
@@ -678,6 +681,9 @@ def trainer_loaded(journal, config, model):
             ),
         },
     )
+    from prime_rl.utils.shared_fa2_parity import trainer_provider
+
+    trainer_provider(journal, config, model)
     if hidden_vectors_enabled(journal.plan):
         from prime_rl.utils.hidden_observer import HiddenObserver
 

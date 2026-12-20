@@ -1,0 +1,85 @@
+# All-layer shared-FA2 parity diagnostic
+
+This native inference option changes the sampler's attention computation after
+each acknowledged `parity_smoke` filesystem load. The trainer and sampler must
+import the same explicitly pinned compiled FA2 provider. BF16 model compute,
+the existing FP32 output head, trainer optimization/reduction dtypes, and authored
+numerical tolerances stay unchanged. The option is absent by default.
+
+In the inference TOML, alongside the existing eager preserved-HF dense Qwen3
+configuration, select:
+
+```toml
+[shared_fa2_diagnostic]
+provider_sha256 = "<64 lowercase hex characters for the compiled extension>"
+interface_sha256 = "<64 lowercase hex characters for flash_attn_interface.py>"
+```
+
+The bounded scope requires `model.dtype="bfloat16"`, `model.enforce_eager=true`,
+`preserve_hf_qwen3_ops=true`, `enable_fp32_lm_head=true`, TP/DP1, filesystem
+asynchronous updates, and no prefix caching, LoRA, quantization or KV offload.
+Set `vllm_extra.model_impl="transformers"`,
+`vllm_extra.attention_backend="TRITON_ATTN"`,
+`vllm_extra.enable_chunked_prefill=false`, and raw logprobs explicitly.
+The trainer requires eager HF `flash_attention_2` and BF16 compute. Provider
+hashes identify the actual loaded extension and Python interface on both sides.
+
+Use the ordinary entry point in an already authorized allocation:
+
+```bash
+uv run python -m prime_rl.utils.parity_smoke --request REQUEST.json --output NEW_DIRECTORY
+```
+
+Keep the reviewed request's fixed/reloaded/rollout phases, checkpoints, token
+cases, sampling policy, tolerances and coverage requirements. Use a new output
+directory. Reserve cleanup time under the existing
+[supervision contract](SUPERVISION.md). A CPU `--prepare-only` run checks native
+configuration and isolated snapshots; it cannot validate FA2 kernels.
+
+## Lifetime and receipts
+
+Startup profiling uses the ordinary native backend. The diagnostic worker
+installs instance wrappers on **every** decoder attention layer after the first
+acknowledged physical load. Before each subsequent load it verifies and removes
+its wrappers, runs the ordinary filesystem load, then installs fresh wrappers
+and counters for that generation. The worker does not inherit the fixed-forward
+diagnostic's single-load restriction. No dynamic fields are added to
+`_prime_parity_state` or the return value of `parity_weight_state`.
+
+`capture_hidden_vectors` remains supported. `capture_attention_layers` must be
+empty: the operand observer also owns instance attention wrappers, and this
+option rejects that combination instead of stacking ambiguous owners.
+
+The native hash-chained sampler journal includes separate
+`shared_fa2_worker_state_start`, `shared_fa2_worker_state_end`, and
+`shared_fa2_request_coverage` events. They retain the immutable native load
+digest, phase/generation, model/HF/head controls, actual provider and source pins,
+wrapper ownership, and each layer's dense/varlen/token counters. Raw observations
+are emitted before coverage validation so rejected observations remain visible.
+Each trainer journal has a `shared_fa2_trainer_provider` event binding the
+actual Transformers FA2 dispatch and compiled provider to its load receipt.
+
+Serial complete prefill requires one dense call per layer. A rollout of `N`
+generated tokens requires that prefill plus `N-1` varlen calls, processing
+`prompt_length+N-1` query tokens per layer. All layers must agree exactly.
+`decode_exercised=false` means the request stopped after its first generated
+token; it supplies no decode evidence and cannot satisfy a decode qualification.
+
+## Interpretation
+
+The kernel consumes gathered logical K/V from the native paged cache. It checks
+current post-RoPE K/V, causal suffix positions, slot mapping, GQA geometry and
+unsupported mask/quantization variants. The pinned ROCm CK implementation
+ignores softcap, so nonzero softcap is rejected. Full singleton prefill uses
+`flash_attn_func`; prefix/decode queries use `flash_attn_varlen_func`.
+
+The gather and CPU metadata checks are deliberate diagnostic costs. A completed
+`parity_smoke` run means capture completed; it is not a numerical pass or a
+serving-performance result. Retain all raw sampler tokens/logprobs, trainer
+exports, journals, process status, accepted and rejected cases, and the original
+per-token comparisons. Apply the authored thresholds and coverage criteria
+independently to fixed A, reloaded B and rollout B. Dense prefill agreement does
+not establish q=1 varlen agreement with a full-sequence trainer reduction.
+
+The [paged-backend investigation](SHARED_FA2_BACKENDS.md) describes a separate
+serving candidate and the additional tests it needs.
