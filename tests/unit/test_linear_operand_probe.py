@@ -155,6 +155,32 @@ def test_replay_input_binding_rejects_changed_operand_file(tmp_path):
         loader(tmp_path, "fixture", "q_proj")
 
 
+def test_replay_route_policy_keeps_length_sensitive_routes_as_evidence():
+    script = Path(__file__).resolve().parents[2] / "scripts/parity_diagnostics/replay_linear_operands.py"
+    validate = runpy.run_path(str(script))["validate_native_route"]
+    torch_call = {"name": "torch", "callable": {"pin": "torch-source"}}
+    tgemm_call = {"name": "tgemm", "callable": {"pin": "tgemm-source"}}
+    full = {
+        "selectors": {"terminal_endpoints": {"torch": torch_call["callable"], "tgemm": tgemm_call["callable"]}},
+        "terminal_calls": [tgemm_call],
+    }
+    short = {"terminal_calls": [torch_call]}
+    validate([tgemm_call], full, short, operand="full", intervention=False)
+    validate([torch_call], full, short, operand="short", intervention=False)
+    validate([torch_call], full, short, operand="prefix_of_full", intervention=False)
+    validate([torch_call], full, short, operand="full", intervention=True)
+    with pytest.raises(ValueError, match="route differs"):
+        validate([torch_call], full, short, operand="full", intervention=False)
+    with pytest.raises(ValueError, match="implementation differs"):
+        validate(
+            [{"name": "torch", "callable": {"pin": "changed"}}],
+            full,
+            short,
+            operand="prefix_of_full",
+            intervention=False,
+        )
+
+
 def test_close_restores_other_owned_wrapper_after_one_collision(tmp_path):
     modules = {name: SimpleNamespace(quant_method=LinearMethod()) for name in ("q_proj", "o_proj")}
     observer = LinearOperandObserver(modules, SimpleNamespace(), tmp_path / "operands")

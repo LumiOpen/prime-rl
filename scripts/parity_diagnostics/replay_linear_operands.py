@@ -86,6 +86,22 @@ def load_capture(root, case, projection):
     return record, tensors, pins
 
 
+def validate_native_route(calls, full, short, *, operand, intervention):
+    """Bind existing operations to their own capture without suppressing new routes."""
+    inventory = full["selectors"]["terminal_endpoints"]
+    require(
+        calls and all(inventory.get(row["name"]) == row["callable"] for row in calls),
+        "Observed native replay endpoint implementation differs from capture inventory",
+    )
+    if not intervention and operand in ("full", "short"):
+        captured = full if operand == "full" else short
+        require(
+            [(row["name"], row["callable"]) for row in calls]
+            == [(row["name"], row["callable"]) for row in captured["terminal_calls"]],
+            "Observed actual-operand replay route differs from its capture",
+        )
+
+
 def replay_pair(root, output, full_case, short_case, projection, *, repeats, reduction_off):
     full, ft, fp = load_capture(root, full_case, projection)
     short, st, sp = load_capture(root, short_case, projection)
@@ -140,11 +156,7 @@ def replay_pair(root, output, full_case, short_case, projection, *, repeats, red
                         )
                     require(calls, "No actual replay endpoint observed")
                     if arm != "torch_linear":
-                        require(
-                            [(row["name"], row["callable"]) for row in calls]
-                            == [(row["name"], row["callable"]) for row in full["terminal_calls"]],
-                            "Observed native replay endpoint route/source differs from capture",
-                        )
+                        validate_native_route(calls, full, short, operand=name, intervention=changed)
                     torch.cuda.synchronize()
                     snapshot = result.detach().cpu().clone().contiguous()
                 require(

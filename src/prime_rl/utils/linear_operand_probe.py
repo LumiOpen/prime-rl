@@ -107,7 +107,11 @@ def native_terminal_context():
         from aiter.tuned_gemm import tgemm
 
         terminal = tgemm
+    endpoints = {"torch.nn.functional.linear": callable_pin(torch.nn.functional.linear)}
+    if terminal is not None:
+        endpoints["aiter.tuned_gemm.tgemm.mm"] = callable_pin(terminal.mm)
     return terminal, {
+        "terminal_endpoints": endpoints,
         "batch_invariant": envs.VLLM_BATCH_INVARIANT,
         "tgemm_enabled": enabled,
         "triton_gemm_enabled": rocm_aiter_ops.is_triton_gemm_enabled(),
