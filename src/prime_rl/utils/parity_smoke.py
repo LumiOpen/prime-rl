@@ -10,6 +10,7 @@ import copy
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -208,8 +209,18 @@ def native_configs(request, root, checkpoints):
     return trainers, infer.model_dump(mode="json")
 
 
+def validate_producer_revisions(provenance):
+    for role in ("trainer", "sampler"):
+        revision = provenance[role].get("producer_revision")
+        capture.require(
+            isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{40}", revision),
+            f"{role} producer_revision must be an exact 40-character lowercase hexadecimal Git revision",
+        )
+
+
 def runtime_profiles(provenance, trainer, inference, devices):
     """Project native resolved controls; the site supplies only runtime identity/facts."""
+    validate_producer_revisions(provenance)
     result = {}
     model = trainer["model"]
     extra = inference["vllm_extra"]
@@ -284,6 +295,7 @@ def runtime_profiles(provenance, trainer, inference, devices):
 
 
 def validate_request(request):
+    validate_producer_revisions(request["runtime"])
     capture.attention_layers(request)
     capture.require(request["profile"] in ("smoke", "verification"), "profile must be smoke or verification")
     capture.require(

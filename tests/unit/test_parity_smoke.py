@@ -95,6 +95,8 @@ def prepared(request_data, tmp_path):
 def test_native_preparation_uses_configs_and_isolated_readonly_copies(prepared):
     request, root, plan = prepared
     assert plan["simulation"] is True and len(plan["phases"]["fixed"]["probes"]) == 4
+    for role in ("trainer", "sampler"):
+        assert plan["runtime"][role]["producer_revision"] == request["runtime"][role]["producer_revision"]
     assert plan["runtime"]["sampler"]["effective_config"]["native_inference_config"]["output_dir"] == str(
         root / "sampler"
     )
@@ -190,6 +192,25 @@ def test_invalid_request_fails_before_writing(request_data, tmp_path, change):
     with pytest.raises(ValueError):
         smoke.prepare(request_data, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("role", ["trainer", "sampler"])
+@pytest.mark.parametrize(
+    "revision",
+    [None, 123, {}, "", "a" * 39, "a" * 41, "A" * 40, "g" * 40, "a" * 40 + "\n", "a" * 40 + "+shared-fa2:" + "b" * 64],
+)
+def test_invalid_producer_revision_rejects_before_snapshot_or_runtime_projection(
+    request_data, tmp_path, role, revision
+):
+    request_data["runtime"][role]["producer_revision"] = revision
+    request_data["tokenizer"] = str(tmp_path / "absent-tokenizer")
+    output = tmp_path / "invalid-revision"
+    message = role + " producer_revision must be an exact 40-character"
+    with pytest.raises(ValueError, match=message):
+        smoke.prepare(request_data, output)
+    assert not output.exists()
+    with pytest.raises(ValueError, match=message):
+        smoke.runtime_profiles(request_data["runtime"], {}, {}, {})
 
 
 @pytest.mark.parametrize("layers", [[], [0, 1]])

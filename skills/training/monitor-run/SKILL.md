@@ -189,6 +189,12 @@ For multi-node runs, trainer and inference processes are on separate nodes — u
 
 ### Bounded diagnostic supervision
 
+Set each native parity request's trainer and sampler `producer_revision` to the
+exact 40-character lowercase Git commit containing the executed source. Keep
+archive hashes and diagnostic labels in separate source receipts. Native
+preflight rejects malformed revisions before creating output or copying assets;
+retain rejected captures unchanged and use a fresh request for another run.
+
 For an explicitly selected all-layer BF16 shared-FA2 parity capture, follow
 [the native diagnostic contract](../../../scripts/parity_diagnostics/SHARED_FA2_PARITY.md).
 Inspect separate intervention and trainer-provider journal events alongside the

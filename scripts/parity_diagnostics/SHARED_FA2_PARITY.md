@@ -36,6 +36,11 @@ directory. Reserve cleanup time under the existing
 [supervision contract](SUPERVISION.md). A CPU `--prepare-only` run checks native
 configuration and isolated snapshots; it cannot validate FA2 kernels.
 
+Set `runtime.trainer.producer_revision` and `runtime.sampler.producer_revision`
+to exact 40-character lowercase Git commits containing the executed source.
+Record archive hashes and diagnostic labels separately. Request validation
+checks this format before creating output directories or copying assets.
+
 ## Lifetime and receipts
 
 Startup profiling uses the ordinary native backend. The diagnostic worker
