@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import tomli_w
 
-from prime_rl.utils.component_plan import decode_plan, resolve_plan
+from prime_rl.utils.component_plan import decode_plan, producer_context, resolve_plan
 from prime_rl.utils.prepare_components import main, prepare
 from prime_rl.utils.run_prepared import prepare_run
 
@@ -52,7 +52,7 @@ def documents():
             "ckpt": {},
         },
         "inference": {
-            "model": {"name": "/models/policy"},
+            "model": {"name": "/models/policy", "max_model_len": 64},
             "parallel": {"tp": 1, "dp": 1},
             "weight_broadcast": {"type": "filesystem"},
             "weight_update_consistency": "request_drain",
@@ -106,10 +106,21 @@ def test_schema2_retains_exact_controls_and_requires_parent_for_execution(docume
     output, report, files = prepare_documents(documents, tmp_path)
     assert report["schema_version"] == 2 and report["execution_supported"] is False
     assert report["scope"] == "configuration_only" and report["pending"]
-    assert decode_plan(report, files, output) == report["plan"]
+    assert report["producer"]["packages"]["tomli-w"]
+    assert report["producer"]["python"]["version"] == list(sys.version_info[:3])
+    assert {
+        "utils/config.py",
+        "utils/prepare_rl.py",
+        "utils/validation.py",
+        "configs/inference.py",
+        "configs/trainer.py",
+        "configs/orchestrator.py",
+        "configs/rl.py",
+    } <= report["producer"]["source_modules"].keys()
+    assert decode_plan(report, files, output, expected_producer=producer_context()) == report["plan"]
     assert not (output / "run").exists()
     with pytest.raises(ValueError, match="--pin-parent"):
-        decode_plan(report, files, output, require_parent=True)
+        decode_plan(report, files, output, expected_producer=producer_context(), require_parent=True)
     with pytest.raises(ValueError, match="not implemented"):
         prepare_run(output)
     assert not (output / "run-completion.json").exists()
@@ -126,7 +137,9 @@ def test_parent_inventory_binds_all_local_bytes_without_claiming_execution(docum
     for name in ("trainer", "orchestrator", "inference"):
         documents[name]["model"]["name"] = str(parent)
     output, report, files = prepare_documents(documents, tmp_path, pin_parent=True)
-    assert decode_plan(report, files, output, require_parent=True) == report["plan"]
+    assert (
+        decode_plan(report, files, output, expected_producer=producer_context(), require_parent=True) == report["plan"]
+    )
     inventory = json.loads(files["parent.json"])
     assert set(inventory["files"]) == {"model.safetensors", "config.json", "tokenizer.json"}
     assert inventory["files"]["model.safetensors"]["sha256"] == hashlib.sha256(b"synthetic fixture").hexdigest()
@@ -198,19 +211,62 @@ def test_deployment_fields_must_be_authored(documents):
     ],
 )
 def test_component_contract_rejects_unsupported_or_conflicting_settings(documents, tmp_path, role, path, value):
+    messages = {
+        "model.cp": "Context parallelism requires",
+        "model.ep": "EP is only supported",
+        "model.dp_replicate": "one FSDP shard group",
+        "max_concurrent_runs": "Optimizer CPU offload is not supported",
+        "enable_token_export": "with token export",
+        "ckpt.resume_step": "checkpoint resume step",
+        "ckpt.weights_only": "fresh full checkpoint",
+        "ckpt.weights.save_format": "fresh full checkpoint",
+        "ckpt.skip_gather_master_weights": "fresh full checkpoint",
+        "ckpt.output_dir": "external checkpoint output",
+        "max_steps": "Component mismatch for max_steps",
+        "num_train_workers": "must equal the trainer world size",
+        "model.client.weight_update_consistency": "must use request_drain",
+        "model.client.base_url": "direct loopback HTTP",
+        "model.client.request_drain_timeout_s": "timeouts must agree",
+        "parallel.tp": "one TP1/DP1 policy API",
+        "parallel.dp": "request_drain requires one API/replica",
+        "api_server_count": "request_drain requires one API/replica",
+        "dry_run": "locally without Slurm submission or dry-run",
+        "weight_update_consistency": "must use request_drain",
+        "weight_broadcast.type": "request_drain requires one API/replica",
+        "model.name": "same absolute local parent",
+        "model.chat_template": "Inference chat_template.*does not match",
+        "vllm_extra.tokenizer": "tokenizer in the pinned parent",
+        "vllm_extra.tensor_parallel_size": "vllm_extra.tensor_parallel_size must match",
+        "vllm_extra.model": "vllm_extra.model must match",
+        "vllm_extra.load_format": "requires real parent weights",
+        "output_dir": "fresh preparation directory",
+    }
     target = documents[role]
     parts = path.split(".")
     for part in parts[:-1]:
         target = target.setdefault(part, {})
     target[parts[-1]] = value
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=messages[path]):
         prepare_documents(documents, tmp_path)
     assert not (tmp_path / "prepared").exists()
 
 
 @pytest.mark.parametrize("role", ["trainer", "orchestrator", "inference"])
 @pytest.mark.parametrize(
-    "key", ["PYTHONPATH", "PYTHON_EXEC", "SLURM_PROCID", "ROCR_VISIBLE_DEVICES", "PRIME_RL_OBSERVATION_ID"]
+    "key",
+    [
+        "PYTHONPATH",
+        "PYTHON_EXEC",
+        "SLURM_PROCID",
+        "ROCR_VISIBLE_DEVICES",
+        "PRIME_RL_OBSERVATION_ID",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LOCAL_WORLD_SIZE",
+        "NODE_RANK",
+        "GROUP_RANK",
+        "TORCHELASTIC_RUN_ID",
+    ],
 )
 def test_authored_environments_cannot_replace_execution_ownership(documents, role, key):
     documents[role]["env_vars"] = {key: "foreign"}
@@ -234,6 +290,166 @@ def test_native_vllm_extra_owns_raw_logprobs_choice(documents):
     documents["inference"]["vllm_extra"] = {"logprobs_mode": "raw_logprobs"}
     _, effective, _ = resolve_plan(documents, Path("/fresh/run"))
     assert effective["inference"]["vllm_extra"]["logprobs_mode"] == "raw_logprobs"
+
+
+@pytest.mark.parametrize(
+    "key,value,message",
+    [
+        ("base_url", ["http://127.0.0.1:8000/v1", "http://remote.invalid:8000/v1"], "one direct static"),
+        ("base_url", [], "one direct static"),
+        ("admin_base_url", ["http://remote.invalid:8000/v1"], "same direct endpoint"),
+        ("router_url", "http://remote.invalid", "one direct static"),
+        ("elastic", {"hostname": "remote.invalid"}, "one direct static"),
+    ],
+)
+def test_native_request_drain_rejects_unmanaged_client_routes(documents, key, value, message):
+    documents["orchestrator"]["model"]["client"][key] = value
+    with pytest.raises(ValueError, match=message):
+        resolve_plan(documents, Path("/fresh/run"))
+
+
+def test_same_direct_admin_endpoint_remains_supported(documents):
+    documents["orchestrator"]["model"]["client"]["admin_base_url"] = ["http://127.0.0.1:8000/v1"]
+    _, effective, _ = resolve_plan(documents, Path("/fresh/run"))
+    assert effective["orchestrator"]["model"]["client"]["admin_base_url"] == ["http://127.0.0.1:8000/v1"]
+
+
+def test_deployment_subset_is_closed_before_native_defaults_can_expand_it(documents):
+    documents["deployment"]["roles"] = []
+    with pytest.raises(ValueError, match="outside the separated-component subset"):
+        resolve_plan(documents, Path("/fresh/run"))
+    documents["deployment"].pop("roles")
+    documents["deployment"]["nodes_per_fsdp_group"] = "None"
+    assert resolve_plan(documents, Path("/fresh/run"))[2]["trainer_world_size"] == 16
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("tensor_parallel_size", True),
+        ("tensor_parallel_size", 2),
+        ("max_model_len", 64.0),
+        ("model", "/foreign"),
+        ("additional_config", {"fp32_lm_head": 1, "fp32_router_logits": True}),
+    ],
+)
+def test_vllm_native_duplicate_guard_checks_exact_types_and_values(documents, key, value):
+    documents["inference"]["vllm_extra"] = {key: value}
+    with pytest.raises(ValueError, match=f"vllm_extra.{key} must match"):
+        resolve_plan(documents, Path("/fresh/run"))
+
+
+def test_identical_native_vllm_values_remain_supported(documents):
+    documents["inference"]["vllm_extra"] = {"tensor_parallel_size": 1, "max_model_len": 64}
+    assert resolve_plan(documents, Path("/fresh/run"))[2]["nodes"] == 3
+
+
+@pytest.mark.parametrize("value", [32, "None", None])
+def test_inference_context_covers_the_authored_orchestrator_horizon(documents, value):
+    if value is None:
+        documents["inference"]["model"].pop("max_model_len")
+    else:
+        documents["inference"]["model"]["max_model_len"] = value
+    with pytest.raises(ValueError, match="max_model_len.*orchestrator.seq_len"):
+        resolve_plan(documents, Path("/fresh/run"))
+
+
+def test_matching_latest_resume_settings_are_still_not_a_fresh_plan(documents):
+    for role in ("trainer", "orchestrator"):
+        documents[role]["ckpt"]["resume_step"] = -1
+    with pytest.raises(ValueError, match="implicit latest/resume is unsupported"):
+        resolve_plan(documents, Path("/fresh/run"))
+
+
+@pytest.mark.parametrize(
+    "url,message",
+    [
+        ("http://127.0.0.1:8000/v1\n", "whitespace or control"),
+        ("http://127.0.0.1:8000/v\t1", "whitespace or control"),
+        (" http://127.0.0.1:8000/v1", "whitespace or control"),
+        ("http://127.0.0.1:8000/v1///", "direct loopback"),
+    ],
+)
+def test_policy_url_is_checked_before_parser_normalization(documents, url, message):
+    documents["orchestrator"]["model"]["client"]["base_url"] = [url]
+    with pytest.raises(ValueError, match=message):
+        resolve_plan(documents, Path("/fresh/run"))
+
+
+@pytest.mark.parametrize("part", ["packages", "python", "source_modules"])
+def test_decoder_reports_producer_drift_before_resolving_configs(documents, tmp_path, part):
+    output, report, files = prepare_documents(documents, tmp_path)
+    expected = producer_context()
+    if part == "packages":
+        expected[part]["tomli-w"] = "0.0.0"
+    elif part == "python":
+        expected[part]["version"][2] += 1
+    else:
+        expected[part]["configs/trainer.py"] = "0" * 64
+    with pytest.raises(ValueError, match=f"producer context differs:.*{part}"):
+        decode_plan(report, files, output, expected_producer=expected)
+
+
+def test_decoder_uses_supplied_context_without_observing_source_or_environment(documents, tmp_path, monkeypatch):
+    import prime_rl.utils.component_plan as module
+
+    output, report, files = prepare_documents(documents, tmp_path)
+    expected = producer_context()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Pure decoder must not observe filesystem or producer environment")
+
+    monkeypatch.setattr(module, "version", forbidden)
+    monkeypatch.setattr(module, "producer_context", forbidden)
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    assert decode_plan(report, files, output, expected_producer=expected) == report["plan"]
+
+
+def test_relative_output_with_parent_traversal_is_normalized(documents, tmp_path, monkeypatch):
+    paths = write_inputs(documents, tmp_path)
+    child = tmp_path / "child"
+    child.mkdir()
+    monkeypatch.chdir(child)
+    report = prepare(**paths, output=Path("../prepared"))
+    assert report["run_dir"] == str(tmp_path / "prepared/run")
+
+
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        ("missing", "No such file"),
+        ("no_safetensors", "local safetensors"),
+        ("no_config", "config.json"),
+        ("symlink", "canonical parent path"),
+    ],
+)
+def test_cli_parent_pin_failures_are_actionable_without_tracebacks(
+    documents, tmp_path, monkeypatch, capsys, fault, message
+):
+    parent = tmp_path / "parent"
+    if fault != "missing":
+        parent.mkdir()
+        if fault != "no_safetensors":
+            (parent / "model.safetensors").write_bytes(b"fixture")
+        if fault != "no_config":
+            (parent / "config.json").write_text("{}")
+    if fault == "symlink":
+        alias = tmp_path / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        parent = alias
+    for role in ("trainer", "orchestrator", "inference"):
+        documents[role]["model"]["name"] = str(parent)
+    paths = write_inputs(documents, tmp_path)
+    argv = ["prepare_components", "--pin-parent", "--output", str(tmp_path / "prepared")]
+    for key, path in paths.items():
+        argv.extend(["--" + key, str(path)])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert message in stderr and "Traceback" not in stderr
+    assert not (tmp_path / "prepared").exists()
 
 
 @pytest.mark.parametrize("preserve", [True, False])
@@ -289,7 +505,7 @@ def test_pure_parent_inventory_validation(documents, tmp_path, fault):
     files["parent.json"] = json.dumps(inventory).encode()
     report["files"]["parent.json"] = hashlib.sha256(files["parent.json"]).hexdigest()
     with pytest.raises(ValueError, match="parent|Parent|inventory"):
-        decode_plan(report, files, output, require_parent=True)
+        decode_plan(report, files, output, expected_producer=producer_context(), require_parent=True)
 
 
 @pytest.mark.parametrize(
@@ -307,6 +523,12 @@ def test_pure_parent_inventory_validation(documents, tmp_path, fault):
         "rehashed",
         "relocate",
         "producer",
+        "bound_names",
+        "kind",
+        "status",
+        "pending",
+        "rehashed_bindings",
+        "rehashed_template",
     ],
 )
 def test_pure_decoder_rederives_plan_and_refuses_changed_controls(documents, tmp_path, fault):
@@ -333,10 +555,22 @@ def test_pure_decoder_rederives_plan_and_refuses_changed_controls(documents, tmp
             report["files"]["inference.toml"] = hashlib.sha256(files["inference.toml"]).hexdigest()
     elif fault == "relocate":
         output = output / "elsewhere"
+    elif fault in {"bound_names", "pending"}:
+        report[fault] = ["changed"]
+    elif fault in {"kind", "status"}:
+        report[fault] = "changed"
+    elif fault == "rehashed_bindings":
+        files["bindings.json"] = b'{"UNUSED":"value"}'
+        report["files"]["bindings.json"] = hashlib.sha256(files["bindings.json"]).hexdigest()
+    elif fault == "rehashed_template":
+        template = tomllib.loads(files["inference.template.toml"].decode())
+        template["model"]["max_model_len"] = 128
+        files["inference.template.toml"] = tomli_w.dumps(template).encode()
+        report["files"]["inference.template.toml"] = hashlib.sha256(files["inference.template.toml"]).hexdigest()
     else:
         report["producer"]["packages"] = {}
     with pytest.raises(ValueError):
-        decode_plan(report, files, output)
+        decode_plan(report, files, output, expected_producer=producer_context())
 
 
 @pytest.mark.parametrize("option", ["inference", "deployment", "pin_parent"])

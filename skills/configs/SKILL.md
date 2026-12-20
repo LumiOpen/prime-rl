@@ -69,24 +69,59 @@ counts, are supported at the configuration boundary. `gpus_per_node` determines
 trainer ranks and the homogeneous per-node reservation; it never changes policy
 TP/DP. The generated task map assigns trainer nodes first and one policy node
 with the CPU orchestrator last. This is a logical plan, not observed placement.
+Other deployment fields are rejected; `nodes_per_fsdp_group` may only be `None`.
 
 This route validates each component with its own native type, without combined
 RL auto-setup. It requires CP1/EP1, `trainer.model.dp_replicate=1`, a matching
-explicit `orchestrator.num_train_workers`, and one TP1/DP1 request-drain policy
+`orchestrator.num_train_workers`, and one TP1/DP1 request-drain policy
 API using filesystem weights. Bind the orchestrator's direct `/v1` HTTP endpoint
 to loopback at the inference port, and give its client and inference the same
-request-drain timeout. Both trainer and orchestrator need fresh checkpoint
-settings and matching positive `max_steps`; enable trainer token export. Resume,
+request-drain timeout. Native client validation rejects multiple endpoints,
+elastic discovery and routers; a separate admin URL must address the same direct
+endpoint. The policy URL must contain no whitespace/controls and use exactly the
+`/v1` path. Author `inference.model.max_model_len` as an integer at least as large
+as `orchestrator.seq_len`; preparation never infers it from the model or hardware.
+Both trainer and orchestrator need fresh checkpoint settings and matching positive
+`max_steps`; enable trainer token export. Resume,
 including `-1`, FSDP auto-setup, judge/teacher services and component environment
 overrides of runtime/scheduler/observation ownership are unsupported.
+Loader paths (`LD_PRELOAD`, `LD_LIBRARY_PATH`) and torchrun identity variables
+belong to the site runtime, not component environments. Duplicated native fields
+in `vllm_extra` must match both value and type. `logprobs_mode` belongs to
+`vllm_extra`, so an authored `raw_logprobs` selection remains supported.
+
+The resolver reuses native trainer/orchestrator checkpoint, output and W&B
+pairing checks; it checks equal step/sequence horizons, filesystem transport and
+the same parent/tokenizer across all components. It also retains the combined
+FP32 trainer/preserved-HF sampler pairing rule. That option's model-family and
+numerical runtime restrictions still require native model/runtime validation;
+configuration preparation does not inspect the parent architecture. Combined
+Slurm submission, GPU-derived inference parallelism and FSDP auto-setup are not
+run. Judge detection covers native frozen-model references and recognized judge
+fields; arbitrary environment code/arguments still need separate dependency
+inspection before execution. Configuration validation is not proof that an
+environment has no undeclared external services.
 
 All components must name the same absolute local parent and its tokenizer.
-`--pin-parent` reads and hashes its full local file inventory; omitting the flag
+`--pin-parent` requires a canonical model path and reads and hashes its full local
+file inventory; bind the resolved path if the model directory is a symlink.
+Omitting the flag
 performs configuration validation without reading model files. Authored native
 values must survive resolution, and the bundle retains exact submitted/effective
-configs alongside the inputs. `component_plan.decode_plan(handoff, files,
-directory, require_parent=True)` checks supplied bytes and rederives the plan
-without filesystem reads; this is not launch-time verification of current assets.
+configs alongside the original template bytes. Bindings are retained as canonical
+JSON. `handoff.json` is written last as the completion marker; retain an incomplete
+directory after a write failure and choose a fresh output for retry. Relative
+output paths, including `..`, are normalized before the bundle is written.
+
+`component_plan.producer_context()` observes the native configuration source
+hashes, Python version and package/serializer versions, including `tomli-w`.
+Call it explicitly at the preparation or consumer boundary, then pass that trusted
+context to `component_plan.decode_plan(handoff, files, directory,
+expected_producer=context, require_parent=True)`. The decoder checks compatibility
+before resolving configs and comparing submitted/effective bytes. It does not
+discover the current producer environment or read model/data/output paths. Pins
+cover the config package's Python source, not the full transitive execution
+runtime. This is not launch-time verification of current assets.
 
 The result is a schema-2 **configuration-only** handoff with
 `execution_supported=false`. Multi-node prepared execution and lifecycle

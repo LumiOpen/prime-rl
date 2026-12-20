@@ -6,7 +6,9 @@ import copy
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import sys
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
@@ -32,7 +34,7 @@ KINDS = {
 }
 STATUS = "native_component_plan_validated"
 KIND = "prime_rl_component_preparation"
-PACKAGES = ("prime-rl-configs", "prime-pydantic-config", "pydantic", "renderers", "verifiers")
+PACKAGES = ("prime-rl-configs", "prime-pydantic-config", "pydantic", "renderers", "verifiers", "tomli-w")
 PENDING = [
     "multi-node prepared execution and lifecycle collection are not implemented",
     "launch-time source, parent, data, environment and output freshness checks",
@@ -80,6 +82,8 @@ def _environment(component, values):
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHON_EXEC",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
         "PRIME_RL_SUPERVISOR_ID",
         "PRIME_RL_PORT_BASE",
         "PRIME_RL_TRAINER_RDZV_PORT",
@@ -92,6 +96,9 @@ def _environment(component, values):
         "RANK",
         "WORLD_SIZE",
         "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+        "NODE_RANK",
+        "GROUP_RANK",
     }
     bad = sorted(
         key
@@ -100,6 +107,7 @@ def _environment(component, values):
         or key.startswith(
             (
                 "SLURM_",
+                "TORCHELASTIC_",
                 "PRIME_RL_PARITY_",
                 "PRIME_RL_EXACT_",
                 "PRIME_RL_OBSERVATION_",
@@ -148,6 +156,10 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     documents = copy.deepcopy(documents)
     deployment = documents["deployment"]
     _need(DEPLOYMENT_FIELDS <= deployment.keys(), "Author every supported deployment field explicitly")
+    _need(
+        deployment.keys() <= DEPLOYMENT_FIELDS | {"nodes_per_fsdp_group"},
+        "Unsupported deployment field outside the separated-component subset",
+    )
     for field in ("num_train_nodes", "gpus_per_node", "num_infer_nodes", "num_infer_replicas"):
         _need(
             type(deployment[field]) is int and deployment[field] > 0, f"deployment.{field} must be a positive integer"
@@ -161,6 +173,7 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         deployment["num_infer_nodes"] == deployment["num_infer_replicas"] == 1,
         "The component plan owns one policy node and one service",
     )
+    _need(documents["inference"].get("slurm") in (None, "None"), "Inference must not submit Slurm work")
     resolve(documents["trainer"], documents["orchestrator"], run_dir)
     _need("output_dir" not in documents["inference"], "Set inference output through the fresh preparation directory")
     submitted = {
@@ -181,7 +194,7 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     )
     _need(
         infer.weight_update_consistency == orch.model.client.weight_update_consistency == "request_drain",
-        "Policy and orchestrator must explicitly use request_drain",
+        "Policy and orchestrator must use request_drain",
     )
     _need(
         infer.parallel.tp == infer.parallel.dp == infer.api_server_count == 1,
@@ -189,11 +202,11 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     )
     native_vllm = vars(infer.to_vllm())
     # This generated default has no native config field; vllm_extra owns the choice.
-    native_vllm.pop("logprobs_mode")
+    native_vllm.pop("logprobs_mode", None)
     for key, value in infer.vllm_extra.items():
         _need(
-            key not in native_vllm or value == native_vllm[key],
-            f"vllm_extra.{key} must not override a native inference field",
+            key not in native_vllm or _same_value(value, native_vllm[key]),
+            f"vllm_extra.{key} must match the native inference field's value and type",
         )
     _need(
         infer.vllm_extra.get("load_format") not in {"dummy"}, "Ordinary policy execution requires real parent weights"
@@ -204,12 +217,17 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         "Policy and orchestrator request-drain timeouts must agree",
     )
     client = orch.model.client
-    endpoint = urlsplit(client.base_url[0])
+    endpoint_text = client.base_url[0]
+    _need(
+        all(32 < ord(char) < 127 for char in endpoint_text),
+        "Policy endpoint must not contain whitespace or control characters",
+    )
+    endpoint = urlsplit(endpoint_text)
     _need(
         endpoint.scheme == "http"
         and _loopback(endpoint.hostname or "")
         and endpoint.port == infer.server.port
-        and endpoint.path.rstrip("/") == "/v1"
+        and endpoint.path == "/v1"
         and not endpoint.query
         and not endpoint.fragment
         and endpoint.username is None
@@ -219,6 +237,11 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     _need(
         infer.server.host in (None, "0.0.0.0", "::") or _loopback(infer.server.host),
         "Inference must listen on loopback or a local wildcard",
+    )
+    _need(
+        type(documents["inference"].get("model", {}).get("max_model_len")) is int
+        and infer.model.max_model_len >= orch.seq_len,
+        "Author inference.model.max_model_len as an integer covering orchestrator.seq_len",
     )
     _need(
         train.model.cp == train.model.ep == train.model.dp_replicate == 1,
@@ -352,8 +375,79 @@ def _parent(record, directory):
     )
 
 
-def decode_plan(handoff: dict, files: dict[str, bytes], directory: Path, *, require_parent: bool = False) -> dict:
-    """Verify supplied schema-2 bytes and rederive the plan; no filesystem access or execution."""
+def _same_value(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_value(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_value(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
+def producer_context() -> dict:
+    """Observe native config source and serializer versions outside the pure decoder."""
+    root = Path(__file__).parents[1]
+    return {
+        "module_sha256": _sha(Path(__file__).with_name("prepare_components.py").read_bytes()),
+        "plan_module_sha256": _sha(Path(__file__).read_bytes()),
+        "source_modules": {
+            path.relative_to(root).as_posix(): _sha(path.read_bytes()) for path in sorted(root.rglob("*.py"))
+        },
+        "packages": {name: version(name) for name in PACKAGES},
+        "python": {"implementation": sys.implementation.name, "version": list(sys.version_info[:3])},
+    }
+
+
+def _validate_producer(producer):
+    _need(
+        isinstance(producer, dict)
+        and set(producer) == {"module_sha256", "plan_module_sha256", "source_modules", "packages", "python"}
+        and all(
+            isinstance(producer[k], str) and re.fullmatch(r"[0-9a-f]{64}", producer[k])
+            for k in ("module_sha256", "plan_module_sha256")
+        )
+        and isinstance(producer["packages"], dict)
+        and set(producer["packages"]) == set(PACKAGES)
+        and all(isinstance(v, str) and v for v in producer["packages"].values()),
+        "Invalid component producer identity",
+    )
+    modules, python = producer["source_modules"], producer["python"]
+    _need(
+        isinstance(modules, dict)
+        and bool(modules)
+        and all(
+            isinstance(name, str)
+            and re.fullmatch(r"(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*\.py", name)
+            and isinstance(value, str)
+            and re.fullmatch(r"[0-9a-f]{64}", value)
+            for name, value in modules.items()
+        )
+        and modules.get("utils/prepare_components.py") == producer["module_sha256"]
+        and modules.get("utils/component_plan.py") == producer["plan_module_sha256"],
+        "Invalid native configuration source inventory",
+    )
+    _need(
+        isinstance(python, dict)
+        and set(python) == {"implementation", "version"}
+        and isinstance(python["implementation"], str)
+        and bool(python["implementation"])
+        and isinstance(python["version"], list)
+        and len(python["version"]) == 3
+        and all(type(n) is int and n >= 0 for n in python["version"]),
+        "Invalid component Python identity",
+    )
+
+
+def decode_plan(
+    handoff: dict,
+    files: dict[str, bytes],
+    directory: Path,
+    *,
+    expected_producer: dict,
+    require_parent: bool = False,
+) -> dict:
+    """Verify supplied bytes/context and rederive a plan without reading model/data/output paths."""
     fields = {
         "schema_version",
         "kind",
@@ -396,17 +490,12 @@ def decode_plan(handoff: dict, files: dict[str, bytes], directory: Path, *, requ
             isinstance(data, bytes) and _sha(data) == handoff["files"][name], f"Prepared component file changed: {name}"
         )
     producer = handoff["producer"]
+    _validate_producer(producer)
+    _validate_producer(expected_producer)
+    differences = sorted(key for key in producer if not _same_value(producer[key], expected_producer[key]))
     _need(
-        isinstance(producer, dict)
-        and set(producer) == {"module_sha256", "plan_module_sha256", "packages"}
-        and all(
-            isinstance(producer[k], str) and re.fullmatch(r"[0-9a-f]{64}", producer[k])
-            for k in ("module_sha256", "plan_module_sha256")
-        )
-        and isinstance(producer["packages"], dict)
-        and set(producer["packages"]) == set(PACKAGES)
-        and all(isinstance(v, str) and v for v in producer["packages"].values()),
-        "Invalid component producer identity",
+        not differences,
+        f"Component producer context differs: {differences}; use the selected native source and serializer runtime",
     )
     documents, used = _bind_sources(files)
     submitted, effective, plan = resolve_plan(documents, run_dir)
@@ -428,7 +517,7 @@ def decode_plan(handoff: dict, files: dict[str, bytes], directory: Path, *, requ
 
 def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output, *, pin_parent=False):
     """Write a schema-2 config bundle; optional parent inventory reads only local files."""
-    output = Path(output).absolute()
+    output = Path(os.path.abspath(output))
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Preparation output must be new: {output}")
     files = {
@@ -446,8 +535,13 @@ def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output,
         from prime_rl.utils.rl_observation import checkpoint_manifest
         from prime_rl.utils.run_prepared import inventory
 
-        checkpoint_manifest(Path(plan["parent_directory"]))
-        parent = inventory(Path(plan["parent_directory"]))
+        parent_path = Path(plan["parent_directory"])
+        _need(
+            parent_path == parent_path.resolve(),
+            "--pin-parent requires a canonical parent path; bind its resolved path",
+        )
+        checkpoint_manifest(parent_path)
+        parent = inventory(parent_path)
         files["parent.json"] = (json.dumps(parent, sort_keys=True, indent=2) + "\n").encode()
     report = {
         "schema_version": 2,
@@ -460,13 +554,9 @@ def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output,
         "files": {name: _sha(data) for name, data in files.items()},
         "plan": plan,
         "pending": PENDING,
-        "producer": {
-            "module_sha256": _sha(Path(__file__).with_name("prepare_components.py").read_bytes()),
-            "plan_module_sha256": _sha(Path(__file__).read_bytes()),
-            "packages": {name: version(name) for name in PACKAGES},
-        },
+        "producer": producer_context(),
     }
-    decode_plan(report, files, output, require_parent=pin_parent)
+    decode_plan(report, files, output, expected_producer=report["producer"], require_parent=pin_parent)
     output.mkdir(parents=True, mode=0o700)
     for name, data in files.items():
         (output / name).write_bytes(data)
