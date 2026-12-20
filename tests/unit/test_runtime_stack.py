@@ -52,7 +52,8 @@ def test_os_fields_do_not_execute_shell_or_retain_unselected_fields():
     ) == {"ID": "sles", "VERSION_ID": "15.7", "VARIANT_ID": "$(touch NEVER)", "BUILD_ID": "42"}
 
 
-@pytest.mark.parametrize("text", ['ID="broken', "ID=sles\nID=ubuntu", "ID=two words", "ID="])
+@pytest.mark.parametrize("text", ['ID="broken', "ID=sles\nID=ubuntu", "ID=two words", "ID=",
+                                 'ID=""', "ID=''", 'VERSION_ID=""', "VERSION_ID=''", 'ID=" "'])
 def test_invalid_os_identity_is_not_silently_accepted(text):
     with pytest.raises(ValueError):
         runtime.parse_os_release(text)
@@ -199,6 +200,32 @@ def test_empty_maps_and_unresolved_backing_objects_are_unknown(tmp_path):
     result = runtime.observe_libraries(proc_root=tmp_path)
     assert result["status"] == "unknown" and result["mapping_population_stable"]
     assert result["files"][0]["identity"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_no_observed_elf_population_is_not_library_coverage(tmp_path, file_backed):
+    proc = tmp_path / "self"
+    proc.mkdir()
+    if file_backed:
+        path = tmp_path / "mapped-data"
+        path.write_bytes(b"private data, not ELF")
+        text = maps_line(mapping_for(path))
+    else:
+        text = "1000-2000 rw-p 00000000 00:00 0\n"
+    (proc / "maps").write_text(text)
+    result = runtime.observe_libraries(proc_root=tmp_path)
+    assert result["status"] == "unknown" and result["mapping_population_stable"]
+    assert all(row["identity"]["status"] != "observed" for row in result["files"])
+
+
+@pytest.mark.parametrize("os_release", ['ID=""\nVERSION_ID="15.7"', 'ID="sles"\nVERSION_ID=""',
+                                       "ID=sles", "VERSION_ID=15.7"])
+def test_incomplete_host_os_identity_remains_unknown(tmp_path, os_release):
+    (tmp_path / "os-release").write_text(os_release)
+    result = runtime.observe_host(etc_root=tmp_path, sys_root=tmp_path)
+    assert result["os_release"]["status"] == "unknown"
+    assert result["runtime_verified"] is None
+    assert result["qualification"] == "not_assessed"
 
 
 def test_host_fixture_observes_driver_and_leaves_transport_firmware_unknown(tmp_path):

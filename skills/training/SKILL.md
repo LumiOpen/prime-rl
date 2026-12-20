@@ -15,3 +15,5 @@ Both subskills assume the `configs` skill for config-loading mechanics.
 For read-only runtime inventory, see `docs/runtime-stack-observation.md`.
 The standalone collector reports its own process only; collecting it in a CLI
 child does not establish trainer/sampler loaded libraries or qualification.
+Missing OS identity or an empty observed ELF inventory remains unknown and cannot
+support runtime matching.

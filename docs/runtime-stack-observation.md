@@ -17,6 +17,8 @@ Keep these reports private: they retain paths, PIDs and device identifiers.
 The process CLI observes the CLI process itself. It cannot inventory a parent
 trainer or sampler. Native worker hooks, durable event joins, per-rank coverage
 and Hub pre-container host binding are not implemented by this collector.
+OS identity remains unknown without nonempty `ID` and `VERSION_ID`. Library
+coverage remains unknown when no mapped ELF backing object was observed.
 
 Library hashes describe the opened mapped backing object after checking its
 device/inode and before/after file metadata. Deleted or replaced mappings remain

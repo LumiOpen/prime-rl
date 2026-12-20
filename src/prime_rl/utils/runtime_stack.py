@@ -38,7 +38,7 @@ def parse_os_release(text):
         if not separator or key not in OS_FIELDS:
             continue
         words = shlex.split(value)
-        if len(words) != 1 or key in result:
+        if len(words) != 1 or not words[0].strip() or key in result:
             raise ValueError("Invalid or duplicate OS identity field")
         result[key] = words[0]
     return result
@@ -146,7 +146,8 @@ def observe_libraries(*, proc_root=Path("/proc")):
     after_files = [row for row in after["mappings"] if row["inode"] and row["path"] is not None]
     complete = before["status"] == after["status"] == "observed" and before_files == after_files
     identities_known = all(item["identity"]["status"] != "unknown" for item in files)
-    return {"status": "observed" if complete and identities_known else "unknown", "files": files,
+    has_observed_elf = any(item["identity"]["status"] == "observed" for item in files)
+    return {"status": "observed" if complete and identities_known and has_observed_elf else "unknown", "files": files,
             "malformed_lines": before["malformed_lines"], "mapping_population_stable": complete,
             "recheck": {key: value for key, value in after.items() if key != "mappings"},
             "executed_kernels": "not_observed"}
@@ -223,7 +224,7 @@ def observe_host(*, etc_root=Path("/etc"), sys_root=Path("/sys")):
     """Call outside the container for host OS facts; this function cannot prove that boundary."""
     try:
         fields = parse_os_release((etc_root / "os-release").read_text())
-        os_release = {"status": "observed" if "ID" in fields else "unknown", "fields": fields}
+        os_release = {"status": "observed" if {"ID", "VERSION_ID"} <= fields.keys() else "unknown", "fields": fields}
     except (OSError, UnicodeError, ValueError) as error:
         os_release = unknown("os_release_unreadable_or_invalid", error)
     pci, module_names = _pci_inventory(sys_root)
