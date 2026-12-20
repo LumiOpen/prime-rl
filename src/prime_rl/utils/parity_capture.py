@@ -205,7 +205,9 @@ def worker_load_complete(worker, path, before):
             / f"sampler-{worker.rank}"
             / f"generation-{result['generation']}"
         )
-        observer = HiddenObserver(model, directory, result, sampler=True, require_context=True)
+        observer = HiddenObserver(
+            model, directory, result, sampler=True, require_context=True, block0_positions=block0_positions(plan)
+        )
         attach_attention_observer(model, observer, plan, phase, sampler=True)
     worker._prime_hidden_observer = observer
     worker._prime_parity_state = result
@@ -229,6 +231,24 @@ def attention_layers(plan):
     )
     require(not layers or enabled, "attention observation also requires capture_hidden_vectors")
     return layers
+
+
+def block0_positions(plan):
+    positions = plan.get("capture_block0_positions", [])
+    require(
+        isinstance(positions, list)
+        and all(type(position) is int and position >= 0 for position in positions)
+        and len(set(positions)) == len(positions),
+        "capture_block0_positions requires distinct nonnegative integer positions",
+    )
+    require(
+        not positions or hidden_vectors_enabled(plan), "Block-zero observation also requires capture_hidden_vectors"
+    )
+    require(
+        not positions or not attention_layers(plan),
+        "Block-zero observation excludes the separate attention operand observer",
+    )
+    return positions
 
 
 def attach_attention_observer(model, hidden, plan, phase, *, sampler=False):
@@ -700,6 +720,7 @@ def trainer_loaded(journal, config, model):
                 "loaded_receipt": journal.ack["receipt"],
             },
             require_context=True,
+            block0_positions=block0_positions(journal.plan),
         )
 
         attach_attention_observer(model, journal._hidden_observer, journal.plan, journal.phase)

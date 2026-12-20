@@ -296,6 +296,7 @@ def runtime_profiles(provenance, trainer, inference, devices):
 
 def validate_request(request):
     validate_producer_revisions(request["runtime"])
+    capture.block0_positions(request)
     capture.attention_layers(request)
     capture.require(request["profile"] in ("smoke", "verification"), "profile must be smoke or verification")
     capture.require(
@@ -396,6 +397,8 @@ def prepare(request, output):
         plan["capture_hidden_vectors"] = True
     if capture.attention_layers(request):
         plan["capture_attention_layers"] = capture.attention_layers(request)
+    if capture.block0_positions(request):
+        plan["capture_block0_positions"] = capture.block0_positions(request)
     for phase in ("fixed", "reloaded", "rollout"):
         plan["phases"][phase] = {
             "checkpoint": "A" if phase == "fixed" else "B",

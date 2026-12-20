@@ -189,6 +189,13 @@ For multi-node runs, trainer and inference processes are on separate nodes — u
 
 ### Bounded diagnostic supervision
 
+For block-zero length-sensitive diagnosis, select explicit logical positions with
+`capture_block0_positions` and follow
+[the native boundary contract](../../../scripts/parity_diagnostics/BLOCK0_BOUNDARIES.md).
+Keep checkpoint and sampler generation fixed across full/short/full and reversed
+requests. Join copied rows by token IDs, positions and native forward/load receipts;
+the first differing boundary is localization evidence, not a numerical fix.
+
 Set each native parity request's trainer and sampler `producer_revision` to the
 exact 40-character lowercase Git commit containing the executed source. Keep
 archive hashes and diagnostic labels in separate source receipts. Native

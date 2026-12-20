@@ -39,7 +39,7 @@ def decoder_inputs(module, args, kwargs):
 
 
 class HiddenObserver:
-    def __init__(self, model, directory, identity, *, sampler=False, require_context=False):
+    def __init__(self, model, directory, identity, *, sampler=False, require_context=False, block0_positions=()):
         norm = getattr(getattr(model, "model", None), "norm", None)
         if not isinstance(norm, torch.nn.Module):
             raise ValueError("Hidden observer requires model.model.norm")
@@ -85,11 +85,19 @@ class HiddenObserver:
             self.handles.append(model.register_forward_hook(self._finish, with_kwargs=True, always_call=True))
             for index in self.decoder_layers.values():
                 self.handles.append(layers[index].register_forward_pre_hook(self._before_decoder, with_kwargs=True))
+            if block0_positions:
+                from prime_rl.utils.block0_observer import Block0Observer
+
+                self.block0_observer = Block0Observer(model, self, block0_positions, sampler=sampler)
         except BaseException:
             self.close()
             raise
 
     def close(self):
+        block0 = getattr(self, "block0_observer", None)
+        if block0 is not None:
+            block0.close()
+            self.block0_observer = None
         attention = getattr(self, "attention_observer", None)
         if attention is not None:
             attention.close()
@@ -220,6 +228,10 @@ class HiddenObserver:
                     complete = False
         elif output is not None:
             error = "Successful model forward did not produce a complete final norm observation"
+        block0 = getattr(self, "block0_observer", None)
+        if output is not None and block0 is not None and block0.missing(tensors):
+            error = "Successful model forward omitted block-zero boundaries: " + repr(block0.missing(tensors))
+            complete = False
         payload = save(tensors)
         name = f"forward-{self.sequence:06d}"
         with (self.directory / f"{name}.safetensors").open("xb") as stream:

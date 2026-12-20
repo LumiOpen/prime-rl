@@ -218,9 +218,12 @@ def test_hidden_observer_request_is_propagated_without_changing_science(request_
     request = copy.deepcopy(request_data)
     request["capture_hidden_vectors"] = True
     request["capture_attention_layers"] = layers
+    if not layers:
+        request["capture_block0_positions"] = [0, 17]
     plan = smoke.prepare(request, tmp_path / "observed")
     assert plan["capture_hidden_vectors"] is True
     assert plan.get("capture_attention_layers", []) == layers
+    assert plan.get("capture_block0_positions", []) == ([] if layers else [0, 17])
     assert all(
         phase["tolerance"] == request["tolerances"]["rollout" if key == "rollout" else "fixed"]
         for key, phase in plan["phases"].items()
