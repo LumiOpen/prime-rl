@@ -248,6 +248,9 @@ def train(config: TrainerConfig):
         progress.step += 1
         logger.info(f"Resuming training from checkpoint step {checkpoint_step}")
 
+    from prime_rl.utils.native_bf16 import observe_trainer, trainer_runtime
+
+    native_bf16 = trainer_runtime(config, model, world)
     logger.info(
         f"Starting from step {progress.step} (total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
     )
@@ -435,6 +438,7 @@ def train(config: TrainerConfig):
                 temperatures = shard_for_cp(temperatures, cp_rank=cp_rank, cp_world_size=cp_size)
 
             trainer_forward_start(parity_journal, progress.step, micro_step, micro_batch["sequence_lengths"])
+            observe_trainer(native_bf16, "forward_start", step=progress.step, micro_step=micro_step)
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading):
                 out = forward(
@@ -474,6 +478,7 @@ def train(config: TrainerConfig):
             )
 
             parity_context = trainer_forward_end(parity_journal)
+            observe_trainer(native_bf16, "forward_end", step=progress.step, micro_step=micro_step)
 
             # Compute loss
             sequence_lengths = micro_batch["sequence_lengths"]
@@ -596,7 +601,9 @@ def train(config: TrainerConfig):
 
         # Update the model parameters
         trainer_optimizer(parity_journal, optimizer)
+        observe_trainer(native_bf16, "optimizer_start", step=progress.step)
         optimizer.step()
+        observe_trainer(native_bf16, "optimizer_complete", step=progress.step)
         trainer_optimizer_complete(parity_journal, optimizer)
         audit(lambda: emit("prepared_trainer_optimizer_step", _durable=True,
                            rank=world.rank, world_size=world.world_size, step=progress.step))
@@ -827,6 +834,9 @@ def train(config: TrainerConfig):
                            rank=world.rank, world_size=world.world_size, step=progress.step,
                            path=str(weight_ckpt_manager.get_step_path(progress.step).resolve())))
         weight_ckpt_manager.maybe_clean()
+
+    if native_bf16 is not None:
+        native_bf16.close(progress.step)
 
     logger.info(f"Peak memory: {max(to_col_format(monitor.history)['perf/peak_memory']):.1f} GiB")
     logger.success("RL trainer finished!")

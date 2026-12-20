@@ -146,10 +146,13 @@ def validate_worker_states(states, *, generation, request=None, owner=None):
 
 
 class VllmReloadPort:
-    def __init__(self, engine, owner):
+    def __init__(self, engine, owner, native_bf16=None):
         self.engine = engine
         self.owner = owner
+        self.native_bf16 = native_bf16
         self.exact_readback_dir = os.environ.get("PRIME_RL_EXACT_WEIGHT_READBACK_DIR")
+        if native_bf16 is not None and self.exact_readback_dir:
+            raise ValueError("native_bf16 does not support FP32 exact-weight readback")
         self.exact_reload_artifact = os.environ.get("PRIME_RL_EXACT_RELOAD_ARTIFACT_KIND", "filesystem_broadcast")
         if self.exact_readback_dir and self.exact_reload_artifact not in {"filesystem_broadcast", "hf_export"}:
             raise ValueError("Exact readback requires an explicit supported artifact kind")
@@ -160,20 +163,32 @@ class VllmReloadPort:
         validate_worker_states(states, generation=0, owner=self.owner)
         self._require_empty_frontend()
         exact = None
+        native = None
+        if self.native_bf16 is not None:
+            await self.fence()
+            native = await self.engine.collective_rpc("native_bf16_initialize", args=(self.owner,))
+            self._validate_native(native, generation=0)
+            if await self.engine.reset_prefix_cache(reset_running_requests=False, reset_connector=True) is not True:
+                raise ValueError("Native BF16 initial cache invalidation was not acknowledged")
+            await self.engine.resume_generation()
         if self.exact_readback_dir:
             await self.fence()
             exact = await self._exact_readback(states, "released_parent_upcast", "hf_export")
             await self.engine.resume_generation()
         observed = await self._observed_workers(states)
+        if native is not None:
+            self._validate_native(native, generation=0, observed=observed)
         self.previous_reload_receipt = audit(
             lambda: emit(
                 "request_consistency_initialized",
-                _durable=exact is not None,
+                _durable=exact is not None or native is not None,
                 weight_update_consistency="request_drain",
                 engine_id=self.owner,
                 workers=states,
                 observed_workers=observed,
                 exact_weight_readback=exact,
+                native_bf16=native,
+                native_bf16_initial_cache_reset=True if native is not None else None,
             )
         )
 
@@ -220,6 +235,54 @@ class VllmReloadPort:
             ):
                 raise ValueError("Observed worker does not bind the completed physical state")
         return observed
+
+    def _validate_native(self, states, *, generation, observed=None):
+        if not isinstance(states, list) or len(states) != 1:
+            raise ValueError("Native BF16 requires one complete sampler owner")
+        process = states[0]["process"]
+        load = process["load"]
+        if (
+            process["recipe"] != self.native_bf16
+            or process["recipe_sha256"] != digest(self.native_bf16)
+            or process["role"] != "sampler"
+            or process["rank"] != 0
+            or load["owner"] != self.owner
+            or load["generation"] != generation
+            or load["rank"] != 0
+            or process["pid"] != load["pid"]
+            or load["complete"] is not True
+        ):
+            raise ValueError("Native BF16 receipt differs from its API owner, recipe or generation")
+        if observed is not None:
+            from prime_rl.utils.native_bf16 import validate_sampler_bindings
+
+            validate_sampler_bindings(
+                states, observed, recipe=self.native_bf16, owner=self.owner, generation=generation
+            )
+
+    async def record_native_bf16_close(self, close_id, generation):
+        self._require_empty_frontend()
+        closed = await self.engine.collective_rpc("native_bf16_close", args=(self.owner, generation))
+        self._validate_native([row["state"] for row in closed], generation=generation)
+        if any(
+            row["owner"] != self.owner
+            or row["generation"] != generation
+            or row["rank"] != 0
+            or row["pid"] != row["state"]["process"]["pid"]
+            or not row["receipt"]
+            for row in closed
+        ):
+            raise ValueError("Native BF16 closure does not bind the terminal owner")
+        return emit(
+            "request_consistency_closed",
+            _durable=True,
+            weight_update_consistency="request_drain",
+            engine_id=self.owner,
+            close_id=close_id,
+            generation=generation,
+            previous_reload_receipt=self.previous_reload_receipt,
+            native_bf16=closed,
+        )
 
     def _require_empty_frontend(self):
         requests = self.engine.output_processor.request_states
@@ -282,6 +345,10 @@ class VllmReloadPort:
             "generation": generation,
             "exact_weight_readback": exact,
         }
+        if self.native_bf16 is not None:
+            native = await self.engine.collective_rpc("native_bf16_state")
+            self._validate_native(native, generation=generation, observed=observed)
+            self.completed_load["native_bf16"] = native
         return generation
 
     async def reset_cache(self):

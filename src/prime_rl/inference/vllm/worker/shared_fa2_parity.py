@@ -2,8 +2,6 @@
 
 import copy
 
-import torch
-
 from prime_rl.inference.vllm.worker.filesystem import FileSystemWeightUpdateWorker
 from prime_rl.utils.attention_observer import require, runtime_pin, source_pin
 from prime_rl.utils.matched_attention_rpc import rpc_metadata
@@ -13,38 +11,12 @@ from prime_rl.utils.shared_fa2_parity import diagnostic_options
 
 class SharedFA2ParityWorker(FileSystemWeightUpdateWorker):
     def _shared_controls(self, plan):
-        from prime_rl.inference.hf_transformers_ops import inspect_hf_qwen3_modules, validate_transformers_qwen3
+        from prime_rl.inference.shared_fa2 import shared_worker_controls
 
-        config, model = self.vllm_config, self.model_runner.model
-        validate_transformers_qwen3(config)
         native = validate_worker_runtime(self, plan, require_eager=True)
-        additional = config.additional_config or {}
-        backend = config.attention_config.backend
-        require(
-            config.model_config.dtype == torch.bfloat16
-            and config.model_config.logprobs_mode == "raw_logprobs"
-            and config.parallel_config.tensor_parallel_size == 1
-            and config.cache_config.cache_dtype in ("auto", "bfloat16")
-            and config.cache_config.enable_prefix_caching is False
-            and config.scheduler_config.enable_chunked_prefill is False
-            and getattr(backend, "name", backend) == "TRITON_ATTN"
-            and not config.attention_config.backend_per_kind
-            and additional.get("preserve_hf_qwen3_ops") is True
-            and additional.get("fp32_lm_head") is True
-            and additional.get("shared_fa2_diagnostic") == diagnostic_options(plan),
-            "Shared FA2 requires the reviewed native BF16/HF/head/cache/attention controls",
+        return shared_worker_controls(
+            self, native, option_name="shared_fa2_diagnostic", options=diagnostic_options(plan)
         )
-        modules = inspect_hf_qwen3_modules(model.model, model.text_config.num_hidden_layers)
-        require(modules == model._prime_preserved_hf_qwen3_modules, "Shared FA2 preserved HF inventory differs")
-        processor = model.logits_processor
-        head = source_pin(processor._get_logits)
-        require(
-            getattr(processor, "_fp32_lm_head_enabled", False) is True
-            and head["module"] == "prime_rl.inference.patches"
-            and head["qualname"] == "monkey_patch_fp32_lm_head.<locals>._patched_get_logits",
-            "Shared FA2 requires the existing native FP32 output-head path",
-        )
-        return {"native": native, "hf_modules": modules, "fp32_head": head, "additional_config": additional}
 
     def _update_weights_from_path(self, weight_path, capture_phase=None, load_nonce=None):
         from flash_attn import flash_attn_func, flash_attn_varlen_func

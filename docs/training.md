@@ -50,6 +50,10 @@ uv run rl @ examples/basic/reverse-text/rl.toml
 
 ### Useful Knobs
 
+The experimental `native_bf16` option is documented in [Native BF16 runtime](native_bf16.md).
+It requires an explicitly authored request-drained schedule and matched ops-generated
+trainer/sampler pins. It does not qualify an ordinary RL run or change its algorithm.
+
 A condensed view of the knobs you'll most often tune. For trainer-side parallelism, sampling, optimizer, and loss knobs see [Scaling](scaling.md) and [Algorithms](algorithms.md).
 
 **Data and algorithm:**

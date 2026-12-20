@@ -27,6 +27,17 @@ EnvVars: TypeAlias = Annotated[dict[str, str], AfterValidator(reject_protected_e
 """A per-component `env_vars` mapping, validated to not clobber `PROTECTED_ENV_VARS`."""
 
 
+class NativeBF16Config(BaseConfig):
+    """Explicit experimental dense-Qwen3/gfx90a arithmetic contract for ordinary RL."""
+
+    provider_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    interface_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    trainer_runtime_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sampler_runtime_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    blas_preference: Literal["cublas"]
+    sampler_linear: Literal["torch"]
+
+
 class SlurmConfig(BaseConfig):
     job_name: str = "prime-rl"
     """SLURM job name."""

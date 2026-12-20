@@ -10,6 +10,7 @@ from prime_rl.configs.shared import (
     FileSystemTransportConfig,
     HeartbeatConfig,
     MetricsServerConfig,
+    NativeBF16Config,
     TrainerLogConfig,
     TransportConfig,
     WandbConfig,
@@ -591,6 +592,35 @@ WeightBroadcastConfig: TypeAlias = Annotated[
 
 
 class TrainerConfig(BaseConfig):
+    native_bf16: NativeBF16Config | None = None
+    """Experimental pinned native BF16 arithmetic; requires a matched sampler recipe and ordinary observation receipts."""
+
+    @model_validator(mode="after")
+    def validate_native_bf16(self):
+        if self.native_bf16 is None:
+            return self
+        if not (
+            self.model.impl == "hf"
+            and self.model.attn == "flash_attention_2"
+            and self.model.compute_dtype == "bfloat16"
+            and self.model.compile is None
+            and self.model.cp == 1
+            and self.model.lora is None
+            and self.model.quantization is None
+            and self.model.vlm is None
+            and not self.model.debug.random_init
+            and self.max_concurrent_runs == 1
+            and self.weight_broadcast.type == "filesystem"
+            and self.enable_token_export
+            and not self.data.fake
+            and not self.data.replay
+            and (self.ckpt is None or self.ckpt.resume_step is None)
+        ):
+            raise ValueError(
+                "native_bf16 requires a fresh single-run HF BF16/FA2 trainer, CP1, eager execution, filesystem broadcast, ordinary data/token exports and no LoRA/quantization/VLM"
+            )
+        return self
+
     @model_validator(mode="after")
     def validate_fp32_execution(self):
         if self.model.compute_dtype == "float32":

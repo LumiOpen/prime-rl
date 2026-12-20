@@ -305,6 +305,13 @@ class PrimeRlServingTokens(ServingTokens):
                 observation_context = await request_started(
                     self.engine_client, request, request_id, lora_request, consistency=consistency
                 )
+                native_context = None
+                if getattr(self, "native_bf16", None) is not None:
+                    from prime_rl.utils.native_bf16 import native_request_started
+
+                    native_context = await native_request_started(
+                        self.engine_client, observation_context, self.native_bf16
+                    )
                 result_generator = self.engine_client.generate(
                     engine_input,
                     sampling_params,
@@ -337,6 +344,7 @@ class PrimeRlServingTokens(ServingTokens):
                     request_metadata,
                     parity_journal=parity_journal,
                     observation_context=observation_context,
+                    native_context=native_context,
                     request_lease=lease,
                 )
         except BaseException as error:
@@ -357,6 +365,7 @@ class PrimeRlServingTokens(ServingTokens):
         request_metadata: RequestResponseMetadata,
         parity_journal=None,
         observation_context=None,
+        native_context=None,
         request_lease=None,
     ) -> ErrorResponse | GenerateResponse:
         # Capture routed_experts as vLLM streams request outputs, then post-process
@@ -413,6 +422,10 @@ class PrimeRlServingTokens(ServingTokens):
 
         if final_capture.final_res is not None:
             await request_completed(self.engine_client, observation_context, final_capture.final_res)
+            if native_context is not None:
+                from prime_rl.utils.native_bf16 import native_request_completed
+
+                await native_request_completed(self.engine_client, native_context)
             response.usage = _build_usage(final_capture.final_res)
 
         return response

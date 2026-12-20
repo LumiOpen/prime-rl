@@ -195,6 +195,10 @@ def prepare_run(directory):
         type(steps) is int and steps > 0 and config.orchestrator.max_steps == steps,
         "Trainer and orchestrator must share a positive max_steps",
     )
+    need(
+        trainer.native_bf16 is None or steps >= 2,
+        "Native BF16 completion requires at least two steps and an actual post-reload sampled request",
+    )
     ckpt = trainer.ckpt
     need(
         ckpt is not None
@@ -247,6 +251,7 @@ def prepare_run(directory):
         "checkpoint_path": str(get_step_path(get_ckpt_dir(run_dir), steps) / "trainer"),
         "export_path": str(get_step_path(get_weights_dir(run_dir), steps)),
         "parent_directory": str(parents[0]),
+        "native_bf16": trainer.native_bf16.model_dump() if trainer.native_bf16 is not None else None,
     }
     return {
         "schema_version": 1,
@@ -432,6 +437,9 @@ def collect_completion(report, lifecycle):
         report["configured"],
         report["runtime"],
     )
+    from prime_rl.utils.native_bf16_completion import join_native_completion
+
+    report["native_bf16"] = join_native_completion(read_journals(report["observation_directory"]), report["configured"])
     checkpoint = inventory(report["configured"]["checkpoint_path"])
     need(
         ".metadata" in checkpoint["files"] and any(name.endswith(".distcp") for name in checkpoint["files"]),

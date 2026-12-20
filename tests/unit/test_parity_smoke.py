@@ -733,6 +733,7 @@ def test_shared_server_argument_translation_preserves_enabled_model_operations(s
         enable_hf_qwen3_rms_norm=setting == "enable_hf_qwen3_rms_norm",
         preserve_hf_qwen3_ops=setting == "preserve_hf_qwen3_ops",
         shared_fa2_diagnostic=None,
+        native_bf16=None,
         weight_update_consistency="legacy",
         weight_broadcast=NS(type="filesystem"),
         to_vllm=lambda: NS(additional_config={feature: True}, model="parent"),
@@ -744,6 +745,21 @@ def test_shared_server_argument_translation_preserves_enabled_model_operations(s
     with pytest.raises(ValueError, match="cannot disable"):
         resolve(config, {"additional_config": {feature: False}})
     assert resolve(config).additional_config == {feature: True}
+    from prime_rl.utils.parity_capture import require
+
+    options = {"provider_sha256": "a" * 64, "interface_sha256": "b" * 64}
+    scope["require"] = require
+    scope["settings"] = lambda: (
+        {"runtime": {"sampler": {"effective_config": {"native_inference_config": {"shared_fa2_diagnostic": options}}}}},
+        "fixed",
+    )
+    config.shared_fa2_diagnostic = NS(model_dump=lambda: options)
+    config.to_vllm = lambda: NS(additional_config={feature: True, "shared_fa2_diagnostic": options})
+    assert (
+        resolve(config).worker_extension_cls == "prime_rl.inference.vllm.worker.shared_fa2_parity.SharedFA2ParityWorker"
+    )
+    with pytest.raises(ValueError, match="cannot replace shared_fa2"):
+        resolve(config, {"additional_config": {"shared_fa2_diagnostic": {}}})
 
 
 def test_main_and_template_in_tokenizer_config(request_data, tmp_path, monkeypatch):

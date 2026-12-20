@@ -181,6 +181,42 @@ def test_fp32_readback_is_native_derived_and_pinned_before_training(bundle):
     assert tomllib.loads((new / "final-readback.toml").read_text()) == expected
 
 
+@pytest.mark.parametrize("steps", [1, 2])
+def test_native_bf16_preparation_retains_opt_in_and_rejects_impossible_horizon(bundle, steps):
+    output, _, paths = bundle
+    science = tomllib.loads(paths[0].read_text())
+    options = dict(
+        provider_sha256="a" * 64,
+        interface_sha256="b" * 64,
+        trainer_runtime_sha256="c" * 64,
+        sampler_runtime_sha256="d" * 64,
+        blas_preference="cublas",
+        sampler_linear="torch",
+    )
+    science["max_steps"] = steps
+    science["trainer"]["native_bf16"] = options
+    science["trainer"]["model"]["compile"] = "None"
+    science["inference"].update(
+        native_bf16=options,
+        preserve_hf_qwen3_ops=True,
+        enable_fp32_lm_head=True,
+        enable_prefix_caching=False,
+        model={"dtype": "bfloat16", "enforce_eager": True},
+        vllm_extra={"model_impl": "transformers", "attention_backend": "TRITON_ATTN", "enable_chunked_prefill": False},
+    )
+    paths[0].write_text(tomli_w.dumps(science))
+    new = output.parent / "native-bf16"
+    prepare(*paths, new, pin_parent=True)
+    if steps == 1:
+        with pytest.raises(ValueError, match="at least two steps"):
+            prepared.prepare_run(new)
+        assert not (new / "run").exists()
+    else:
+        report = prepared.prepare_run(new)
+        assert report["configured"]["native_bf16"] == options
+        assert report["readback_config"] is None and report["qualification"] == "unassessed"
+
+
 @pytest.mark.parametrize(
     "key",
     ["PRIME_RL_SUPERVISOR_ID", "PRIME_RL_OBSERVATION_ID", "PRIME_RL_PORT_BASE", "PRIME_RL_PARITY_RUN", "PYTHON_EXEC"],

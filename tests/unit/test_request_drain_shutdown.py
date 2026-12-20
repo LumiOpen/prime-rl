@@ -109,6 +109,42 @@ def test_close_conflict_during_reload_changes_nothing_and_can_close_after_ack():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_async_native_close_is_awaited_after_fence_and_failure_never_reopens(failure):
+    async def scenario():
+        engine = QueuedEngine()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def close_owner(close_id, generation):
+            assert engine.events == ["fence"] and generation == 0
+            entered.set()
+            await release.wait()
+            if failure:
+                raise ValueError("adapter ownership changed")
+            return "a" * 64
+
+        gate = RequestConsistency(engine, 1, on_close=close_owner)
+        close_id = str(uuid.uuid4())
+        task = asyncio.create_task(gate.close(close_id, 0))
+        await entered.wait()
+        assert gate.status()["state"] == "closing" and not task.done()
+        with pytest.raises(ConsistencyClosed):
+            async with gate.request():
+                pytest.fail("closing adapter admitted a request")
+        release.set()
+        if failure:
+            with pytest.raises(ConsistencyPoisoned):
+                await task
+            assert gate.status()["state"] == "poisoned"
+        else:
+            result = await task
+            assert result["status"] == "closed" and result["closure_receipt"] == "a" * 64
+            assert await gate.close(close_id, 0) == result
+        assert engine.events == ["fence"]
+
+    asyncio.run(scenario())
+
+
 def test_native_closure_journal_fsync_precedes_ack_and_failure_poisoned(tmp_path, monkeypatch):
     monkeypatch.setenv(obs.ENV, str(tmp_path))
     monkeypatch.setenv(obs.ID_ENV, str(uuid.uuid4()))

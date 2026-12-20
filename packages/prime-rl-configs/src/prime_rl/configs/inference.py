@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 from pydantic import Field, model_validator
 from pydantic_config import BaseConfig
 
-from prime_rl.configs.shared import BaseModelConfig, EnvVars, LogConfig, SlurmConfig
+from prime_rl.configs.shared import BaseModelConfig, EnvVars, LogConfig, NativeBF16Config, SlurmConfig
 from prime_rl.utils.config import find_package_resource, rgetattr, rsetattr
 from prime_rl.utils.parsers import resolve_reasoning_parser, resolve_tool_call_parser
 
@@ -436,6 +436,40 @@ class InferenceConfig(BaseConfig):
     shared_fa2_diagnostic: SharedFA2DiagnosticConfig | None = None
     """Explicit all-layer BF16 FA2 intervention for parity_smoke only. Installs after each acknowledged filesystem load; gathers paged KV with CPU metadata synchronization. No serving-performance or numerical-equivalence claim."""
 
+    native_bf16: NativeBF16Config | None = None
+    """Experimental pinned BF16/FA2/BLAS arithmetic for ordinary request-drained filesystem RL. Off by default; does not establish numerical qualification."""
+
+    @model_validator(mode="after")
+    def validate_native_bf16(self):
+        if "native_bf16" in self.vllm_extra.get("additional_config", {}):
+            raise ValueError("Select native_bf16 in native configuration, not vllm_extra")
+        if self.native_bf16 is None:
+            return self
+        if not (
+            self.shared_fa2_diagnostic is None
+            and self.model.dtype == "bfloat16"
+            and self.model.enforce_eager
+            and self.preserve_hf_qwen3_ops
+            and self.enable_fp32_lm_head
+            and not self.enable_prefix_caching
+            and not self.enable_lora
+            and self.quantization is None
+            and self.parallel.tp == self.parallel.dp == 1
+            and self.weight_broadcast.type == "filesystem"
+            and self.weight_update_consistency == "request_drain"
+            and self.kv_cache_offload is None
+            and not self.use_pd_kv_transfer
+            and self.vllm_extra.get("model_impl") == "transformers"
+            and self.vllm_extra.get("attention_backend") == "TRITON_ATTN"
+            and self.vllm_extra.get("kv_cache_dtype", "auto") in ("auto", "bfloat16")
+            and self.vllm_extra.get("enable_chunked_prefill") is False
+            and self.env_vars.get("VLLM_ROCM_USE_SKINNY_GEMM", "0") == "0"
+        ):
+            raise ValueError(
+                "native_bf16 requires explicit request_drain/filesystem, eager preserved-HF BF16/FP32-head, TP/DP1, no prefix cache/chunking/LoRA/offload or parity diagnostic"
+            )
+        return self
+
     @model_validator(mode="after")
     def validate_shared_fa2_diagnostic(self):
         if self.shared_fa2_diagnostic is None:
@@ -730,6 +764,10 @@ class InferenceConfig(BaseConfig):
         if self.shared_fa2_diagnostic is not None:
             existing = getattr(namespace, "additional_config", None) or {}
             existing["shared_fa2_diagnostic"] = self.shared_fa2_diagnostic.model_dump()
+            rsetattr(namespace, "additional_config", existing)
+        if self.native_bf16 is not None:
+            existing = getattr(namespace, "additional_config", None) or {}
+            existing["native_bf16"] = self.native_bf16.model_dump()
             rsetattr(namespace, "additional_config", existing)
 
         # Remove chat_template if not set (vLLM doesn't accept None)

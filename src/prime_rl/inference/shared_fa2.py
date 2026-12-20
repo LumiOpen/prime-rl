@@ -44,6 +44,41 @@ def compiled_provider_receipt(expected_provider_sha256, expected_interface_sha25
     return {"provider_module": provider.__name__, "use_triton_rocm": False, **identities}
 
 
+def shared_worker_controls(worker, native, *, option_name, options):
+    from prime_rl.inference.hf_transformers_ops import inspect_hf_qwen3_modules, validate_transformers_qwen3
+    from prime_rl.utils.attention_observer import source_pin
+
+    config, model = worker.vllm_config, worker.model_runner.model
+    validate_transformers_qwen3(config)
+    additional = config.additional_config or {}
+    backend = config.attention_config.backend
+    require(
+        config.model_config.dtype == torch.bfloat16
+        and config.model_config.logprobs_mode == "raw_logprobs"
+        and config.parallel_config.tensor_parallel_size == 1
+        and config.cache_config.cache_dtype in ("auto", "bfloat16")
+        and config.cache_config.enable_prefix_caching is False
+        and config.scheduler_config.enable_chunked_prefill is False
+        and getattr(backend, "name", backend) == "TRITON_ATTN"
+        and not config.attention_config.backend_per_kind
+        and additional.get("preserve_hf_qwen3_ops") is True
+        and additional.get("fp32_lm_head") is True
+        and additional.get(option_name) == options,
+        "Shared FA2 requires the reviewed native BF16/HF/head/cache/attention controls",
+    )
+    modules = inspect_hf_qwen3_modules(model.model, model.text_config.num_hidden_layers)
+    require(modules == model._prime_preserved_hf_qwen3_modules, "Shared FA2 preserved HF inventory differs")
+    processor = model.logits_processor
+    head = source_pin(processor._get_logits)
+    require(
+        getattr(processor, "_fp32_lm_head_enabled", False) is True
+        and head["module"] == "prime_rl.inference.patches"
+        and head["qualname"] == "monkey_patch_fp32_lm_head.<locals>._patched_get_logits",
+        "Shared FA2 requires the existing native FP32 output-head path",
+    )
+    return {"native": native, "hf_modules": modules, "fp32_head": head, "additional_config": additional}
+
+
 def gather_paged_kv(cache, table, lengths):
     """Gather logical BHN2D cache on its device, excluding unused tail slots."""
     require(

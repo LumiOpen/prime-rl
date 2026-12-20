@@ -7,6 +7,7 @@ A poisoned service requires a fresh engine loaded from a complete checkpoint.
 
 import asyncio
 import copy
+import inspect
 import math
 import uuid
 from collections.abc import Callable
@@ -279,6 +280,8 @@ class RequestConsistency:
                 await self._port.fence()
                 phase = "recording"
                 receipt = self._on_close(self._close_request["close_id"], self._generation)
+                if inspect.isawaitable(receipt):
+                    receipt = await receipt
                 if not isinstance(receipt, str) or not receipt:
                     raise ValueError("Native terminal observer did not retain a closure receipt")
                 async with self._condition:

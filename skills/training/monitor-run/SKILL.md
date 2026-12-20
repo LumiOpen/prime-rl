@@ -246,6 +246,16 @@ retain its inherited and selected values. Treat this as a combined intervention.
 No ordinary training, serving-performance or numerical-correctness claim follows
 from matched preferences alone.
 
+For ordinary RL explicitly selecting `native_bf16`, follow
+[the native runtime contract](../../../docs/native_bf16.md). Require matched
+ops-generated recipe pins, authored `request_drain`, generation-zero installation,
+reload/cache acknowledgment and a subsequent sampled request, all-rank paired
+forward/optimizer receipts, final saves and terminal adapter closure. Use the
+separate `run_prepared` native completion join; missing control receipts fail the
+run. Keep qualification unassessed until numerical, export and evaluation checks
+pass for the actual schedule. Do not apply the FP32-specific resident readback
+contract to BF16 or change science, head, optimization/reduction dtypes or parent.
+
 For a predeclared diagnostic, use
 [`diagnostic_supervision.supervise`](../../../scripts/parity_diagnostics/SUPERVISION.md)
 with the prepared inspector and native command. Keep scientific thresholds in the

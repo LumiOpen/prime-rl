@@ -255,10 +255,14 @@ async def custom_init_app_state(
         if settings() is not None:
             raise ValueError("request_drain cannot share an engine with isolated parity capture")
         state.consistency_engine_id = str(uuid.uuid4())
-        port = VllmReloadPort(engine_client, state.consistency_engine_id)
+        native = (getattr(args, "additional_config", None) or {}).get("native_bf16")
+        port = VllmReloadPort(engine_client, state.consistency_engine_id, native_bf16=native)
         await port.initialize()
         state.request_consistency = RequestConsistency(
-            port, args.request_drain_timeout_s, on_close=port.record_close, on_poison=port.record_poison
+            port,
+            args.request_drain_timeout_s,
+            on_close=port.record_native_bf16_close if native is not None else port.record_close,
+            on_poison=port.record_poison,
         )
         logger.info("Request-consistent inference engine initialized: %s", state.consistency_engine_id)
 
@@ -273,6 +277,7 @@ async def custom_init_app_state(
         prime_serving.__dict__.update(upstream.__dict__)
         prime_serving.request_consistency = getattr(state, "request_consistency", None)
         prime_serving.consistency_engine_id = getattr(state, "consistency_engine_id", None)
+        prime_serving.native_bf16 = (getattr(args, "additional_config", None) or {}).get("native_bf16")
         state.serving_tokens = prime_serving
 
 
@@ -323,8 +328,9 @@ vllm.v1.utils.run_api_server_worker_proc = custom_run_api_server_worker_proc
 def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | None = None):
     """Resolve the same native engine arguments for serving and diagnostics."""
     namespace = config.to_vllm()
+    if config.native_bf16 is not None and settings() is not None:
+        raise ValueError("native_bf16 cannot share a parity-plan process")
     if config.shared_fa2_diagnostic is not None:
-        from prime_rl.utils.parity_capture import require, settings
         from prime_rl.utils.shared_fa2_parity import diagnostic_options
 
         selected = settings()
@@ -336,7 +342,10 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
     if vllm_extra:
         for key, value in vllm_extra.items():
             if key == "additional_config" and (
-                config.enable_hf_qwen3_rms_norm or config.preserve_hf_qwen3_ops or config.shared_fa2_diagnostic
+                config.enable_hf_qwen3_rms_norm
+                or config.preserve_hf_qwen3_ops
+                or config.shared_fa2_diagnostic
+                or config.native_bf16
             ):
                 for name, enabled in (
                     ("hf_qwen3_rms_norm", config.enable_hf_qwen3_rms_norm),
@@ -346,6 +355,9 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
                         raise ValueError(f"vllm_extra cannot disable {name}")
                 value = {**getattr(namespace, "additional_config", {}), **value}
             setattr(namespace, key, value)
+    if config.native_bf16 is not None:
+        if namespace.additional_config.get("native_bf16") != config.native_bf16.model_dump():
+            raise ValueError("vllm_extra cannot replace native_bf16")
     if config.shared_fa2_diagnostic is not None:
         require(
             namespace.additional_config.get("shared_fa2_diagnostic") == config.shared_fa2_diagnostic.model_dump(),
@@ -366,6 +378,8 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
     args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]
     if config.shared_fa2_diagnostic is not None:
         args.worker_extension_cls = "prime_rl.inference.vllm.worker.shared_fa2_parity.SharedFA2ParityWorker"
+    if config.native_bf16 is not None:
+        args.worker_extension_cls = "prime_rl.inference.vllm.worker.native_bf16.NativeBF16Worker"
     return args
 
 

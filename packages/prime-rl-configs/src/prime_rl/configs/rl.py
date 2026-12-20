@@ -186,6 +186,20 @@ DeploymentConfig: TypeAlias = Annotated[
 
 class RLConfig(BaseConfig):
     @model_validator(mode="after")
+    def validate_native_bf16(self):
+        trainer = self.trainer.native_bf16
+        sampler = self.inference.native_bf16 if self.inference is not None else None
+        if trainer is None and sampler is None:
+            return self
+        if trainer is None or sampler is None or trainer != sampler:
+            raise ValueError("native_bf16 requires identical explicit trainer and sampler options")
+        if self.deployment.type != "single_node" or self.deployment.num_infer_gpus != 1:
+            raise ValueError("native_bf16 requires a single-node deployment with exactly one inference GPU")
+        if self.env_vars.get("VLLM_ROCM_USE_SKINNY_GEMM", "0") != "0":
+            raise ValueError("native_bf16 conflicts with the authored sampler skinny environment")
+        return self
+
+    @model_validator(mode="after")
     def validate_fp32_sampler(self):
         if self.trainer is not None and self.trainer.model.compute_dtype == "float32":
             if (
