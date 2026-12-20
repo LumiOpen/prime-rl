@@ -209,6 +209,14 @@ original capture source pins, restore the exact previous preference enum, and
 record all other controls unchanged. A preference receipt is not an actual
 library/algorithm trace; global batch-invariance mode is a separate intervention.
 
+A separately authorized full-model follow-up uses `ModelBlasDiagnosticWorker`
+on one B load with native/changed/restored request blocks. Inspect worker-owned
+preference receipts and every model-forward selector observation, join the raw
+request/load context, and confirm exact enum restoration. Keep all trainer
+settings unchanged. If a submitted request lacks confirmed terminal output,
+terminate its owned engine and retain restoration as unconfirmed. A fixed-forward
+improvement does not replace fixed/reloaded/cached-rollout qualification.
+
 Set each native parity request's trainer and sampler `producer_revision` to the
 exact 40-character lowercase Git commit containing the executed source. Keep
 archive hashes and diagnostic labels in separate source receipts. Native

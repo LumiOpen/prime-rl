@@ -58,3 +58,17 @@ not numerical equality, a BLAS-kernel diagnosis, performance qualification or
 trainer/sampler acceptance. Independently verify request/load joins, full versus
 selected rows, input/weight/source hashes, exact repeats and the resulting
 operation-local differences before making causal claims.
+
+The optional `ModelBlasDiagnosticWorker` supports a separate full-model fixed
+scoring experiment after an operator intervention has been independently checked.
+Its request-owned RPCs bind one physical B load to native, explicit hipBLAS
+preference, and restored request blocks. They observe the effective selectors at
+each eager forward and restore the exact saved enum after terminal completion.
+Run only serial requests on an isolated engine; an unconfirmed submitted request
+requires engine termination, not a rollback claim. Keep original source/capture
+archives and prepare a new source/controller packet for this experiment.
+
+This worker changes the process preference for all eligible BLAS calls during a
+request, including possible algorithm selection for the existing FP32 head.
+Model compute and head dtypes stay unchanged. Keep fixed-A scoring, changed-B
+reload and cached rollouts as a separate qualification with the original limits.
