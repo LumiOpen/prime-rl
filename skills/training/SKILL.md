@@ -11,3 +11,7 @@ Two phases — start the run, then watch it.
 - **Monitor a run** — see `monitor-run/SKILL.md` for the runbook: how to find the output dir, what to tail, which metrics to watch, and how to restart safely.
 
 Both subskills assume the `configs` skill for config-loading mechanics.
+
+For read-only runtime inventory, see `docs/runtime-stack-observation.md`.
+The standalone collector reports its own process only; collecting it in a CLI
+child does not establish trainer/sampler loaded libraries or qualification.
