@@ -43,6 +43,16 @@ including failure paths; this is not a deployment or training change. FP16
 reduction, model optimization/reduction dtypes and the existing FP32 head are not
 modified. Retain raw outputs and comparisons from every arm and repeat.
 
+For an explicitly authorized backend diagnostic after actual endpoint replay,
+`replay_linear_blas.py` compares BF16 `F.linear` under the captured preference,
+a labeled `preferred_blas_library("cublas")` preference (the hipBLAS-family name
+on ROCm), and the restored baseline. It restores the exact getter enum in
+`finally`, preserves all other controls, and records actual provider/runtime and
+before/during/after preference receipts. It requires the observed Torch endpoint
+and hipBLASLt-family baseline. Keep the original capture source and observer pins
+unchanged when packaging this additive script. Library preference is not evidence
+of an executed HIP library or algorithm; retain raw full/short/prefix outputs.
+
 Use bounded native supervision for capture and replay. A completed replay is
 not numerical equality, a BLAS-kernel diagnosis, performance qualification or
 trainer/sampler acceptance. Independently verify request/load joins, full versus

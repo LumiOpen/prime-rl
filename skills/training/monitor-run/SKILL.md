@@ -203,6 +203,11 @@ observe the executed terminal call, and keep the selected-row evidence. Replay
 the full retained input and its exact prefix before changing any numerical knob.
 Any optional BF16 reduction flag intervention belongs to a labeled replay arm
 with guaranteed restoration; it is not a production setting change.
+An explicitly authorized follow-up may compare the captured BLAS preference with
+the native hipBLAS-family preference using `replay_linear_blas.py`. Preserve the
+original capture source pins, restore the exact previous preference enum, and
+record all other controls unchanged. A preference receipt is not an actual
+library/algorithm trace; global batch-invariance mode is a separate intervention.
 
 Set each native parity request's trainer and sampler `producer_revision` to the
 exact 40-character lowercase Git commit containing the executed source. Keep
