@@ -104,7 +104,7 @@ def test_plan_preserves_native_settings_and_odd_worker_counts(documents, nodes, 
 
 def test_schema2_retains_exact_controls_and_requires_parent_for_execution(documents, tmp_path):
     output, report, files = prepare_documents(documents, tmp_path)
-    assert report["schema_version"] == 2 and report["execution_supported"] is False
+    assert report["schema_version"] == 2 and report["execution_supported"] is True
     assert report["scope"] == "configuration_only" and report["pending"]
     assert report["producer"]["packages"]["tomli-w"]
     assert report["producer"]["python"]["version"] == list(sys.version_info[:3])
@@ -121,7 +121,7 @@ def test_schema2_retains_exact_controls_and_requires_parent_for_execution(docume
     assert not (output / "run").exists()
     with pytest.raises(ValueError, match="--pin-parent"):
         decode_plan(report, files, output, expected_producer=producer_context(), require_parent=True)
-    with pytest.raises(ValueError, match="not implemented"):
+    with pytest.raises(ValueError, match="--pin-parent"):
         prepare_run(output)
     assert not (output / "run-completion.json").exists()
     with pytest.raises(FileExistsError, match="must be new"):
@@ -538,7 +538,7 @@ def test_pure_decoder_rederives_plan_and_refuses_changed_controls(documents, tmp
     elif fault == "scope":
         report["scope"] = "executed"
     elif fault == "execution":
-        report["execution_supported"] = True
+        report["execution_supported"] = False
     elif fault == "unknown":
         report["extra"] = "ignored?"
     elif fault == "plan":

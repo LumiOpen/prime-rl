@@ -15,6 +15,8 @@ from pathlib import Path
 import torch
 from torch.distributed.checkpoint import FileSystemReader
 
+from prime_rl.utils.audit_config import trainer_config
+
 
 def need(condition, message):
     if not condition:
@@ -29,9 +31,9 @@ def sha(path):
 def inspect(checkpoint, config_path):
     checkpoint, config_path = Path(checkpoint).resolve(), Path(config_path)
     config = tomllib.loads(config_path.read_text())
-    trainer = config["trainer"]
+    trainer = trainer_config(config)
     steps = trainer["max_steps"]
-    need(type(steps) is int and steps > 0 and config["max_steps"] == steps, "Invalid update horizon")
+    need(type(steps) is int and steps > 0, "Invalid update horizon")
     need(trainer.get("max_concurrent_runs", 1) == 1, "Only single-run checkpoints supported")
     need(trainer["optim"]["type"] == "adamw", "Only native AdamW counters supported")
     need(trainer["ckpt"].get("resume_step") is None, "Resumed optimizer baseline requires a separate audit")

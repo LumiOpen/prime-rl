@@ -124,10 +124,11 @@ cover the config package's Python source, not the full transitive execution
 runtime. This is not launch-time verification of current assets.
 
 The result is a schema-2 **configuration-only** handoff with
-`execution_supported=false`. Multi-node prepared execution and lifecycle
-collection are not implemented, and `run_prepared` explicitly rejects this
-handoff. No runtime, device, distributed numerical or completion claim follows
-from preparing it. Keep native scientific settings unchanged when binding a site.
+`execution_supported=true`: the native worker implements this fixed layout.
+Execution requires `--pin-parent` and one existing homogeneous Slurm step with
+one worker per node; see the [start-run skill](../training/start-run/SKILL.md).
+The capability flag is not runtime, device, distributed numerical or completion
+evidence. Keep native scientific settings unchanged when binding a site.
 
 For a combined `rl` entrypoint, keep native science and site settings separate:
 

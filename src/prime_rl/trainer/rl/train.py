@@ -46,7 +46,7 @@ from prime_rl.utils.parity_capture import (
     trainer_optimizer,
     trainer_optimizer_complete,
 )
-from prime_rl.utils.rl_observation import audit, emit, file_identity
+from prime_rl.utils.rl_observation import audit, emit, file_identity, prepared_worker_identity
 from prime_rl.trainer.model import (
     forward,
     setup_tokenizer,
@@ -164,7 +164,7 @@ def train(config: TrainerConfig):
     audit(lambda: emit("prepared_trainer_started", _durable=True,
                        rank=world.rank, world_size=world.world_size, parent=str(Path(config.model.name).resolve()),
                        trainer_module=file_identity(__file__), python_executable=str(Path(sys.executable).absolute()),
-                       python_prefix=sys.prefix))
+                       python_prefix=sys.prefix, prepared_worker=prepared_worker_identity()))
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     trainer_loaded(parity_journal, config, model)
 

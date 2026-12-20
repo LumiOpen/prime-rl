@@ -26,6 +26,8 @@ from safetensors import safe_open
 from torch.distributed.checkpoint import CheckpointException, DefaultLoadPlanner, FileSystemReader, load
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
+from prime_rl.utils.audit_config import trainer_config
+
 CHUNK_ELEMENTS = 4 * 1024 * 1024
 MODEL = "app.model."
 OPTIMIZER = "app.optimizers.state."
@@ -230,7 +232,7 @@ def audit(checkpoint, export, config_path, emit):
     checkpoint, export, config_path = (Path(p).resolve() for p in (checkpoint, export, config_path))
     config_stamp = stamp(config_path)
     config_bytes = config_path.read_bytes()
-    trainer = tomllib.loads(config_bytes.decode())["trainer"]
+    trainer = trainer_config(tomllib.loads(config_bytes.decode()))
     need(
         trainer["model"]["impl"] == "hf" and not trainer["model"].get("lora"),
         "Unsupported native implementation or LoRA conversion",

@@ -36,7 +36,6 @@ STATUS = "native_component_plan_validated"
 KIND = "prime_rl_component_preparation"
 PACKAGES = ("prime-rl-configs", "prime-pydantic-config", "pydantic", "renderers", "verifiers", "tomli-w")
 PENDING = [
-    "multi-node prepared execution and lifecycle collection are not implemented",
     "launch-time source, parent, data, environment and output freshness checks",
     "actual scheduler, host, device and runtime observations",
     "distributed numerical qualification and final artifact audit",
@@ -469,7 +468,7 @@ def decode_plan(
         and handoff["kind"] == KIND
         and handoff["status"] == STATUS
         and handoff["scope"] == "configuration_only"
-        and handoff["execution_supported"] is False
+        and handoff["execution_supported"] is True
         and handoff["pending"] == PENDING,
         "Expected an unexecuted schema-2 native component preparation",
     )
@@ -548,7 +547,7 @@ def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output,
         "kind": KIND,
         "status": STATUS,
         "scope": "configuration_only",
-        "execution_supported": False,
+        "execution_supported": True,
         "run_dir": str(output / "run"),
         "bound_names": used,
         "files": {name: _sha(data) for name, data in files.items()},
