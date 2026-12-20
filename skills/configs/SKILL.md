@@ -44,6 +44,56 @@ report covers configuration only; inference/judge endpoints, checkpoint/data
 identities and the execution environment still need validation. Full-state
 resume uses the native existing-run workflow, not this fresh-run preparer.
 
+To author a separated trainer/policy layout, supply both inference and deployment:
+
+```bash
+uv run python -m prime_rl.utils.prepare_components \
+  --trainer trainer.template.toml --orchestrator orchestrator.template.toml \
+  --inference inference.template.toml --deployment deployment.toml \
+  --bindings /private/paths.json --pin-parent --output /private/new-component-plan
+```
+
+The deployment file uses the native `MultiNodeDeploymentConfig` fields directly:
+
+```toml
+type = "multi_node"
+num_train_nodes = 2
+gpus_per_node = 8
+num_infer_nodes = 1
+num_infer_replicas = 1
+orchestrator_on_inference = true
+```
+
+Author all six fields explicitly. Positive trainer-node/GPU counts, including odd
+counts, are supported at the configuration boundary. `gpus_per_node` determines
+trainer ranks and the homogeneous per-node reservation; it never changes policy
+TP/DP. The generated task map assigns trainer nodes first and one policy node
+with the CPU orchestrator last. This is a logical plan, not observed placement.
+
+This route validates each component with its own native type, without combined
+RL auto-setup. It requires CP1/EP1, `trainer.model.dp_replicate=1`, a matching
+explicit `orchestrator.num_train_workers`, and one TP1/DP1 request-drain policy
+API using filesystem weights. Bind the orchestrator's direct `/v1` HTTP endpoint
+to loopback at the inference port, and give its client and inference the same
+request-drain timeout. Both trainer and orchestrator need fresh checkpoint
+settings and matching positive `max_steps`; enable trainer token export. Resume,
+including `-1`, FSDP auto-setup, judge/teacher services and component environment
+overrides of runtime/scheduler/observation ownership are unsupported.
+
+All components must name the same absolute local parent and its tokenizer.
+`--pin-parent` reads and hashes its full local file inventory; omitting the flag
+performs configuration validation without reading model files. Authored native
+values must survive resolution, and the bundle retains exact submitted/effective
+configs alongside the inputs. `component_plan.decode_plan(handoff, files,
+directory, require_parent=True)` checks supplied bytes and rederives the plan
+without filesystem reads; this is not launch-time verification of current assets.
+
+The result is a schema-2 **configuration-only** handoff with
+`execution_supported=false`. Multi-node prepared execution and lifecycle
+collection are not implemented, and `run_prepared` explicitly rejects this
+handoff. No runtime, device, distributed numerical or completion claim follows
+from preparing it. Keep native scientific settings unchanged when binding a site.
+
 For a combined `rl` entrypoint, keep native science and site settings separate:
 
 ```bash

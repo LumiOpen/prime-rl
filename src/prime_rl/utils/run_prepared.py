@@ -137,6 +137,10 @@ def prepare_run(directory):
     directory = Path(directory).resolve()
     handoff = json.loads((directory / "handoff.json").read_text(), object_pairs_hook=_unique_object)
     need(
+        handoff.get("schema_version") != 2 or handoff.get("kind") != "prime_rl_component_preparation",
+        "Schema-2 component preparation is configuration-only; multi-node prepared execution is not implemented",
+    )
+    need(
         handoff.get("schema_version") == 1 and handoff.get("status") == "native_combined_config_validated",
         "Expected prepare_rl handoff.json",
     )

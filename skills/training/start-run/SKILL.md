@@ -81,6 +81,12 @@ this wrapper does not coordinate competing GPU or port reservations.
 It launches ordinary `rl @ prepared/rl.toml`; scientific settings stay in that config.
 Prepare a new directory for each attempt. Keep failed directories intact.
 
+The separated-component schema-2 handoff from `prepare_components` is an
+authoring contract only. `run_prepared` rejects it because multi-node prepared
+execution and lifecycle collection are not implemented. See the
+[configs skill](../../configs/SKILL.md) for its native deployment fields and
+configuration checks; a generated task map is not actual placement evidence.
+
 `run-completion.json` records the submitted and effective configs, parent and native
 source inventories, each rank's observed optimizer steps, final saved artifacts,
 closed training observations and the original process-supervision report. Completion
