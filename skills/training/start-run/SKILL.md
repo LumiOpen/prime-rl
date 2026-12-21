@@ -81,6 +81,45 @@ this wrapper does not coordinate competing GPU or port reservations.
 It launches ordinary `rl @ prepared/rl.toml`; scientific settings stay in that config.
 Prepare a new directory for each attempt. Keep failed directories intact.
 
+For a separated-component schema-2 handoff from `prepare_components`, run the same
+`run_prepared` command once per node in one existing homogeneous Slurm step.
+With T trainer nodes and G GPUs per node, require T+1 tasks/nodes, one task per
+node, `SLURM_PROCID == SLURM_NODEID`, and `SLURM_LOCALID=0`. Tasks 0..T-1 each
+launch static torchrun with G local ranks; task T owns TP1/DP1 policy inference,
+the CPU orchestrator and completion collection. Native code does not submit or
+nest scheduler steps. Reserve G devices on every node; policy selects its first
+assigned device and leaves G-1 reserved devices unused.
+
+Set `PRIME_RL_TRAINER_RDZV_PORT` explicitly to an available site-owned port in
+1024..65535 on trainer task zero. Every worker must see the same preparation,
+parent, pinned source files and port, with an explicit numeric GPU assignment;
+missing device selectors do not fall back to all-device discovery. Bind the
+orchestrator's sole policy endpoint to loopback during preparation. Keep worker
+runtime homes/caches/tmp isolated outside this command. The source-selected
+Python and native config producer must match preparation on every worker.
+
+The policy worker exclusively claims `component-execution`, publishes bootstrap
+and task placement, waits for policy readiness and releases the trainers with
+the orchestrator. Every worker supervises only its local process trees. Successful
+trainer and orchestrator exits plus durable request-drain closure/acknowledgement
+authorize intentional policy shutdown. Each task writes its own preflight and
+lifecycle receipts; only their complete, matching set can produce schema-2
+completion. Failed or stale attempts are retained and cannot be resumed. A
+generated plan and CPU process simulation do not qualify real distributed training.
+While schema-2 workers are active, `run-completion.json` has `status="incomplete"`
+and no failure. A caught worker/coordinator error publishes explicit failure;
+only all successful terminal joins produce `status="completed"`.
+See the [configs skill](../../configs/SKILL.md) for native deployment constraints.
+
+Schema-2 native BF16 uses the ordinary standalone inference entrypoint, which
+disables skinny GEMM before vLLM server import and records its inherited value.
+Remove inherited/authored `PRIME_RL_NATIVE_BF16_*` markers; the process owns them.
+Retain the exact accepted BLAS/provider/runtime controls for both roles. The
+completion report must contain `configured.native_bf16` and the joined native
+trainer, sampler and request receipts. At least two updates and a real request
+after a physical reload are required. Source integration and CPU shims do not
+qualify the actual placement or distributed arithmetic.
+
 `run-completion.json` records the submitted and effective configs, parent and native
 source inventories, each rank's observed optimizer steps, final saved artifacts,
 closed training observations and the original process-supervision report. Completion
@@ -100,6 +139,12 @@ path and environment prefix are retained without collapsing distinct virtual env
 30-second final observation drain follow, then streamed artifact inventories are
 collected. The enclosing execution stage must allow and enforce time for that work;
 this flag is not a deadline for the complete preparation and collection operation.
+Separated workers use local monotonic deadlines, up to 20 seconds of cleanup per
+local component and a 30-second budget per final observation drain. The outer
+step timeout must cover those phases and artifact hashing. Use kill-on-bad-exit
+and step cancellation as additional scheduler backstops. The checkpoint auditors'
+`--config` accepts either the combined effective config or schema-2
+`trainer.effective.toml`; tensor and optimizer requirements are identical.
 
 ## `sft` — SFT training
 

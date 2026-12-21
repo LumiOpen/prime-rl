@@ -27,6 +27,20 @@ def enabled():
     return bool(os.environ.get(ENV))
 
 
+def prepared_worker_identity():
+    """Attribute a trainer process to its owning prepared worker without changing training."""
+    value = os.environ.get("PRIME_RL_PREPARED_WORKER")
+    if value is None:
+        return None
+    worker = json.loads(value)
+    return {
+        **worker,
+        "local_rank": int(os.environ["LOCAL_RANK"]),
+        "local_world_size": int(os.environ["LOCAL_WORLD_SIZE"]),
+        "pid_start_ticks": int(Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()[19]),
+    }
+
+
 def require_request_consistency_observation():
     if not enabled() or os.environ.get("PRIME_RL_OBSERVATION_REQUIRED") != "1":
         raise ObservationError("request_drain requires PRIME_RL_OBSERVATION_DIR and PRIME_RL_OBSERVATION_REQUIRED=1")

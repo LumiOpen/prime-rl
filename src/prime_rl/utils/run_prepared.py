@@ -136,6 +136,10 @@ def prepare_run(directory):
 
     directory = Path(directory).resolve()
     handoff = json.loads((directory / "handoff.json").read_text(), object_pairs_hook=_unique_object)
+    if handoff.get("schema_version") == 2 and handoff.get("kind") == "prime_rl_component_preparation":
+        from prime_rl.utils.run_prepared_components import prepare_component_run
+
+        return prepare_component_run(directory)[0]
     need(
         handoff.get("schema_version") == 1 and handoff.get("status") == "native_combined_config_validated",
         "Expected prepare_rl handoff.json",
@@ -289,7 +293,7 @@ def prepare_run(directory):
     }
 
 
-def join_completion(rows, observation_id, configured, runtime=None):
+def join_completion(rows, observation_id, configured, runtime=None, *, rank_owners=None):
     """Join actual post-optimizer and final-save events, without inspecting tensors."""
     need(rows and all(row["observation_id"] == observation_id for row in rows), "Wrong observation identity")
     relevant = [row for row in rows if row["event"].startswith("prepared_trainer_")]
@@ -338,11 +342,27 @@ def join_completion(rows, observation_id, configured, runtime=None):
             rank_rows[0]["payload"].get("parent") == configured["parent_directory"],
             f"Rank {rank} started from a different parent",
         )
-        if runtime is not None:
+        rank_runtime = runtime
+        if rank_owners is not None:
+            owner = rank_owners[rank]
+            started = rank_rows[0]
+            attribution = started["payload"].get("prepared_worker")
             need(
-                rank_rows[0]["payload"].get("trainer_module") == runtime["module_origins"]["prime_rl.trainer.rl.train"]
-                and rank_rows[0]["payload"].get("python_executable") == runtime["python_executable"]
-                and rank_rows[0]["payload"].get("python_prefix") == runtime["python_prefix"],
+                started["host"] == owner["host"]
+                and str(started["pid"]) in owner["owned_processes"]
+                and digest(attribution)
+                == digest(
+                    {**owner["attribution"], "pid_start_ticks": owner["owned_processes"].get(str(started["pid"]))}
+                ),
+                f"Rank {rank} does not belong to its observed task/process placement",
+            )
+            rank_runtime = owner["runtime"]
+        if rank_runtime is not None:
+            need(
+                rank_rows[0]["payload"].get("trainer_module")
+                == rank_runtime["module_origins"]["prime_rl.trainer.rl.train"]
+                and rank_rows[0]["payload"].get("python_executable") == rank_runtime["python_executable"]
+                and rank_rows[0]["payload"].get("python_prefix") == rank_runtime["python_prefix"],
                 f"Rank {rank} executed a different trainer source or Python interpreter",
             )
         step_rows = rank_rows[1:-2]
@@ -402,7 +422,7 @@ class CompletionInspector:
         return verify(self.report["observation_directory"], self.report["observation_id"])
 
 
-def collect_completion(report, lifecycle):
+def collect_completion(report, lifecycle, *, rank_owners=None, observation=None):
     need(
         lifecycle["outcome"] == "awaiting_independent_completion_checks"
         and lifecycle["native_exit_code"] == 0
@@ -419,7 +439,8 @@ def collect_completion(report, lifecycle):
         need(pin(report["readback_config"]["path"]) == report["readback_config"], "Native readback config changed")
     need(source_inventory() == report["source"], "Native source changed during execution")
     need(inventory(report["parent"]["directory"]) == report["parent"], "Parent changed during execution")
-    observation = verify(report["observation_directory"], report["observation_id"])
+    if observation is None:
+        observation = verify(report["observation_directory"], report["observation_id"])
     need(
         observation["weight_update_consistency"] == "request_drain"
         and observation["request_consistency"].get("terminal_closure_receipt")
@@ -436,6 +457,7 @@ def collect_completion(report, lifecycle):
         report["observation_id"],
         report["configured"],
         report["runtime"],
+        rank_owners=rank_owners,
     )
     from prime_rl.utils.native_bf16_completion import join_native_completion
 
@@ -464,6 +486,11 @@ def write_report(path, report):
 
 def run(directory, timeout_seconds):
     need(math.isfinite(timeout_seconds) and timeout_seconds > 0, "--timeout-seconds must be finite and positive")
+    handoff = json.loads((Path(directory) / "handoff.json").read_text())
+    if handoff.get("schema_version") == 2 and handoff.get("kind") == "prime_rl_component_preparation":
+        from prime_rl.utils.run_prepared_components import run_components
+
+        return run_components(Path(directory).resolve(), timeout_seconds)
     report = prepare_run(directory)
     directory = Path(report["prepared"]["directory"])
     output = directory / "run-completion.json"

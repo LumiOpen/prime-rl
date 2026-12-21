@@ -46,7 +46,32 @@ generation does not establish live runtime compatibility or numerical acceptance
 Every actual role rejects profile/provider/interface drift before native work.
 
 Use the normal `prepare_rl` / `run_prepared` workflow with the resulting authored
-configuration. Keep mandatory ordinary observation, final full checkpoint and HF
+configuration for combined single-node execution. Separated components use
+`prepare_components` with standalone trainer, inference, orchestrator and native
+deployment TOMLs, then the same `run_prepared` command on each owned task. Put the
+identical `[native_bf16]` table in the standalone trainer and inference files.
+The schema-2 resolver checks equality and at least two updates; completion retains
+the selected options in `configured.native_bf16` and runs the same native receipt
+join after the ordinary all-rank/task ownership and checkpoint joins.
+
+For one four-GPU trainer node plus one policy/coordinator node, author
+`num_train_nodes=1`, `gpus_per_node=4`, `num_infer_nodes=1`,
+`num_infer_replicas=1`, `orchestrator_on_inference=true`, `type="multi_node"`
+and `orchestrator.num_train_workers=4`. Both tasks receive four GPUs; policy uses
+only its first assigned GPU. Its CPU coordinator uses the local loopback `/v1`
+endpoint. This placement has no inter-host trainer collectives. Multiple trainer
+nodes require separate distributed runtime and numerical acceptance. The combined
+`RLConfig` BF16 path still requires a single-node deployment. Schema-2 refuses
+judge/teacher services, NCCL weight transport, inference replicas/TP/DP greater
+than one, CP/EP greater than one, multiple FSDP shard groups and resume.
+
+The standalone inference entrypoint applies native skinny disable before importing
+the vLLM server, retaining the inherited value in the runtime-owned marker.
+Do not author or inherit `PRIME_RL_NATIVE_BF16_*` process markers in schema-2
+workers. Preserve the selected BLAS environment: actual process getters, exact
+role runtime/provider profiles and per-load receipts still gate execution.
+
+Keep mandatory ordinary observation, final full checkpoint and HF
 export enabled, at least two steps and a schedule that samples after the first
 reload. The horizon alone does not guarantee a post-reload sample. A complete native result requires generation-zero installation,
 an acknowledged physical reload, a subsequent real request, paired all-rank

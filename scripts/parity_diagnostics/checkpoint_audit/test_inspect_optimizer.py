@@ -1,6 +1,9 @@
 """Real tiny CPU DCP files exercise the scalar reader and its refusal paths."""
 
+import tomllib
+
 import pytest
+import tomli_w
 import torch
 from inspect_optimizer import inspect
 from torch.distributed.checkpoint import save
@@ -45,8 +48,13 @@ min_lr = 1.5e-7
     return target, config
 
 
-def test_seven_actual_cpu_updates_and_no_model_tensor_read(tmp_path):
+@pytest.mark.parametrize("standalone", [False, True])
+def test_seven_actual_cpu_updates_and_no_model_tensor_read(tmp_path, standalone):
     target, config = checkpoint(tmp_path)
+    if standalone:
+        document = tomllib.loads(config.read_text())["trainer"]
+        document["model"] = {"impl": "hf"}
+        config.write_text(tomli_w.dumps(document))
     report = inspect(target, config)
     assert report["all_optimizer_counters_equal"] == 7
     assert report["optimizer_counter_count"] == 2

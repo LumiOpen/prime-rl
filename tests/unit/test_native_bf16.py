@@ -3,6 +3,8 @@
 import asyncio
 import copy
 import os
+import subprocess
+import sys
 import uuid
 from types import SimpleNamespace as NS
 
@@ -127,6 +129,41 @@ def test_environment_and_pinned_profile_are_explicit_and_fail_on_drift(recipe):
         validate_profile(recipe, "sampler", {**profile, "hip": "changed"})
 
 
+def test_standalone_sampler_entrypoint_sets_controls_before_import(recipe):
+    import json
+
+    code = """
+import importlib.abc, importlib.util, json, os, sys
+from prime_rl.configs.inference import InferenceConfig
+from prime_rl.entrypoints.inference import inference_local
+
+class ServerBoundary(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "prime_rl.inference.vllm.server":
+            assert os.environ["VLLM_ROCM_USE_SKINNY_GEMM"] == "0"
+            assert os.environ["PRIME_RL_NATIVE_BF16_SKINNY_BEFORE"] == "1"
+            assert os.environ["TORCH_BLAS_PREFER_HIPBLASLT"] == "1"
+            assert not any(name == "vllm" or name.startswith("vllm.") for name in sys.modules)
+            return importlib.util.spec_from_loader(fullname, self)
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        module.server = lambda config, vllm_extra: print("pre-import controls observed")
+
+sys.meta_path.insert(0, ServerBoundary())
+inference_local(InferenceConfig.model_validate(json.loads(sys.argv[1])))
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code, json.dumps(configs(recipe)["inference"])],
+        env={**os.environ, "VLLM_ROCM_USE_SKINNY_GEMM": "1", "TORCH_BLAS_PREFER_HIPBLASLT": "1"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pre-import controls observed" in result.stdout
+
+
 def test_generation_owner_requires_ordered_loads_and_never_recovers_from_poison():
     initial = {"owner": "engine", "rank": 0, "pid": 11, "generation": 0, "weight_receipt": "initial"}
     owner = GenerationOwner("engine", 0, 11)
@@ -194,6 +231,11 @@ def test_ops_recipe_generator_keeps_distinct_actual_role_profiles(recipe):
 
 @pytest.fixture
 def completion(recipe):
+    return completion_rows(recipe)
+
+
+def completion_rows(recipe):
+    """Declared CPU control receipts shared by journal and component simulations."""
     profile = {"hip": "test", "gcn_arch": "gfx90a", "sources": {"flash_attn/flash_attn_interface.py": "b" * 64}}
     recipe.update(trainer_runtime_sha256=digest(profile), sampler_runtime_sha256=digest(profile))
     configured = {"native_bf16": recipe, "max_steps": 1, "trainer_ranks": [0], "parent_directory": "/parent"}

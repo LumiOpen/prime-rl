@@ -113,8 +113,25 @@ def _unique_object(pairs):
     return result
 
 
-def prepare(trainer: Path, orchestrator: Path, bindings: Path, output: Path) -> dict:
-    """Write a new preparation bundle. No model/data reads or child processes."""
+def prepare(
+    trainer: Path,
+    orchestrator: Path,
+    bindings: Path,
+    output: Path,
+    *,
+    inference: Path | None = None,
+    deployment: Path | None = None,
+    pin_parent: bool = False,
+) -> dict:
+    """Write native configs; read the local parent only with --pin-parent. Never launch."""
+    if (inference is None) != (deployment is None):
+        raise ValueError("Supply --inference and --deployment together")
+    if inference is not None:
+        from prime_rl.utils.component_plan import prepare_plan
+
+        return prepare_plan(trainer, orchestrator, inference, deployment, bindings, output, pin_parent=pin_parent)
+    if pin_parent:
+        raise ValueError("--pin-parent requires --inference and --deployment")
     output = output.absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Preparation output must be new: {output}")
@@ -176,11 +193,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trainer", type=Path, required=True)
     parser.add_argument("--orchestrator", type=Path, required=True)
+    parser.add_argument("--inference", type=Path, help="Managed policy config; requires --deployment")
+    parser.add_argument("--deployment", type=Path, help="Native separated multi-node deployment; requires --inference")
+    parser.add_argument(
+        "--pin-parent", action="store_true", help="Inventory the shared local parent; no execution support"
+    )
     parser.add_argument("--bindings", type=Path, required=True, help="JSON string bindings; no environment expansion")
     parser.add_argument("--output", type=Path, required=True, help="New private directory for bound configs")
     args = parser.parse_args()
     try:
-        result = prepare(args.trainer, args.orchestrator, args.bindings, args.output)
+        result = prepare(
+            args.trainer,
+            args.orchestrator,
+            args.bindings,
+            args.output,
+            inference=args.inference,
+            deployment=args.deployment,
+            pin_parent=args.pin_parent,
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

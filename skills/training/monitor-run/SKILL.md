@@ -255,6 +255,12 @@ separate `run_prepared` native completion join; missing control receipts fail th
 run. Keep qualification unassessed until numerical, export and evaluation checks
 pass for the actual schedule. Do not apply the FP32-specific resident readback
 contract to BF16 or change science, head, optimization/reduction dtypes or parent.
+For schema-2, also join each trainer rank to its task-local owned process and
+retain every task's preflight/lifecycle receipts. Confirm
+`configured.native_bf16` matches both effective component configs. The same
+native receipt verifier must succeed across the separated journals; ordinary
+completion alone is insufficient. The standalone runtime-stack CLI observes its
+own process and does not attest loaded trainer/sampler libraries or transport.
 
 For a predeclared diagnostic, use
 [`diagnostic_supervision.supervise`](../../../scripts/parity_diagnostics/SUPERVISION.md)

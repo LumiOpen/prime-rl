@@ -2,10 +2,12 @@ import json
 import pickle
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import audit_tensors
 import pytest
+import tomli_w
 import torch
 from safetensors.torch import save_file
 from torch.distributed.checkpoint import save
@@ -81,8 +83,11 @@ min_lr = 1.5e-7
 
 
 @pytest.mark.parametrize("sharded", [False, True])
-def test_real_dcp_exact_export_complete_moments_and_selective_reads(tmp_path, monkeypatch, sharded):
+@pytest.mark.parametrize("standalone", [False, True])
+def test_real_dcp_exact_export_complete_moments_and_selective_reads(tmp_path, monkeypatch, sharded, standalone):
     checkpoint, export, config = fixture(tmp_path, sharded=sharded)
+    if standalone:
+        config.write_text(tomli_w.dumps(tomllib.loads(config.read_text())["trainer"]))
     read_keys = []
     original = audit_tensors.load_one
 
