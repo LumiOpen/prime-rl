@@ -87,8 +87,8 @@ def sampler_environment(environment):
 def validate_profile(options, role, profile):
     require(role in ("trainer", "sampler"), "Unknown native BF16 role")
     require(
-        profile["hip"] and str(profile["gcn_arch"]).split(":")[0] == "gfx90a",
-        "native_bf16 supports the pinned ROCm gfx90a profile only",
+        profile["hip"] and str(profile["gcn_arch"]).split(":")[0] in {"gfx90a", "gfx942"},
+        "native_bf16 supports pinned ROCm gfx90a or gfx942 profiles only",
     )
     require(
         digest(profile) == options[role + "_runtime_sha256"],

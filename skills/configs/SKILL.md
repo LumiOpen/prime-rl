@@ -104,6 +104,10 @@ environment has no undeclared external services.
 
 For explicit native BF16, put matching `[native_bf16]` tables in the standalone
 trainer and inference TOMLs, using the ops-generated exact role/provider pins.
+Supported architectures are ROCm gfx90a and gfx942. Capture each role's actual
+runtime and target-built provider receipts, then regenerate the recipe when the
+architecture changes. Runtime, provider and interface pins remain exact; source
+support and CPU configuration checks do not establish GPU numerical qualification.
 Both components must select it and `max_steps` must be at least two. The
 standalone types retain all BF16 runtime restrictions; the combined `RLConfig`
 multi-node BF16 guard is unchanged. A one-node four-rank trainer plus separated

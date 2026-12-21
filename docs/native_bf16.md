@@ -7,7 +7,7 @@ default. The option uses the existing FA2 paged-KV gather adapter, process-lifet
 change optimizer, learning rate, loss, rewards, sampling, parent checkpoint,
 BF16 compute, optimization/reduction dtypes or trainer head behavior.
 
-The supported scope is dense HF Qwen3 on a pinned ROCm gfx90a runtime, eager
+The supported scope is dense HF Qwen3 on a pinned ROCm gfx90a or gfx942 runtime, eager
 sampler TP/DP/PP1, preserved HF operations, the existing sampler FP32 head,
 BF16 cache and no prefix caching, chunked prefill, quantization, LoRA or KV
 offload/transfer. The trainer uses HF FA2 without compilation, CP1, ordinary
@@ -95,11 +95,13 @@ The gather adapter synchronizes CPU metadata and gathers GPU KV buffers. It has
 no efficient-serving claim. Ordinary concurrent/mixed prefill-decode schedules
 remain unqualified until checked using their actual shapes and schedule.
 
-A future architecture such as gfx942 requires its own built provider, exact role
-profiles and independent numerical/runtime acceptance. The current architecture
-guard rejects it. A port should reuse the same arithmetic and lifecycle code
-with a reviewed support allowance; a gfx90a binary or prior pass is not evidence
-for that architecture.
+Both gfx90a and gfx942 use the same arithmetic and lifecycle code. Each requires
+a provider built for the target architecture, exact role profiles and independent
+numerical/runtime acceptance. Changing the architecture requires newly captured
+role profiles and regenerated recipe pins; a gfx90a profile pin cannot validate a
+gfx942 runtime. Source support alone does not establish numerical qualification,
+and a binary or prior pass for one architecture is not evidence for the other.
+Other architectures and non-ROCm runtimes are rejected.
 
 Native controls have separate receipts linked to ordinary request/load receipts;
 the ordinary worker snapshot schema and its strict verifier are unchanged. Trainer

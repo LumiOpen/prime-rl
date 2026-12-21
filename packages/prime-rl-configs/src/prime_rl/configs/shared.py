@@ -28,7 +28,7 @@ EnvVars: TypeAlias = Annotated[dict[str, str], AfterValidator(reject_protected_e
 
 
 class NativeBF16Config(BaseConfig):
-    """Explicit experimental dense-Qwen3/gfx90a arithmetic contract for ordinary RL."""
+    """Explicit experimental dense-Qwen3/ROCm gfx90a or gfx942 contract for ordinary RL."""
 
     provider_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     interface_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")

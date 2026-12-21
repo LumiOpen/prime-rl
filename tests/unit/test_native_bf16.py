@@ -105,7 +105,8 @@ def test_native_rejects_unsupported_sampler_semantics(recipe, field, value):
         InferenceConfig.model_validate(data)
 
 
-def test_environment_and_pinned_profile_are_explicit_and_fail_on_drift(recipe):
+@pytest.mark.parametrize("arch", ["gfx90a", "gfx942"])
+def test_environment_and_pinned_profile_are_explicit_and_fail_on_drift(recipe, arch):
     inherited = {"PYTHONPATH": "/inherited", "VLLM_ROCM_USE_SKINNY_GEMM": "1"}
     selected = sampler_environment(inherited)
     assert inherited["VLLM_ROCM_USE_SKINNY_GEMM"] == "1"
@@ -116,17 +117,28 @@ def test_environment_and_pinned_profile_are_explicit_and_fail_on_drift(recipe):
         sampler_environment({"PRIME_RL_PARITY_PLAN": "/plan"})
     profile = {
         "hip": "test",
-        "gcn_arch": "gfx90a:sramecc+",
+        "gcn_arch": arch + ":sramecc+",
         "sources": {"flash_attn/flash_attn_interface.py": "b" * 64},
     }
+    other_arch = "gfx90a" if arch == "gfx942" else "gfx942"
+    recipe["sampler_runtime_sha256"] = digest({**profile, "gcn_arch": other_arch + ":sramecc+"})
+    with pytest.raises(ValueError, match="role profile"):
+        validate_profile(recipe, "sampler", profile)
     recipe["sampler_runtime_sha256"] = digest(profile)
     assert validate_profile(recipe, "sampler", profile) == profile
     with pytest.raises(ValueError, match="role profile"):
         validate_profile(recipe, "trainer", profile)
-    with pytest.raises(ValueError, match="gfx90a"):
-        validate_profile(recipe, "sampler", {**profile, "gcn_arch": "gfx942"})
     with pytest.raises(ValueError, match="role profile"):
         validate_profile(recipe, "sampler", {**profile, "hip": "changed"})
+    for mutation, error in [
+        ({"gcn_arch": "gfx950"}, "pinned ROCm"),
+        ({"hip": None}, "pinned ROCm"),
+        ({"sources": {"flash_attn/flash_attn_interface.py": "e" * 64}}, "interface source"),
+    ]:
+        changed = {**profile, **mutation}
+        recipe["sampler_runtime_sha256"] = digest(changed)
+        with pytest.raises(ValueError, match=error):
+            validate_profile(recipe, "sampler", changed)
 
 
 def test_standalone_sampler_entrypoint_sets_controls_before_import(recipe):
@@ -193,7 +205,8 @@ def test_generation_owner_requires_ordered_loads_and_never_recovers_from_poison(
             action()
 
 
-def test_ops_recipe_generator_keeps_distinct_actual_role_profiles(recipe):
+@pytest.mark.parametrize("arch", ["gfx90a", "gfx942"])
+def test_ops_recipe_generator_keeps_distinct_actual_role_profiles(recipe, arch):
     runtime = {
         "packages": {},
         "sources": {name: "b" * 64 for names in SOURCE_FILES.values() for name in names},
@@ -202,7 +215,7 @@ def test_ops_recipe_generator_keeps_distinct_actual_role_profiles(recipe):
         "environment": {name: None for name in ENVIRONMENT_KEYS},
         "device_name": "fixture",
         "capability": [9, 0],
-        "gcn_arch": "gfx90a",
+        "gcn_arch": arch,
         "deterministic_algorithms": False,
         "float32_matmul_precision": "highest",
     }
@@ -220,10 +233,23 @@ def test_ops_recipe_generator_keeps_distinct_actual_role_profiles(recipe):
     assert generated["sampler_runtime_sha256"] == digest(sampler["runtime"])
     assert generated["trainer_runtime_sha256"] != generated["sampler_runtime_sha256"]
     assert generated["blas_preference"] == "cublas" and generated["sampler_linear"] == "torch"
-    sampler["runtime"]["gcn_arch"] = "gfx942"
-    with pytest.raises(ValueError, match="gfx90a"):
-        recipe_from_receipts(trainer, sampler)
-    sampler["runtime"]["gcn_arch"] = "gfx90a"
+    assert generated["provider_sha256"] == recipe["provider_sha256"]
+    assert generated["interface_sha256"] == recipe["interface_sha256"]
+    for role, receipt in (("trainer", trainer), ("sampler", sampler)):
+        assert validate_profile(generated, role, receipt["runtime"]) == receipt["runtime"]
+        for mutation, error in [
+            ({"gcn_arch": "gfx950"}, "pinned ROCm"),
+            ({"hip": None}, "pinned ROCm"),
+            ({"sources": {**runtime["sources"], "flash_attn/flash_attn_interface.py": "e" * 64}}, "interface source"),
+        ]:
+            broken = copy.deepcopy(receipt)
+            broken["runtime"].update(mutation)
+            with pytest.raises(ValueError, match=error):
+                recipe_from_receipts(broken if role == "trainer" else trainer, broken if role == "sampler" else sampler)
+    broken = copy.deepcopy(sampler)
+    broken["provider"]["compiled_provider"]["sha256"] = "e" * 64
+    with pytest.raises(ValueError, match="Role provider receipts differ"):
+        recipe_from_receipts(trainer, broken)
     del trainer["provider"]["compiled_provider"]["bytes"]
     with pytest.raises(ValueError, match="schema"):
         recipe_from_receipts(trainer, sampler)
