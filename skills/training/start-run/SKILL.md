@@ -41,6 +41,12 @@ uv run rl @ examples/basic/reverse-text/rl.toml --dry-run                       
   members with `uv sync --all-packages` (all) or `uv sync --package prime-rl
   --package <env>` (one) — they're auto-discovered, no `pyproject.toml` edit needed.
 
+For an instrumented RL checkpoint-resume diagnostic, follow
+[`docs/checkpoint-load-observation.md`](../../../docs/checkpoint-load-observation.md).
+Use fresh copied checkpoint/output paths and bind both trainer and orchestrator to
+the same pinned observation plan. Loaded-state receipts do not establish exact
+asynchronous trajectory replay or replace normal completion/export checks.
+
 ## `sft` — SFT training
 
 Launches torchrun internally — never call torchrun directly.

@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import setup_ckpt_managers
+from prime_rl.utils.checkpoint_observation import observe_trainer_load, require_resume_if_observing
 from prime_rl.trainer.multi_ckpt import setup_multi_checkpoint_manager
 from prime_rl.trainer.optim import setup_optimizer, setup_multi_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler, setup_multi_scheduler
@@ -218,8 +219,19 @@ def train(config: TrainerConfig):
 
     # Optionally, resume training from a checkpoint
     progress = Progress()
+    require_resume_if_observing(checkpoint_step)
     if checkpoint_step is not None:
         ckpt_manager.load(checkpoint_step, model, [optimizer], scheduler, progress)
+        observe_trainer_load(
+            model,
+            optimizer,
+            scheduler,
+            progress,
+            ckpt_manager.get_ckpt_path(checkpoint_step),
+            checkpoint_step,
+            config.output_dir,
+            skip_optimizer=config.ckpt.skip_optimizer,
+        )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
         logger.info(f"Resuming training from checkpoint step {checkpoint_step}")

@@ -314,8 +314,19 @@ class Orchestrator:
 
         self.lora_name = config.model.lora.name if config.model.lora else None
 
+        from prime_rl.utils.checkpoint_observation import observe_orchestrator_load, require_resume_if_observing
+
+        require_resume_if_observing(self.resume_step)
         if self.resume_step is not None and self.ckpt_manager is not None:
             self.ckpt_manager.load(self.progress, step=self.resume_step)
+            await asyncio.to_thread(
+                observe_orchestrator_load,
+                self.progress,
+                self.ckpt_manager.get_ckpt_path(self.resume_step) / "progress.pt",
+                self.resume_step,
+                config.output_dir,
+                skip_progress=config.ckpt.skip_progress,
+            )
             # The checkpoint finished step ``resume_step``; resume at the next step. Derive the step
             # from ``resume_step`` (not the loaded progress.step) so it stays coordinated with the
             # trainer even when ``ckpt.skip_progress`` left the counter unrestored.
