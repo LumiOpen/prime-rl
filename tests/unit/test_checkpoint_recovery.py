@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -462,9 +463,10 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     assert report["status"] == "failed" and report["launch"] and report["bootstrap"]
     if trainer_ranks == 4:
         assert report["plan"]["judge"]["gpus"] == judge_tp
-        assert report["configured"]["judge"]["parallel"]["tp"] == judge_tp
+        effective_judge = tomllib.loads((directory / "judge.effective.toml").read_text())
+        assert effective_judge["parallel"]["tp"] == judge_tp
         if judge_tp == 2:
-            assert report["configured"]["judge"]["max_num_seqs"] == 16
+            assert effective_judge["max_num_seqs"] == 16
     sealed = recovery.seal(directory, checkpoint_interval, tmp_path / "managed-seal.json")
     trainer = sealed["restore"]["trainer"]["receipt"]
     lifecycle = json.loads((directory / "component-execution/tasks/0/lifecycle.json").read_text())
