@@ -169,6 +169,14 @@ eight-update horizon and interval three, not an already-running five-update
 attempt without recoverable checkpoints. CPU Gloo/DTensor proof does not qualify
 GPU FSDP, NCCL, model fit or numerical behavior.
 
+For an optional final artifact check after the recovered attempt has stopped, use
+the native [CPU auditor](../../../scripts/parity_diagnostics/checkpoint_audit/README.md)
+on immutable checkpoint/export artifacts.
+Use the original `trainer.effective.toml`, the explicit `recovery.json` and the
+exact training PyTorch runtime. Warmup may extend beyond the absolute horizon.
+The auditor validates saved state and declared recovery metadata; native restore,
+completion and cleanup receipts separately establish execution.
+
 `run-completion.json` records the submitted and effective configs, parent and native
 source inventories, each rank's observed optimizer steps, final saved artifacts,
 closed training observations and the original process-supervision report. Completion

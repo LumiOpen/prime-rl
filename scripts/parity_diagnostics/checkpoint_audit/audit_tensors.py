@@ -228,13 +228,14 @@ def compare_export(trainer, exported, expected_dtype):
     }
 
 
-def audit(checkpoint, export, config_path, emit):
+def audit(checkpoint, export, config_path, emit, *, recovery_manifest=None):
     checkpoint, export, config_path = (Path(p).resolve() for p in (checkpoint, export, config_path))
     config_stamp = stamp(config_path)
     config_bytes = config_path.read_bytes()
     trainer = trainer_config(tomllib.loads(config_bytes.decode()))
+    lora = trainer["model"].get("lora")
     need(
-        trainer["model"]["impl"] == "hf" and not trainer["model"].get("lora"),
+        trainer["model"]["impl"] == "hf" and (lora is None or lora == "None"),
         "Unsupported native implementation or LoRA conversion",
     )
     need(trainer["model"]["optimization_dtype"] == "float32", "Expected authored FP32 optimization")
@@ -264,7 +265,7 @@ def audit(checkpoint, export, config_path, emit):
         model_config.get("tie_word_embeddings") is False,
         "Tied/unknown embeddings require explicit native conversion audit",
     )
-    counters = inspect_counters(checkpoint, config_path)
+    counters = inspect_counters(checkpoint, config_path, recovery_manifest=recovery_manifest)
     metadata = FileSystemReader(checkpoint).read_metadata()
     chunk_count = validate_chunk_coverage(metadata)
     keys = metadata.state_dict_metadata
@@ -351,6 +352,9 @@ def audit(checkpoint, export, config_path, emit):
         stamp(config_path) == config_stamp and config_path.read_bytes() == config_bytes,
         "Authored config changed during audit",
     )
+    if recovery_manifest is not None:
+        need(hashlib.sha256(Path(recovery_manifest).read_bytes()).hexdigest()
+             == counters["recovery"]["manifest_sha256"], "Recovery manifest changed during tensor audit")
     return {
         "status": "passed" if not failed else "failed",
         "failed_tensors": failed,
@@ -379,6 +383,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "export", "config", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--recovery-manifest", type=Path, help="Explicit native sealed recovery.json; metadata binding only")
     args = parser.parse_args()
     need(
         not args.output.resolve().is_relative_to(args.checkpoint.resolve())
@@ -396,7 +401,7 @@ def main():
             record_count += 1
 
         try:
-            report = audit(args.checkpoint, args.export, args.config, emit)
+            report = audit(args.checkpoint, args.export, args.config, emit, recovery_manifest=args.recovery_manifest)
         except (Exception, CheckpointException) as error:
             report = {
                 "status": "failed",

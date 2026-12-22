@@ -33,13 +33,27 @@ FP32 exports must also declare `float32` in their HF dtype metadata, without a
 conflicting alias. The sampler must still request FP32 explicitly: vLLM's `auto`
 policy can select reduced precision even with FP32 metadata.
 
-Supported inputs are single-run, non-resumed AdamW checkpoints with a no-warmup
-cosine schedule, an untied HF model with FP32 optimization state, and a stable BF16
-or explicitly configured FP32 safetensors export at the configured final step.
-Every saved model tensor must have optimizer
-state. LoRA, frozen saved tensors, persistent buffers, renamed parameters, tied
+Supported inputs are single-run AdamW checkpoints with the authored native cosine
+schedule, including warmup, an untied HF model with FP32 optimization state, and a
+stable BF16 or explicitly configured FP32 safetensors export at the configured
+absolute final step. The scheduler state is replayed with the exact training
+PyTorch runtime. A horizon inside warmup is supported; warmup equal to the horizon
+is rejected because the native zero-duration decay fails at the final step.
+Every saved model tensor must have optimizer state. LoRA, frozen saved tensors,
+persistent buffers, renamed parameters, tied
 embeddings and other dtype conversions are rejected. Unsupported formats need an
 explicit audit implementation.
+
+For a recovered run, supply the original `trainer.effective.toml` and add
+`--recovery-manifest /path/to/prepared/recovery.json` to either command. The
+manifest binds the declared starting step and unchanged trainer science. The
+report verifies the source receipt counters and scheduler-state digest as
+metadata; source artifacts, actual restoration and executed updates still need
+the native recovery and completion evidence. Without a manifest or an authored
+resume step, the starting step remains unknown. `expected_updates` is the absolute
+saved optimizer counter. `updates_since_declared_initial_step` is arithmetic and
+does not prove execution. Keep original effective defaults and explicit nulls;
+do not substitute a sparse config or resolve new defaults.
 
 A passing report verifies these saved artifacts. It does not establish successful
 process cleanup, trainer/sampler numerical agreement, evaluation quality or release

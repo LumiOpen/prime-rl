@@ -15,6 +15,62 @@ from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, Metadata
 from torch.distributed.checkpoint.state_dict import get_state_dict
 
 
+@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.parametrize("effective", [False, True])
+def test_warmup_final_artifacts_and_standalone_recovery_cli(tmp_path, resumed, effective):
+    from test_inspect_optimizer import checkpoint, recovery_manifest
+    from torch.distributed.checkpoint import FileSystemReader, load
+
+    target, config = checkpoint(tmp_path, steps=8, warmup=10, resume_step=3 if resumed else None)
+    document = tomllib.loads(config.read_text())
+    document["trainer"]["model"] = {"impl": "hf", "optimization_dtype": "float32", "compute_dtype": "bfloat16"}
+    document["trainer"]["ckpt"]["resume_step"] = "None"
+    document["trainer"]["ckpt"]["weights"] = {"save_format": "safetensors", "save_adapter_separately": False}
+    config.write_text(tomli_w.dumps(document))
+    manifest = recovery_manifest(tmp_path, config) if resumed else None
+    if effective:
+        document["trainer"]["model"]["lora"] = "None"
+        config.write_text(tomli_w.dumps(document))
+        manifest = recovery_manifest(tmp_path, config) if resumed else None
+        config.write_text(tomli_w.dumps(document["trainer"]))
+    metadata = FileSystemReader(target).read_metadata()
+    state = {"app": {"model": {name.removeprefix("app.model."): torch.empty(spec.size, dtype=spec.properties.dtype)
+                               for name, spec in metadata.state_dict_metadata.items() if name.startswith("app.model.")}}}
+    load(state, checkpoint_id=target)
+    export = tmp_path / "weights/step_8"
+    export.mkdir(parents=True)
+    save_file({name: value.to(torch.bfloat16) for name, value in state["app"]["model"].items()},
+              export / "model.safetensors")
+    (export / "STABLE").touch()
+    (export / "config.json").write_text(json.dumps({"tie_word_embeddings": False}))
+    output = tmp_path / "audit"
+    argv = [sys.executable, str(Path(audit_tensors.__file__)), "--checkpoint", str(target), "--export", str(export),
+            "--config", str(config), "--output", str(output)]
+    if manifest:
+        argv += ["--recovery-manifest", str(manifest)]
+    result = subprocess.run(argv, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "passed"
+    counters = report["optimizer_counters"]
+    assert counters["absolute_final_step"] == counters["all_optimizer_counters_equal"] == 8
+    assert counters["declared_initial_step"] == (3 if resumed else None)
+    assert counters["scheduler"]["warmup_steps"] == 10
+    assert report["export_dtype"] == "bfloat16"
+    assert report["all_saved_model_tensors_have_optimizer_state"] is True
+    assert report["counts"]["model_tensors"] == 2 and report["counts"]["moment_tensors"] == 4
+
+
+@pytest.mark.parametrize("lora", [{}, False, {"rank": 8}])
+def test_explicit_lora_config_is_not_treated_as_null(tmp_path, lora):
+    checkpoint, export, config = fixture(tmp_path)
+    document = tomllib.loads(config.read_text())
+    document["trainer"]["model"]["lora"] = lora
+    config.write_text(tomli_w.dumps(document))
+    with pytest.raises(ValueError, match="LoRA conversion"):
+        audit_tensors.audit(checkpoint, export, config, lambda row: None)
+
+
 def fixture(
     tmp_path, change_state=lambda app: None, change_export=lambda values: None, sharded=False, distributed=False
 ):
