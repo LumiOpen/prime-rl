@@ -1,0 +1,68 @@
+# Check rollout yield before training
+
+Run a fixed task cohort to verify a recipe produces usable GRPO groups before launching a trainer.
+
+## 1. Prerequisites
+
+Start fresh generation-zero policy servers serving the pinned local parent (and a judge if needed). This command connects to them; you own launching and stopping them.
+
+Use your proposed renderer, sampling, rewards, filters, and group sizes, plus:
+
+- Rollout-count batching (`batch_size` set, `token_batch_size` unset)
+- Policy-sampled GRPO environments
+- Explicit filesystem `request_drain` (`weight_broadcast.type = "filesystem"`, `model.client.weight_update_consistency = "request_drain"`). No weight broadcasts or NCCL run here.
+
+## 2. Run the check
+
+Each attempt needs a new `--output` directory (`--bindings` is optional unless `orchestrator.toml` uses placeholders):
+
+```bash
+uv run python -m prime_rl.utils.cohort_yield \
+  --orchestrator orchestrator.toml \
+  --bindings paths.json \
+  --cohort groups.json \
+  --output yield-check
+```
+
+## 3. Author the cohort file
+
+Pick tasks and thresholds before viewing outputs; never add easier tasks afterward. Each `task_idx` indexes the environment's loaded dataset (after loader transforms) and must exist in the native first-epoch pool (respecting `exclude_tasks_path`).
+
+Example single-arm screen:
+
+```json
+{
+  "groups": [
+    {"env_name": "english-math", "task_idx": 0},
+    {"env_name": "english-math", "task_idx": 5}
+  ],
+  "timeout_seconds": 2700,
+  "min_usable_rollouts": {"english-math": 4},
+  "min_distinct_tasks": {"english-math": 2},
+  "required_batches": 0
+}
+```
+
+`min_usable_rollouts` and `min_distinct_tasks` must name the same arms, with positive integer targets, and you must set at least one target (arm targets, `required_batches > 0`, or both).
+
+- **Subset screen (`required_batches: 0`):** Runs every listed group without dispatcher occupancy caps so you can screen selected arms independently. `pre_batch_eligible_not_trained` counts finite, nonzero-advantage rollouts surviving pre-batch filters—not batch inclusion or learning. Subset screens normally form no complete batch because the sink keeps the authored mixer.
+- **Full-mixer check (`required_batches > 0`, e.g. `2`):** List every roster arm; `groups` is an ordered maximum group budget and native mixer caps stay active. Once targets are met, admission stops and in-flight groups drain (unused groups remain in the receipt). Passing batches hit full `batch_size` after post-batch filters and meet every arm's base quota. Errors in already-admitted groups still fail the check.
+
+## 4. Outcomes and debugging
+
+`timeout_seconds` covers rollouts and draining admitted groups; leave extra time in your job for startup and cleanup.
+
+- **`passed` (exit `0`):** Targets met, admitted groups finished, zero errors or non-finite values.
+- **`rejected` (exit `2`):** Insufficient yield, native/non-finite errors, or `admission_starved` (an arm ran out of tasks while mixer caps blocked other arms).
+- **`inconclusive` (exit `2`):** Hit `timeout_seconds`.
+- **`failed` (nonzero):** Setup, validation, server, or cleanup error. A missing `result.json` is never a pass.
+
+For rejections, inspect `group_finalized` events in `events.jsonl` (raw rewards, `reward_after_format`, `advantages`, `filters`, and call `finish_reason`). All-zero groups ending in `length` mean truncated outputs—filter tweaks will not fix them. Revise the recipe and run into a new output directory.
+
+## 5. Outputs and scope
+
+- `inputs.json`: effective config, cohort, source inventory, package versions, local parent hashes, and input file identities.
+- `events.jsonl`: arrivals, finalized groups, rewards/advantages, filter checks, batch selections, and unfinished work (even with zero batches).
+- `result.json`: written last, after cleanup and post-run checks confirm source, inputs, parent checkpoint, and policy engine generation/identity stayed unchanged.
+
+**Scope limits:** Verifies native rollout yield only—not training, numerical parity, resident-weight identity, or judge context budgets. Bindings record dataset paths, not content or environment-dependency hashes; keep serving configs, container identity, process-cleanup receipts, and immutable dataset/runtime manifests alongside the check.

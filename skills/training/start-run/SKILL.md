@@ -62,6 +62,14 @@ uv run rl @ examples/basic/reverse-text/rl.toml --dry-run                       
 
 ### Run a prepared configuration
 
+Before an expensive mixed-environment RL run, use the native
+[fixed-cohort yield check](../../../docs/cohort-yield.md) with tasks and admission
+targets chosen before outputs. It reuses the dispatcher, GRPO, filters and mixer
+without training. A selected-arm screen measures eligible payloads; only the
+all-arm quota phase proves complete post-filter batches. Use fresh stationary
+filesystem/request_drain servers and keep failed/no-batch attempts. Never relax
+filters or replace tasks after seeing their rewards to obtain admission.
+
 Use native preparation to bind a recipe, local model and site settings once. Add
 `--pin-parent` when the preparation will be executed; it records the complete local
 parent inventory and requires trainer, orchestrator and inference to use that parent.

@@ -68,6 +68,9 @@ class GRPOAlgorithm(Algorithm):
             rewards = torch.tensor(raw_rewards, dtype=torch.float32)
         mean_reward = rewards.mean().item()
         std_reward = rewards.std().item()
+        for rollout, adjusted in zip(group, rewards.tolist(), strict=True):
+            rollout.metrics["reward_after_format"] = adjusted
+            rollout.metrics["group_mean_reward"] = mean_reward
 
         # Initialise drop indicators to 0.0 so the mean across all rollouts is a true rate.
         # Only written when the threshold is active, to avoid polluting WandB with always-zero metrics.
@@ -104,6 +107,7 @@ class GRPOAlgorithm(Algorithm):
 
         length_penalty = self.length_penalty
         if length_penalty is None:
+            shaped_rewards = rewards
             advantages = rewards - rewards.mean()
         else:
             if length_penalty.think_end_token_id is not None:
@@ -126,6 +130,8 @@ class GRPOAlgorithm(Algorithm):
             penalty = rewards.mean() * penalty_frac
             shaped_rewards = rewards - penalty
             advantages = shaped_rewards - shaped_rewards.mean()
+        for rollout, shaped in zip(group, shaped_rewards.tolist(), strict=True):
+            rollout.metrics["reward_after_length_penalty"] = shaped
         abs_advantages = advantages.abs().tolist()
         for rollout, advantage, abs_advantage in zip(group, advantages.tolist(), abs_advantages, strict=True):
             rollout.metrics["abs_advantage"] = abs_advantage
