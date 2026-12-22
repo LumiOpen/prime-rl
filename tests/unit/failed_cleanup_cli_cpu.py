@@ -49,7 +49,7 @@ def main():
         if case == "failure_write" and task == 0 and path.name == "failure.json":
             record("injected_failure_write")
             raise OSError("injected failure-file publication error")
-        if case == "lifecycle_write" and task == 2 and path.name == "lifecycle.json":
+        if case == "lifecycle_write" and task == 1 and path.name == "lifecycle.json":
             record("injected_lifecycle_write")
             raise OSError("injected lifecycle publication error")
         if path.name == "run-completion.json" and value.get("failure") is not None:
