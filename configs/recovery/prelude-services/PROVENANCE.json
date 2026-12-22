@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "purpose": "New native fixed-roster checkpoint recovery services experiment",
+  "derived_from": "configs/prelude/run3-services/nccl-services-test",
+  "parent_selection": "Explicit POLICY_MODEL binding; no automatic historical ancestry or optimizer recovery",
+  "simulation": null,
+  "historical_replay": false,
+  "gpu_execution_qualified": false,
+  "numerical_qualification": "unassessed",
+  "recipe": {
+    "updates": 8,
+    "trainer_ranks": 4,
+    "policy_replicas": 2,
+    "policy_tp": 1,
+    "policy_dp": 1,
+    "judge_tp": 1,
+    "judge_dp": 1,
+    "environment_arms": [
+      "english-math",
+      "judge-eu31-think"
+    ],
+    "role_hosts": 3,
+    "assigned_gpus_per_host": 4,
+    "checkpoint_interval": 3,
+    "retention": null
+  },
+  "explicit_changes": [
+    "Eight original updates with checkpoint interval three and no retention",
+    "Pinned recovery environment source/data inventory required at source preparation",
+    "New experiment name; unchanged four-rank/two-policy/one-frozen-judge scientific settings"
+  ],
+  "placement_limits": [
+    "One task per distinct physical host; trainer/policy/judge roles cannot share a host",
+    "Homogeneous four-device reservation; trainer uses four, policy host uses two, judge uses one",
+    "Ordinary AdamW has no CPU offload; actual model memory fit remains a runtime qualification"
+  ],
+  "recovery": {
+    "selected_step_example": 3,
+    "remaining_updates": 5,
+    "fixed_trainer_ranks": 4,
+    "per_rank_rng": true,
+    "judge_restart": "fresh process from unchanged pinned parent",
+    "in_flight_work": "discarded",
+    "bitwise_replay": false,
+    "gpu_qualification": false
+  }
+}

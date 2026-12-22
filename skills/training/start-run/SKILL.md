@@ -140,7 +140,7 @@ trainer rank, two isolated policy engines, five updates and no judge. Its horizo
 leaves the normal lag gate closed after batch two until v1 arrives. A two-update
 NCCL run skips every trained broadcast and cannot satisfy the completion check.
 
-For the separate [single-rank checkpoint recovery](../../../docs/checkpoint-recovery.md)
+For the separate [fixed-roster checkpoint recovery](../../../docs/checkpoint-recovery.md)
 route, source preparation must already contain pinned recovery inputs. Stop every
 owned task and retain all lifecycle/cleanup receipts before sealing one explicit
 interval. Hard node loss without those receipts is unsupported. Prepare a fresh
@@ -148,7 +148,12 @@ attempt with the sealed manifest; never set authored `ckpt.resume_step`, reuse a
 output, retry an old collective or silently select the latest checkpoint. Startup
 policy N has zero updates in the new attempt; completion covers N+1 through the
 unchanged original horizon and still requires a real trained-transfer request.
-Single-rank CPU restore proof does not qualify multi-rank Prelude9B recovery.
+Every trainer rank must have checkpoint and restore receipts plus its own RNG;
+the frozen judge parent and config remain pinned. Restart the complete policy
+and judge roster in fresh processes. Use the recovery services example's original
+eight-update horizon and interval three, not an already-running five-update
+attempt without recoverable checkpoints. CPU Gloo/DTensor proof does not qualify
+GPU FSDP, NCCL, model fit or numerical behavior.
 
 `run-completion.json` records the submitted and effective configs, parent and native
 source inventories, each rank's observed optimizer steps, final saved artifacts,

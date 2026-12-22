@@ -6,17 +6,22 @@ scheduler, trainer Progress, trainer RNG and orchestrator TrainSource state.
 In-flight rollouts and dispatcher buffers are discarded. Work after the selected
 checkpoint may be replayed; this is not bitwise replay of an asynchronous run.
 
-The supported boundary is one trainer rank, fixed TP1/DP1 policy roster, one
-unchanged FSDP topology, no optimizer CPU offload, no judge/evaluation, and owned
-finite nonempty training environments. A small dense HF Qwen3 model must fit
-the trainer device. This is not a memory-feasible ordinary AdamW Prelude9B
-deployment. The four-rank NCCL services recipe is a separate fresh-run input;
-its multi-rank/judge checkpoint recovery is not implemented here. CPU checkpoint
-proofs do not qualify GPU loading, collectives, model fit or numerical behavior.
+The supported source boundary is a fixed trainer rank roster and topology,
+fixed TP1/DP1 policy roster, ordinary AdamW without CPU offload, optional owned
+frozen rubric judge, no evaluation, and owned finite nonempty training
+environments. Every trainer rank saves and restores its own RNG and state
+evidence through collective native DCP. CPU checkpoint proofs do not qualify
+GPU FSDP loading, NCCL, model fit or numerical behavior.
 
 Use the explicit example in
-[`configs/recovery/native-small-model`](../configs/recovery/native-small-model).
-Its horizon is eight updates and its checkpoint interval is three. Selecting
+[`configs/recovery/native-small-model`](../configs/recovery/native-small-model)
+for a model that fits one trainer device, or
+[`configs/recovery/prelude-services`](../configs/recovery/prelude-services)
+for four trainer ranks, two isolated policy receivers and one frozen judge.
+The latter reserves four devices on each of three distinct hosts; trainer,
+policy and judge tasks cannot share a host under this launcher. It preserves
+the Prelude services science and FP32 optimization/reduction defaults. Both
+examples have eight updates and a checkpoint interval of three. Selecting
 step three leaves five updates in the new attempt. The original total horizon
 must stay unchanged, with at least three remaining updates; five is recommended
 to leave the ordinary lag gate before the final-batch exemption. Startup at
@@ -53,10 +58,13 @@ uv run python -m prime_rl.utils.prepare_components \
 ```
 
 Preparation writes pinned `recovery.json` and `plan.recovery` into the handoff.
+For the services example also pass `--judge judge.toml` to both preparations.
 Normal prepared execution owns the reserved `PRIME_RL_PREPARED_RECOVERY` control;
 do not author or inherit it. Each interval emits launch-bound trainer and
 orchestrator checkpoint receipts only after their save succeeds. Trainer capture
-inventories the complete DCP checkpoint and RNG sidecar. Repeated hashing reads
+collectively saves DCP, writes one RNG sidecar per rank, then synchronizes before
+committing the complete shared inventory. Every rank emits a distinct durable
+checkpoint receipt. Repeated hashing reads
 all retained bytes and adds synchronous I/O; no performance claim is made.
 The orchestrator snapshots Progress before the thread hop and never replaces
 an existing recovery snapshot. Its forced-exit cleanup does not overwrite an
@@ -93,12 +101,16 @@ are created. Preserve the stopped source and all earlier retained source chains.
 Native source, runtime, parent, scientific settings, environment inputs, roster,
 checkpoint interval and total horizon must match. The explicit placement
 allowlist covers output paths, NCCL host/port, client endpoints, server host/port
-and network interface bindings. Changing model, world size, optimizer settings,
+and network interface bindings. The owned rubric judge's `rm_server_url` may
+follow its new placement; its model bytes, model configuration and every other
+environment argument remain fixed. Changing model, world size, optimizer settings,
 seed, reward/data recipe, retention or horizon fails preparation. New observation
 IDs, engines and communicators are required by ordinary prepared ownership.
 
 The seal checks full-state DCP metadata and each referenced storage extent,
-trainer/orchestrator receipt identities, saved RNG and stopped source ownership.
+every trainer rank's receipt and RNG, the orchestrator receipt, frozen judge
+parent bytes and stopped source ownership across every trainer/policy/judge task.
+Missing, duplicated or mixed-rank commitments cannot be sealed.
 Launch, post-load and completion revalidate the retained bytes and derive the
 manifest again from the stopped source evidence. Missing or altered artifacts
 fail; historical HF weights without optimizer/scheduler/Progress/RNG/TrainSource
@@ -107,7 +119,12 @@ state cannot be converted into a recovery checkpoint.
 ## Restored evidence and limits
 
 The native trainer load kind is `native_trainer_restored_checkpoint` at step N.
-Loaded Progress, scheduler epoch and all nonempty AdamW state steps must equal N.
+Every rank's loaded Progress step, scheduler epoch and all nonempty AdamW state
+steps must equal N. DCP deduplicates Progress, while native packed token counters
+can differ by rank. Distributed saves therefore retain each rank's full Progress
+alongside its RNG in the pinned sidecar. After checking the DCP completed step,
+restore loads that rank's actual persisted Progress and verifies it against the
+rank receipt. Counter calculations and ordinary metric semantics stay unchanged.
 Python, NumPy, torch CPU and local CUDA RNG restore immediately before the resumed
 loop, after model/runtime/provider/dataloader setup. Only checkpoint RNG state at
 that boundary is claimed. Other orchestrator RNG, vLLM sampling RNG and GPU
@@ -122,14 +139,22 @@ Progress retains its native `step = N+1` and its existing telemetry-save timing;
 its counters are not a recovered lifetime total.
 
 Completion joins optimizer/token/native evidence for N+1 through the original
-`max_steps`, both restore receipts, final saves and normal terminal closure. The
+`max_steps`, every trainer rank's restore receipt, the orchestrator restore,
+final saves and normal terminal closure. Rank zero alone owns policy transfers;
+its startup transfer follows its restore, and each rank's updates follow that
+rank's restore. Fresh policy and judge processes reuse no service buffers. The
 report adds `recovery`; `updates.steps` remains the original absolute horizon,
 with `updates.first_step` and `updates.attempt_updates` identifying this attempt.
 The report stays unqualified. Fresh attempts without recovery retain their
 existing report shape.
 
-Multi-rank recovery needs explicit per-rank RNG and save/load receipts, fixed
-rank/device mapping, all-rank restore/progress joins and separate-process
-distributed DCP tests with sharded model/optimizer state and failure cases.
-Judge-enabled recovery additionally needs the frozen judge and service/input
-identity contract. Neither extension follows from the one-rank CPU proof.
+The distributed CPU proof uses four Gloo ranks and sharded DTensor model/AdamW
+state in separate save/load process groups, native checkpoint and scheduler
+methods, per-rank RNG and continued-update comparison. A failed prepared
+supervisor fixture exercises owned trainer children, two policy readiness
+providers and a judge readiness provider, then restarts fresh processes. These
+are explicit CPU providers, not the full GPU trainer or real inference models.
+GPU FSDP/meta initialization, ROCm/CUDA RNG, native provider installation and
+NCCL transfers still require site qualification. Rehashing all retained bytes
+at verification adds synchronous I/O proportional to the checkpoint and retained
+chain size; no checkpoint/restart latency or throughput guarantee is made.

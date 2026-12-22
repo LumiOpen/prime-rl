@@ -196,8 +196,11 @@ class CheckpointManager:
         """Save the trainer checkpoint to a given path."""
         self.logger.debug(f"Saving training checkpoint to {path}")
         start_time = time.perf_counter()
-        if recovery is not None and Path(path).exists():
-            raise FileExistsError(f"Recovery checkpoint already exists: {path}")
+        if recovery is not None:
+            exists = [Path(path).exists() if self.world.is_master else None]
+            torch.distributed.broadcast_object_list(exists, src=0)
+            if exists[0]:
+                raise FileExistsError(f"Recovery checkpoint already exists: {path}")
 
         # Create checkpoint state
         state_dict = {"app": AppState(model, optimizers, scheduler, progress)}
@@ -217,8 +220,8 @@ class CheckpointManager:
         if recovery is not None:
             from prime_rl.utils.checkpoint_recovery import capture_rng, optimizer_evidence
 
-            if len(optimizers) != 1 or self.world.world_size != 1:
-                raise ValueError("Recovery checkpoint requires one trainer and optimizer")
+            if len(optimizers) != 1:
+                raise ValueError("Recovery checkpoint requires one optimizer per trainer rank")
             optimizer_evidence(optimizers[0], scheduler, progress, progress.step)
             rng = capture_rng(next(model.parameters()).device)
         # Save sharded state

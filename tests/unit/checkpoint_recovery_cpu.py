@@ -1,8 +1,7 @@
 """Real gloo/DCP and exact native checkpoint methods, without GPU-only imports.
 
-Only AppState and CheckpointManager are AST-selected from their source module;
-their method bodies are unchanged. Offload and GPU model imports are outside
-this one-rank, ordinary-AdamW CPU proof. Scheduler ownership is a test fixture.
+AppState, CheckpointManager and scheduler functions are AST-selected unchanged.
+Distributed cases use a CPU tensor-parallel DTensor fixture, not GPU FSDP.
 """
 
 import ast
@@ -75,7 +74,19 @@ def init(seed, config):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    model = nn.Linear(3, 2)
+    if torch.distributed.get_world_size() > 1:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+
+        mesh = init_device_mesh("cpu", (torch.distributed.get_world_size(),))
+        model = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 4))
+        model = parallelize_module(model, mesh, {"0": ColwiseParallel(), "2": RowwiseParallel()})
+        local_seed = seed + 1009 * torch.distributed.get_rank()
+        random.seed(local_seed)
+        np.random.seed(local_seed)
+        torch.manual_seed(local_seed)
+    else:
+        model = nn.Linear(3, 2)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.optim.lr)
     path = Path(__file__).parents[2] / "src/prime_rl/trainer/scheduler.py"
     nodes = [node for node in ast.parse(path.read_text()).body if isinstance(node, ast.FunctionDef)]
@@ -93,24 +104,39 @@ def init(seed, config):
 
 
 def update(model, optimizer, scheduler, progress, step):
-    x = torch.rand(2, 3) * (random.random() + float(np.random.random()))
+    x = torch.rand(2, 8 if isinstance(model, nn.Sequential) else 3) * (random.random() + float(np.random.random()))
+    if torch.distributed.get_world_size() > 1:
+        torch.distributed.broadcast(x, 0)
     optimizer.zero_grad()
     model(x).square().mean().backward()
     optimizer.step()
     scheduler.step()
     progress.step = step
-    progress.total_tokens += 6
-    progress.total_samples += 2
+    progress.total_tokens += 6 + torch.distributed.get_rank()
+    progress.total_samples += 2 + torch.distributed.get_rank()
 
 
 def state(model, optimizer, scheduler, progress):
-    return {
-        "model": model.state_dict(),
-        "optimizer": optimizer.state_dict(),
-        "scheduler": scheduler.state_dict(),
-        "progress": asdict(progress),
-        "rng": recovery.rng_digest(recovery.capture_rng("cpu")),
-    }
+    from torch.distributed.tensor import DTensor
+
+    def local(value):
+        if isinstance(value, DTensor):
+            return value.to_local().clone()
+        if isinstance(value, dict):
+            return {key: local(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [local(item) for item in value]
+        return value
+
+    return local(
+        {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "progress": asdict(progress),
+            "rng": recovery.rng_digest(recovery.capture_rng("cpu")),
+        }
+    )
 
 
 def main():
@@ -125,7 +151,15 @@ def main():
     report = json.loads((directory / "run-completion.json").read_text())
     os.environ[observation.ID_ENV] = report["observation_id"]
     socket.gethostname = lambda: os.environ.get("SLURMD_NODENAME", "cpu-trainer")
-    torch.distributed.init_process_group("gloo", init_method="file://" + str(directory / "gloo"), rank=0, world_size=1)
+    torch.set_num_threads(1)
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        torch.distributed.init_process_group("gloo")
+    else:
+        torch.distributed.init_process_group(
+            "gloo", init_method="file://" + str(directory / "gloo"), rank=0, world_size=1
+        )
+    rank, world_size = torch.distributed.get_rank(), torch.distributed.get_world_size()
+    suffix = "" if world_size == 1 else f"-rank-{rank}"
     try:
         configured = recovery.context(config, "trainer")
         manager = manager_class()(config.output_dir, CheckpointConfig(resume_step=None))
@@ -142,7 +176,7 @@ def main():
                 raise AssertionError("Recovery trainer save replaced an existing checkpoint")
             for step in range(3, config.max_steps + 1):
                 update(model, optimizer, scheduler, progress, step)
-            torch.save(state(model, optimizer, scheduler, progress), directory / "control-state.pt")
+            torch.save(state(model, optimizer, scheduler, progress), directory / f"control-state{suffix}.pt")
         else:
             from prime_rl.configs.orchestrator import OrchestratorConfig
             from prime_rl.trainer.runs import MultiRunManager
@@ -167,9 +201,11 @@ def main():
             recovery.restore_trainer_rng(configured, "cpu")
             for step in range(3, config.max_steps + 1):
                 update(model, optimizer, scheduler, progress, step)
-                observation.emit("prepared_trainer_optimizer_step", rank=0, world_size=1, step=step)
-            torch.save(state(model, optimizer, scheduler, progress), directory / "restored-state.pt")
-        (directory / (stage + "-process.json")).write_text(json.dumps({"pid": os.getpid(), "status": "passed"}))
+                observation.emit("prepared_trainer_optimizer_step", rank=rank, world_size=world_size, step=step)
+            torch.save(state(model, optimizer, scheduler, progress), directory / f"restored-state{suffix}.pt")
+        (directory / (stage + f"-process{suffix}.json")).write_text(
+            json.dumps({"pid": os.getpid(), "status": "passed"})
+        )
     finally:
         torch.distributed.destroy_process_group()
 

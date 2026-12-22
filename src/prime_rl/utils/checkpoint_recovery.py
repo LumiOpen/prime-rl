@@ -11,7 +11,15 @@ from dataclasses import asdict
 from pathlib import Path
 
 from prime_rl.utils.prepare_components import _unique_object
-from prime_rl.utils.recovery_plan import artifact, digest, need, science, validate_document
+from prime_rl.utils.recovery_plan import (
+    artifact,
+    digest,
+    need,
+    science,
+    trainer_receipt,
+    trainer_receipts,
+    validate_document,
+)
 from prime_rl.utils.rl_observation import emit, file_identity, read_journals
 
 ENV = "PRIME_RL_PREPARED_RECOVERY"
@@ -93,6 +101,8 @@ def verify_document(document, *, _seen=()):
         for key in ("trainer", "orchestrator"):
             check_artifact(restore[key]["artifact"])
         check_artifact(restore["rng"])
+        if "judge_parent" in restore:
+            check_artifact(restore["judge_parent"])
         for expected in [
             restore["source"]["report"],
             restore["source"]["handoff"],
@@ -155,12 +165,13 @@ def rng_digest(value):
     return digest(selected)
 
 
-def save_exclusive(path, payload):
+def save_exclusive(path, payload, *, create_parent=True):
     """Publish a complete fsynced torch object without replacing an earlier save."""
     import torch
 
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".recovery-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -211,14 +222,23 @@ def trainer_checkpoint_saved(recovery, path, optimizer, scheduler, progress, rng
         (Path(path) / ".metadata").is_file() and list(Path(path).glob("*.distcp")),
         "Recovery DCP checkpoint is incomplete",
     )
-    rng_pin = save_exclusive(Path(path) / "rng/rank_0.pt", rng)
+    import torch.distributed as dist
+
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    if rank == 0:
+        (Path(path) / "rng").mkdir(exist_ok=False)
+    dist.barrier()
+    # DCP deduplicates Progress; packed token counters can differ by rank.
+    state = {**rng, **({"progress": asdict(progress)} if world_size > 1 else {})}
+    rng_pin = save_exclusive(Path(path) / "rng" / f"rank_{rank}.pt", state, create_parent=False)
+    dist.barrier()
     dcp_complete(Path(path))
     emit(
         "trainer_recovery_checkpoint_saved",
         _durable=True,
         step=progress.step,
-        rank=0,
-        world_size=1,
+        rank=rank,
+        world_size=world_size,
         recovery_sha256=recovery["sha256"],
         metadata=file_identity(Path(path) / ".metadata"),
         checkpoint_path=str(Path(path).resolve()),
@@ -241,9 +261,26 @@ def trainer_loaded(recovery, optimizer, scheduler, progress):
     if restore_step(recovery) is None:
         return None
     retained = recovery["document"]["restore"]
+    import torch
+    import torch.distributed as dist
+
+    need(dist.get_world_size() == len(trainer_receipts(retained)), "Recovery trainer world size differs")
+    saved = trainer_receipt(retained, dist.get_rank())
+    need(progress.step == retained["step"], "Loaded DCP Progress has a different completed step")
+    if dist.get_world_size() > 1:
+        state = torch.load(saved["payload"]["rng"]["path"], weights_only=False, map_location="cpu")
+        snapshot = state["progress"]
+        need(
+            snapshot == saved["payload"]["evidence"]["progress"]
+            and set(snapshot) == set(asdict(progress))
+            and snapshot["step"] == retained["step"],
+            "Loaded rank-local Progress differs from sealed state",
+        )
+        for name, value in snapshot.items():
+            setattr(progress, name, value)
     evidence = optimizer_evidence(optimizer, scheduler, progress, retained["step"])
     need(
-        evidence == retained["trainer"]["receipt"]["payload"]["evidence"],
+        evidence == saved["payload"]["evidence"],
         "Loaded optimizer/scheduler/Progress differs from sealed state",
     )
     recovery["loaded"] = evidence
@@ -251,7 +288,7 @@ def trainer_loaded(recovery, optimizer, scheduler, progress):
         "kind": "native_trainer_restored_checkpoint",
         "recovery_sha256": recovery["sha256"],
         "checkpoint_step": retained["step"],
-        "source_receipt": retained["trainer"]["receipt"]["receipt"],
+        "source_receipt": saved["receipt"],
         "evidence": evidence,
     }
 
@@ -264,8 +301,11 @@ def restore_trainer_rng(recovery, device):
         return
     retained = recovery["document"]["restore"]
     verify_document(recovery["document"])
-    value = torch.load(retained["rng"]["pin"]["path"], weights_only=False, map_location="cpu")
-    saved = retained["trainer"]["receipt"]["payload"]
+    rank, world_size = torch.distributed.get_rank(), torch.distributed.get_world_size()
+    need(world_size == len(trainer_receipts(retained)), "Recovery trainer world size differs")
+    receipt = trainer_receipt(retained, rank)
+    saved = receipt["payload"]
+    value = torch.load(saved["rng"]["path"], weights_only=False, map_location="cpu")
     need(
         torch_device_index(device) == saved["device_index"] and rng_digest(value) == saved["rng_state_sha256"],
         "Recovery RNG device or state identity differs",
@@ -285,11 +325,11 @@ def restore_trainer_rng(recovery, device):
         _durable=True,
         recovery_sha256=recovery["sha256"],
         step=retained["step"],
-        source_receipt=retained["trainer"]["receipt"]["receipt"],
+        source_receipt=receipt["receipt"],
         evidence=recovery["loaded"],
         rng_state_sha256=saved["rng_state_sha256"],
-        rank=0,
-        world_size=1,
+        rank=rank,
+        world_size=world_size,
     )
 
 
@@ -409,12 +449,17 @@ def join_recovery(rows, configured):
         need(not restored, "Fresh capture attempt has unexpected restore receipts")
         return {"mode": "capture", "input_identity": document["inputs"], "limits": LIMITS}
     retained = document["restore"]
+    ranks = configured["trainer_ranks"]
+    trainer_rows = [row for row in restored if row["event"] == "trainer_recovery_restored"]
+    orchestrator_rows = [row for row in restored if row["event"] == "orchestrator_recovery_restored"]
     need(
-        len(restored) == 2
-        and {row["event"] for row in restored} == {"trainer_recovery_restored", "orchestrator_recovery_restored"},
-        "Recovery lacks exactly one restore receipt per role",
+        len(trainer_rows) == len(ranks) == len(trainer_receipts(retained))
+        and sorted(row["payload"]["rank"] for row in trainer_rows) == ranks
+        and len({(row["host"], row["pid"]) for row in trainer_rows}) == len(ranks)
+        and len(orchestrator_rows) == 1,
+        "Recovery lacks exactly one restore receipt per trainer rank and orchestrator",
     )
-    trainer = next(row for row in restored if row["event"] == "trainer_recovery_restored")
+    trainer = next(row for row in trainer_rows if row["payload"]["rank"] == 0)
     transfers = sorted((row for row in rows if row["event"] == "trainer_transfer"), key=lambda row: row["sequence"])
     need(
         transfers and transfers[0]["payload"]["step"] == retained["step"],
@@ -431,19 +476,25 @@ def join_recovery(rows, configured):
     for row in restored:
         role = row["event"].split("_")[0]
         payload = row["payload"]
+        saved = trainer_receipt(retained, payload["rank"]) if role == "trainer" else retained[role]["receipt"]
         need(
             payload["step"] == retained["step"]
             and payload["recovery_sha256"] == digest(document)
-            and payload["source_receipt"] == retained[role]["receipt"]["receipt"],
+            and payload["source_receipt"] == saved["receipt"],
             "Recovery receipt binds a different source",
         )
         if role == "trainer":
             need(
-                payload["evidence"] == retained[role]["receipt"]["payload"]["evidence"]
-                and payload["rng_state_sha256"] == retained[role]["receipt"]["payload"]["rng_state_sha256"],
+                payload["world_size"] == len(ranks)
+                and payload["evidence"] == saved["payload"]["evidence"]
+                and payload["rng_state_sha256"] == saved["payload"]["rng_state_sha256"],
                 "Trainer restore evidence differs",
             )
-            updates = [item for item in rows if item["event"] == "prepared_trainer_optimizer_step"]
+            updates = [
+                item
+                for item in rows
+                if item["event"] == "prepared_trainer_optimizer_step" and item["payload"]["rank"] == payload["rank"]
+            ]
             need(
                 updates
                 and all(
@@ -545,6 +596,13 @@ def _sealed_document(directory, step, *, _seen=()):
         "Recovery requires the exact native source",
     )
     plan = report["plan"]
+    judge_parent = None
+    if "judge" in plan:
+        judge_parent = observe_artifact(plan["judge"]["model"])
+        need(
+            judge_parent["inventory"] == json.loads(files["judge-parent.json"]) == report["judge_parent"],
+            "Recovery frozen judge parent bytes changed",
+        )
     need(plan["max_steps"] - step >= 3, "Recovery needs at least three remaining NCCL updates")
     launch_path = directory / "component-execution/launch.json"
     need(report["launch"] == file_identity(launch_path), "Recovery source launch changed")
@@ -573,7 +631,7 @@ def _sealed_document(directory, step, *, _seen=()):
         task: json.loads((task_root / str(task) / "preflight.json").read_text()) for task in range(plan["nodes"])
     }
     validate_preflights(preflights, bootstrap, plan)
-    lifecycles, owners = [], {}
+    lifecycles, owners, trainer_tasks = [], {}, {}
     for task in range(plan["nodes"]):
         root = directory / "component-execution/tasks" / str(task)
         path = root / "lifecycle.json"
@@ -613,7 +671,10 @@ def _sealed_document(directory, step, *, _seen=()):
                 "Recovery source processes lack clean stopped ownership",
             )
             if name in {"trainer", "orchestrator"}:
-                owners[name] = {(preflight["scheduler"]["hostname"], int(pid)) for pid in component["owned_processes"]}
+                processes = {(preflight["scheduler"]["hostname"], int(pid)) for pid in component["owned_processes"]}
+                owners.setdefault(name, set()).update(processes)
+                if name == "trainer":
+                    trainer_tasks[task] = processes
         lifecycles.append(file_identity(path))
     rows = read_journals(report["observation_directory"], allow_incomplete=True)
     saved = {}
@@ -623,15 +684,23 @@ def _sealed_document(directory, step, *, _seen=()):
             for row in rows
             if row["event"] == role + "_recovery_checkpoint_saved" and row["payload"]["step"] == step
         ]
-        need(len(selected) == 1, f"Recovery needs exactly one committed {role} checkpoint")
-        row = selected[0]
-        need(
-            row["observation_id"] == report["observation_id"]
-            and (row["host"], row["pid"]) in owners[role]
-            and row["payload"]["recovery_sha256"] == digest(document),
-            "Recovery checkpoint belongs to another source process",
-        )
-        saved[role] = row
+        count = plan["trainer_world_size"] if role == "trainer" else 1
+        need(len(selected) == count, f"Recovery needs exactly {count} committed {role} checkpoint receipts")
+        for row in selected:
+            need(
+                row["observation_id"] == report["observation_id"]
+                and (row["host"], row["pid"]) in owners[role]
+                and row["payload"]["recovery_sha256"] == digest(document),
+                "Recovery checkpoint belongs to another source process",
+            )
+        saved[role] = sorted(selected, key=lambda row: row["payload"].get("rank", 0))
+    rank_receipts = saved["trainer"]
+    need(
+        [row["payload"]["rank"] for row in rank_receipts] == list(range(plan["trainer_world_size"]))
+        and len({(row["host"], row["pid"]) for row in rank_receipts}) == len(rank_receipts),
+        "Recovery trainer rank roster is incomplete or duplicated",
+    )
+    saved = {role: selected[0] for role, selected in saved.items()}
     trainer, orchestrator = saved["trainer"]["payload"], saved["orchestrator"]["payload"]
     trainer_path = directory / "run/checkpoints" / f"step_{step}" / "trainer"
     orchestrator_path = directory / "run/run_default/checkpoints" / f"step_{step}" / "orchestrator/progress.pt"
@@ -640,7 +709,7 @@ def _sealed_document(directory, step, *, _seen=()):
         and trainer["metadata"] == file_identity(trainer_path / ".metadata")
         and trainer["checkpoint"] == observe_artifact(trainer_path)
         and trainer["rank"] == 0
-        and trainer["world_size"] == 1
+        and trainer["world_size"] == plan["trainer_world_size"]
         and orchestrator["state_file"] == file_identity(orchestrator_path)
         and trainer["rng"] == file_identity(trainer_path / "rng/rank_0.pt"),
         "Recovery checkpoint commitment changed",
@@ -662,14 +731,39 @@ def _sealed_document(directory, step, *, _seen=()):
         and digest(payload["train_source"]) == orchestrator["train_source_sha256"],
         "Persisted orchestrator state differs from receipt",
     )
-    need(
-        rng_digest(torch.load(trainer["rng"]["path"], weights_only=False, map_location="cpu"))
-        == trainer["rng_state_sha256"],
-        "Persisted RNG differs from receipt",
-    )
+    for row in rank_receipts:
+        value = row["payload"]
+        rank = value["rank"]
+        need(
+            (row["host"], row["pid"]) in trainer_tasks[rank // plan["gpus_per_node"]]
+            and value["world_size"] == plan["trainer_world_size"]
+            and value["checkpoint_path"] == trainer["checkpoint_path"]
+            and value["metadata"] == trainer["metadata"]
+            and value["checkpoint"] == trainer["checkpoint"]
+            and value["rng"] == file_identity(trainer_path / "rng" / f"rank_{rank}.pt"),
+            "Recovery trainer rank commitment differs",
+        )
+        evidence = value["evidence"]
+        need(
+            evidence["optimizer_steps"] == [step]
+            and evidence["optimizer_state_count"] > 0
+            and evidence["progress"]["step"] == step
+            and all(
+                evidence[key] == trainer["evidence"][key]
+                for key in ("scheduler_last_epoch", "scheduler_state_sha256", "param_groups_sha256")
+            ),
+            "Recovery trainer rank counters or optimizer/scheduler identity differs",
+        )
+        state = torch.load(value["rng"]["path"], weights_only=False, map_location="cpu")
+        if len(rank_receipts) > 1:
+            need(state["progress"] == evidence["progress"], "Persisted rank-local Progress differs from receipt")
+        need(
+            rng_digest(state) == value["rng_state_sha256"],
+            "Persisted rank RNG differs from receipt",
+        )
     effective = {
         name: tomllib.loads((directory / (name + ".effective.toml")).read_text())
-        for name in ("trainer", "orchestrator", "inference", "deployment")
+        for name in ("trainer", "orchestrator", "inference", "deployment", *(["judge"] if judge_parent else []))
     }
     interval = effective["trainer"]["ckpt"]["interval"]
     need(type(interval) is int and step % interval == 0, "Recovery step is not a checkpoint interval")
@@ -699,6 +793,11 @@ def _sealed_document(directory, step, *, _seen=()):
             "limits": LIMITS,
         },
     }
+    if len(rank_receipts) > 1:
+        result["restore"]["trainer"]["rank_receipts"] = rank_receipts
+        result["restore"]["rng"] = observe_artifact(trainer_path / "rng")
+    if judge_parent is not None:
+        result["restore"]["judge_parent"] = judge_parent
     validate_document(result)
     return result
 

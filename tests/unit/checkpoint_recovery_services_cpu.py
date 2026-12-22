@@ -1,10 +1,11 @@
 """CPU component providers for a real prepared-supervisor failure/seal test.
 
 The policy is readiness-only, the environment is finite synthetic TrainSource,
-and the trainer uses real single-rank gloo/DCP through the checkpoint helper.
+and the trainer uses real fixed-roster gloo/DCP through the checkpoint helper.
 No native GPU trainer/provider/collective execution is claimed.
 """
 
+import asyncio
 import json
 import os
 import socket
@@ -23,19 +24,49 @@ from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import Progress
 from prime_rl.utils import checkpoint_recovery as recovery
 from prime_rl.utils import rl_observation as observation
+from prime_rl.utils.component_services import policy_services
+
+
+def cpu_commands(directory, plan, task, python, endpoint, observation_id):
+    from prime_rl.utils.component_services import selected_devices
+
+    script = Path(__file__).resolve()
+    if task == 0:
+        return {
+            "trainer": [
+                python,
+                "-m",
+                "torch.distributed.run",
+                "--standalone",
+                f"--nproc-per-node={plan['trainer_world_size']}",
+                str(script),
+                str(directory),
+                "trainer",
+            ]
+        }
+    names = selected_devices(plan, task, list(range(plan["gpus_per_node"])))
+    return {name: [python, str(script), str(directory), name] for name in names}
 
 
 def main():
     directory, role = Path(sys.argv[1]), sys.argv[2]
     socket.gethostname = lambda: os.environ["SLURMD_NODENAME"]
     report = json.loads((directory / "run-completion.json").read_text())
+    from prime_rl.utils import run_prepared_components
+
+    run_prepared_components.commands = cpu_commands
     if role == "trainer":
         from tests.unit import checkpoint_recovery_cpu
 
-        sys.argv = [sys.argv[0], str(directory), "save"]
+        stage = "save" if report["configured"]["recovery"]["restore"] is None else "load"
+        sys.argv = [sys.argv[0], str(directory), stage]
         checkpoint_recovery_cpu.main()
-        deadline = time.monotonic() + 15
-        while not (directory / "orchestrator-checkpoint-ready").exists():
+        deadline = time.monotonic() + 30
+        count = report["plan"]["trainer_world_size"]
+        while (
+            not (directory / "orchestrator-checkpoint-ready").exists()
+            or len(list(directory.glob(stage + "-process*.json"))) != count
+        ):
             if time.monotonic() >= deadline:
                 raise TimeoutError("CPU orchestrator did not save")
             time.sleep(0.02)
@@ -43,33 +74,59 @@ def main():
     if role == "orchestrator":
         config = OrchestratorConfig.model_validate(tomllib.loads((directory / "orchestrator.toml").read_text()))
         configured = recovery.context(config, "orchestrator")
-        source = TrainSource(
-            [NS(name="toy", num_tasks=13, requires_group_scoring=False, config=NS(group_size=4, ratio=1))],
-            seed=config.seed,
-        )
-        CheckpointManager(config.output_dir, config.ckpt).save(
-            Progress(step=3), 2, source.state_dict(), recovery=configured, env_info={"toy": {"num_tasks": 13}}
-        )
+
+        async def info():
+            return NS(model_dump=lambda **kwargs: {"num_tasks": 13})
+
+        envs = [
+            NS(
+                name=env.resolved_name,
+                num_tasks=13,
+                requires_group_scoring=False,
+                config=NS(group_size=4, ratio=1),
+                env_client=NS(info=info),
+            )
+            for env in config.train.env
+        ]
+        env_info = asyncio.run(recovery.environment_info(configured, envs))
+        source = TrainSource(envs, seed=config.seed)
+        manager = CheckpointManager(config.output_dir, config.ckpt)
+        if configured["document"]["restore"] is None:
+            manager.save(Progress(step=3), 2, source.state_dict(), recovery=configured, env_info=env_info)
+        else:
+            progress = Progress()
+            path = configured["document"]["restore"]["orchestrator"]["artifact"]["pin"]["path"]
+            state = manager.load_from_path(progress, Path(path))
+            recovery.orchestrator_restored(configured, source, state, progress)
+            observation.emit("batch_sent", step=3)
         (directory / "orchestrator-checkpoint-ready").touch()
         while True:
             time.sleep(0.1)
     engine = str(uuid.uuid4())
-    observation.emit("request_consistency_initialized", _durable=True, engine_id=engine)
+    if role != "judge":
+        observation.emit("request_consistency_initialized", _durable=True, engine_id=engine)
+    (directory / f"cpu-service-{role}.json").write_text(json.dumps({"pid": os.getpid(), "engine": engine}))
 
     class Status(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(
-                json.dumps(
-                    {"mode": "request_drain", "state": "open", "engine_id": engine, "transport": "nccl"}
-                ).encode()
+            value = (
+                {"data": [{"id": report["plan"]["judge"]["model"]}]}
+                if role == "judge"
+                else {"mode": "request_drain", "state": "open", "engine_id": engine, "transport": "nccl"}
             )
+            self.wfile.write(json.dumps(value).encode())
 
         def log_message(self, *args):
             pass
 
-    HTTPServer(("127.0.0.1", urlsplit(report["plan"]["policy_endpoint"]).port), Status).serve_forever()
+    endpoint = (
+        report["plan"]["judge"]["endpoint"]
+        if role == "judge"
+        else next(policy["endpoint"] for policy in policy_services(report["plan"]) if policy["name"] == role)
+    )
+    HTTPServer(("0.0.0.0", urlsplit(endpoint).port), Status).serve_forever()
 
 
 if __name__ == "__main__":

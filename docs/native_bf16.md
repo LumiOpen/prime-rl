@@ -13,7 +13,8 @@ BF16 cache and no prefix caching, chunked prefill, quantization, LoRA or KV
 offload/transfer. The trainer uses HF FA2 without compilation, CP1, ordinary
 sampled data and token exports. Each prepared attempt uses a fresh output; the
 bounded [checkpoint recovery](checkpoint-recovery.md) route can explicitly load
-retained single-rank state into a new attempt.
+retained fixed-roster state into a new attempt, including each trainer rank's
+RNG and an optional frozen judge identity. CPU proofs do not qualify GPU recovery.
 Select `weight_update_consistency = "request_drain"` explicitly. An authored
 async schedule is rejected; it is never converted silently.
 
@@ -68,7 +69,8 @@ teacher services, policy TP/DP greater than one, CP/EP greater than one and
 multiple FSDP shard groups. Schema-2 services support fixed independent policy
 replicas, a frozen rubric judge and explicit native NCCL transport; see the
 [authored service recipes](../configs/prelude/run3-services/README.md).
-Recovery has its own narrower one-rank, no-judge boundary.
+Recovery requires a fixed rank/service roster, per-rank full-state evidence and
+unchanged frozen judge bytes; its CPU proof does not qualify GPU recovery.
 
 The standalone inference entrypoint applies native skinny disable before importing
 the vLLM server, retaining the inherited value in the runtime-owned marker.

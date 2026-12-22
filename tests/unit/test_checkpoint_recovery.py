@@ -1,4 +1,4 @@
-"""One-rank recovery contracts. Scheduler/GPU roles are explicit CPU fixtures."""
+"""Fixed-roster recovery contracts. GPU/provider roles are explicit CPU fixtures."""
 
 import asyncio
 import copy
@@ -103,7 +103,7 @@ def test_recovery_capture_plan_and_refusals(recovery_inputs, fault):
     docs, declaration = recovery_inputs
     document = recovery.prepare_document(declaration)
     if fault == "world":
-        docs["deployment"]["gpus_per_node"] = docs["orchestrator"]["num_train_workers"] = 2
+        docs["deployment"]["gpus_per_node"] = 2
     elif fault == "offload":
         docs["trainer"]["model"]["optim_cpu_offload"] = True
     elif fault and fault.startswith("skip_"):
@@ -356,75 +356,105 @@ def write_json(path, value):
 
 
 def managed_recovery_worker(directory, task):
-    hostname = f"127.0.0.{task + 1}"
+    hostname = "cpu-judge" if task == 2 else f"127.0.0.{task + 1}"
+    nodes = json.loads((directory / "handoff.json").read_text())["plan"]["nodes"]
     os.environ.update(
         SLURM_PROCID=str(task),
         SLURM_NODEID=str(task),
         SLURM_LOCALID="0",
-        SLURM_NTASKS="2",
-        SLURM_STEP_NUM_NODES="2",
+        SLURM_NTASKS=str(nodes),
+        SLURM_STEP_NUM_NODES=str(nodes),
         SLURM_JOB_ID="123",
         SLURM_STEP_ID="4",
         SLURMD_NODENAME=hostname,
         PRIME_RL_TRAINER_RDZV_PORT="29531",
+        OMP_NUM_THREADS="1",
     )
     socket.gethostname = lambda: hostname
-    result = components.run_components(directory, 35)
+    result = components.run_components(directory, 75)
     write_json(directory / f"cpu-task-{task}.json", result)
 
 
-def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(recovery_inputs, tmp_path, monkeypatch):
+@pytest.mark.parametrize("trainer_ranks", [1, 4])
+def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
+    recovery_inputs, tmp_path, monkeypatch, trainer_ranks
+):
     docs, declaration = recovery_inputs
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     docs["inference"]["server"] = {"port": port}
     docs["orchestrator"]["model"]["client"]["base_url"] = [f"http://127.0.0.1:{port}/v1"]
+    if trainer_ranks == 4:
+        docs["deployment"].update(gpus_per_node=4, num_infer_replicas=2, policy_replicas_per_node=2)
+        docs["orchestrator"]["num_train_workers"] = 4
+        docs["orchestrator"]["model"]["client"].update(
+            request_drain_replicas=2, base_url=[f"http://127.0.0.1:{port + index}/v1" for index in range(2)]
+        )
+        for role in ("trainer", "orchestrator"):
+            docs[role]["weight_broadcast"]["inference_world_size"] = 2
+        judge = tmp_path / "judge"
+        judge.mkdir()
+        (judge / "config.json").write_text("{}")
+        (judge / "model.safetensors").write_bytes(b"CPU frozen judge inventory fixture")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            judge_port = listener.getsockname()[1]
+        docs["judge"] = {
+            "api_server_count": 1,
+            "model": {"name": str(judge), "max_model_len": 128, "dtype": "bfloat16"},
+            "parallel": {"tp": 1, "dp": 1},
+            "server": {"port": judge_port},
+        }
+        docs["orchestrator"]["train"]["env"].append(
+            {
+                "id": "rubric-judge-env",
+                "name": "judge-think",
+                "args": {
+                    "custom_rm": True,
+                    "judge_model_path": str(judge),
+                    "rm_server_url": f"http://cpu-judge:{judge_port}",
+                },
+            }
+        )
+        inputs = json.loads(declaration.read_text())
+        inputs["environments"]["judge-think"] = copy.deepcopy(inputs["environments"]["toy"])
+        write_json(declaration, inputs)
     paths = write_inputs(docs, tmp_path)
     directory = tmp_path / "managed"
     prepare(**paths, output=directory, pin_parent=True, recovery=declaration)
-    script = Path(__file__).with_name("checkpoint_recovery_services_cpu.py")
-
-    def cpu_commands(directory, plan, task, python, endpoint, observation_id):
-        if task == 0:
-            return {
-                "trainer": [
-                    python,
-                    "-m",
-                    "torch.distributed.run",
-                    "--standalone",
-                    "--nproc-per-node=1",
-                    str(script),
-                    str(directory),
-                    "trainer",
-                ]
-            }
-        return {name: [python, str(script), str(directory), name] for name in ("inference", "orchestrator")}
+    from tests.unit.checkpoint_recovery_services_cpu import cpu_commands
 
     resolve = socket.getaddrinfo
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda host, *args, **kwargs: resolve("127.0.0.1" if host == "cpu-trainer" else host, *args, **kwargs),
+        lambda host, *args, **kwargs: resolve(
+            {"cpu-trainer": "127.0.0.1", "cpu-judge": "127.0.0.3"}.get(host, host), *args, **kwargs
+        ),
     )
-    monkeypatch.setattr(components, "observe_devices", lambda environment, plan: (False, [0]))
+    monkeypatch.setattr(components, "observe_devices", lambda environment, plan: (False, list(range(trainer_ranks))))
     monkeypatch.setattr(components, "commands", cpu_commands)
-    workers = [
-        multiprocessing.get_context("fork").Process(target=managed_recovery_worker, args=(directory, task))
-        for task in range(2)
-    ]
-    try:
-        for worker in workers:
-            worker.start()
-        deadline = time.monotonic() + 45
-        for worker in workers:
-            worker.join(max(0, deadline - time.monotonic()))
-            assert not worker.is_alive() and worker.exitcode == 0
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(5)
+
+    def run_attempt(path):
+        workers = [
+            multiprocessing.get_context("fork").Process(target=managed_recovery_worker, args=(path, task))
+            for task in range(3 if trainer_ranks == 4 else 2)
+        ]
+        try:
+            for worker in workers:
+                worker.start()
+            deadline = time.monotonic() + 85
+            for worker in workers:
+                worker.join(max(0, deadline - time.monotonic()))
+                assert not worker.is_alive() and worker.exitcode == 0
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(5)
+
+    run_attempt(directory)
     report = json.loads((directory / "run-completion.json").read_text())
     assert report["status"] == "failed" and report["launch"] and report["bootstrap"]
     sealed = recovery.seal(directory, 2, tmp_path / "managed-seal.json")
@@ -434,6 +464,88 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(recovery_in
     assert lifecycle["components"]["trainer"]["owned_processes_stopped"] is True
     assert lifecycle["components"]["trainer"]["cleanup_error"] is None
     assert trainer["host"] == "127.0.0.1"
+    if trainer_ranks == 1:
+        return
+    retained = sealed["restore"]
+    ranks = recovery.trainer_receipts(retained)
+    assert [row["payload"]["rank"] for row in ranks] == list(range(4))
+    assert len({row["payload"]["rng_state_sha256"] for row in ranks}) == 4
+    assert [row["payload"]["evidence"]["progress"]["total_tokens"] for row in ranks] == [12, 14, 16, 18]
+    assert [row["payload"]["evidence"]["progress"]["total_samples"] for row in ranks] == [4, 6, 8, 10]
+    assert retained["judge_parent"]["inventory"]["directory"] == str(judge)
+    placed = copy.deepcopy(docs)
+    placed["judge"]["server"]["port"] += 1
+    placed["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://new-judge:{judge_port + 1}"
+    assert resolve_plan(placed, tmp_path / "relocated/run", recovery=sealed)[2]["recovery"]["resume_step"] == 2
+    for fault in ("world", "judge", "reward", "horizon"):
+        changed = copy.deepcopy(docs)
+        if fault == "world":
+            changed["deployment"]["gpus_per_node"] = changed["orchestrator"]["num_train_workers"] = 2
+        elif fault == "judge":
+            changed["judge"]["model"]["dtype"] = "float32"
+        elif fault == "reward":
+            changed["orchestrator"]["train"]["env"][-1]["args"]["language_reward_weight"] = 0.9
+        else:
+            changed["trainer"]["max_steps"] = changed["orchestrator"]["max_steps"] = 9
+        with pytest.raises(ValueError):
+            resolve_plan(changed, tmp_path / "changed/run", recovery=sealed)
+    for row in ranks:
+        assert str(row["pid"]) in lifecycle["components"]["trainer"]["owned_processes"]
+    restored = tmp_path / "managed-restored"
+    prepare(**paths, output=restored, pin_parent=True, recovery=tmp_path / "managed-seal.json")
+    run_attempt(restored)
+    resumed_report = json.loads((restored / "run-completion.json").read_text())
+    assert resumed_report["status"] == "failed"
+    for rank in range(4):
+        control = torch.load(directory / f"control-state-rank-{rank}.pt", weights_only=False)
+        actual = torch.load(restored / f"restored-state-rank-{rank}.pt", weights_only=False)
+        assert equal(actual, control)
+    for service in ("inference-0", "inference-1", "judge"):
+        first = json.loads((directory / f"cpu-service-{service}.json").read_text())
+        second = json.loads((restored / f"cpu-service-{service}.json").read_text())
+        assert first["pid"] != second["pid"] and first["engine"] != second["engine"]
+    rows = observation.read_journals(restored / "observations")
+    restored_rank_zero = next(
+        row for row in rows if row["event"] == "trainer_recovery_restored" and row["payload"]["rank"] == 0
+    )
+    # Transfer arithmetic only; the real sender/two-worker wire is exercised in
+    # test_nccl_native_lifecycle with the same restored step/count semantics.
+    rows.append(
+        {
+            **{key: restored_rank_zero[key] for key in ("host", "pid")},
+            "sequence": restored_rank_zero["sequence"] + 0.5,
+            "event": "trainer_transfer",
+            "payload": {"step": 2, "transfer": {"descriptor": {"step": 2, "optimizer_steps_completed": 0}}},
+        }
+    )
+    assert recovery.join_recovery(rows, resumed_report["configured"])["mode"] == "restored"
+    for rank in range(4):
+        missing = [
+            row for row in rows if not (row["event"] == "trainer_recovery_restored" and row["payload"]["rank"] == rank)
+        ]
+        with pytest.raises(ValueError, match="restore receipt"):
+            recovery.join_recovery(missing, resumed_report["configured"])
+    duplicated = copy.deepcopy(sealed)
+    duplicated["restore"]["trainer"]["rank_receipts"][1] = ranks[0]
+    with pytest.raises(ValueError, match="rank roster"):
+        recovery.validate_document(duplicated)
+    for name in ("rng/rank_3.pt", "__3_0.distcp"):
+        path = directory / "run/checkpoints/step_2/trainer" / name
+        before = path.read_bytes()
+        path.write_bytes(b"corrupt")
+        with pytest.raises(ValueError):
+            recovery.verify_document(sealed)
+        path.write_bytes(before)
+    path = judge / "model.safetensors"
+    before = path.read_bytes()
+    path.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        recovery.verify_document(sealed)
+    path.write_bytes(before)
+    missing = copy.deepcopy(sealed)
+    missing["restore"]["trainer"]["rank_receipts"].pop()
+    with pytest.raises(ValueError):
+        recovery.validate_document(missing)
 
 
 def stopped_attempt(docs, declaration, tmp_path, monkeypatch):

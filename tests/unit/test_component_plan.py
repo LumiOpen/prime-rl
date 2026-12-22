@@ -194,9 +194,12 @@ def test_prepared_nccl_requires_explicit_matched_transport_and_native_profile(na
         assert effective["trainer"]["model"]["reduce_dtype"] == "float32"
 
 
-@pytest.mark.parametrize("example_name,trainer_ranks", [("nccl-policy-test", 1), ("nccl-services-test", 4)])
+@pytest.mark.parametrize(
+    "example_name,trainer_ranks", [("nccl-policy-test", 1), ("nccl-services-test", 4), ("recovery/prelude-services", 4)]
+)
 def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trainer_ranks):
-    example = Path(__file__).parents[2] / "configs/prelude/run3-services" / example_name
+    recovery = example_name.startswith("recovery/")
+    example = Path(__file__).parents[2] / ("configs" if recovery else "configs/prelude/run3-services") / example_name
     bindings = json.loads((example / "bindings.example.json").read_text())
     for key in bindings:
         if key.endswith("_SHA256"):
@@ -209,6 +212,22 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
             ROLLOUT_URL_01="http://policy:8000/v1",
             ROLLOUT_URL_02="http://policy:8001/v1",
         )
+    recovery_args = {}
+    if recovery:
+        for key in ("POLICY_MODEL", "JUDGE_MODEL"):
+            parent = tmp_path / key.lower()
+            parent.mkdir()
+            (parent / "config.json").write_text("{}")
+            (parent / "model.safetensors").write_bytes(b"Explicit CPU preparation fixture")
+            bindings[key] = str(parent)
+        source = tmp_path / "environment.py"
+        source.write_text("# Explicit CPU source inventory fixture\n")
+        declaration = json.loads((example / "recovery-inputs.example.json").read_text())
+        for entry in declaration["environments"].values():
+            entry.update(source_roots=[str(source)], data_roots=[], data_identity="caller_attested")
+        recovery_path = tmp_path / "recovery-inputs.json"
+        recovery_path.write_text(json.dumps(declaration))
+        recovery_args = {"recovery": recovery_path, "pin_parent": True}
     paths = tmp_path / "paths.json"
     paths.write_text(json.dumps(bindings))
     output = tmp_path / "prepared"
@@ -217,10 +236,11 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
         bindings=paths,
         output=output,
         **({"judge": example / "judge.toml"} if trainer_ranks == 4 else {}),
+        **recovery_args,
     )
     plan = report["plan"]
     assert plan["nccl"]["inference_world_size"] == 2
-    assert plan["max_steps"] == 5 and ("judge" in plan) == (trainer_ranks == 4)
+    assert plan["max_steps"] == (8 if recovery else 5) and ("judge" in plan) == (trainer_ranks == 4)
     assert plan["trainer_world_size"] == plan["gpus_per_node"] == trainer_ranks
     assert plan["nodes"] == 3
     assert len(plan["policies"]) == 2
@@ -238,6 +258,10 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
         assert effective["model"]["compute_dtype"] == "bfloat16"
         assert effective["model"]["ac"]["freq"] == 1
         assert effective["optim"]["type"] == "adamw"
+        if recovery:
+            assert plan["recovery"]["resume_step"] is None
+            assert effective["ckpt"]["interval"] == 3
+            assert effective["ckpt"]["keep_last"] == effective["ckpt"]["keep_interval"] == "None"
     assert json.loads((example / "PROVENANCE.json").read_text())["simulation"] is None
 
 

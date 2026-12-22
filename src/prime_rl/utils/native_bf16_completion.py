@@ -93,8 +93,10 @@ def join_native_completion(rows, configured):
             "Native BF16 trainer initial parent differs",
         )
         if start > 1:
+            from prime_rl.utils.recovery_plan import trainer_receipt
+
             document = configured["recovery"]
-            saved = document["restore"]["trainer"]["receipt"]
+            saved = trainer_receipt(document["restore"], rank)
             require(
                 load["checkpoint_step"] == start - 1
                 and load["recovery_sha256"] == digest(document)

@@ -475,9 +475,13 @@ CPU preparation and stream tests do not qualify an actual GPU runtime.
 Prepared checkpoint recovery uses `--recovery` with `--pin-parent`; see
 [`checkpoint recovery`](../../docs/checkpoint-recovery.md). Keep both authored
 `resume_step` values `None`; the pinned native control selects retained paths.
-This route supports one trainer rank, ordinary AdamW without offload, native BF16
-NCCL, finite owned environments and no judge/evaluation. Use the small-model
-recovery example, not Prelude9B on one trainer device. Match checkpoint intervals,
+This route supports fixed trainer ranks/topology, ordinary AdamW without offload,
+native BF16 NCCL, finite owned environments, optional owned frozen judge and no
+evaluation. Use `configs/recovery/prelude-services` for the four-rank/two-policy/
+one-judge topology, or the small-model example for a model that fits one trainer
+device. Pass `--judge` for services. Each trainer rank needs its own RNG and
+checkpoint/restore receipts; judge bytes/config stay pinned across fresh service
+lifetimes. CPU Gloo/DTensor proof does not qualify GPU FSDP/NCCL recovery. Match checkpoint intervals,
 disable both retention policies and retain explicit environment source/data byte
 inventories with caller coverage declarations. Recovery holds science, topology
 and total horizon fixed and needs at least three remaining updates; five is

@@ -1,4 +1,4 @@
-"""Pure preparation checks for explicit single-rank checkpoint recovery."""
+"""Pure preparation checks for explicit fixed-roster checkpoint recovery."""
 
 import copy
 import hashlib
@@ -28,6 +28,10 @@ def science(effective):
         if name == "orchestrator":
             for key in ("base_url", "admin_base_url"):
                 config["model"]["client"].pop(key, None)
+            if "judge" in result:
+                for env in config["train"]["env"]:
+                    if env["id"] == "rubric-judge-env" and env["args"].get("custom_rm") is True:
+                        env["args"].pop("rm_server_url", None)
         if name in {"inference", "judge"}:
             for key in ("host", "port"):
                 config.get("server", {}).pop(key, None)
@@ -91,6 +95,20 @@ def validate_inputs(inputs, names):
             artifact(entry)
 
 
+def trainer_receipts(restore):
+    trainer = restore["trainer"]
+    return trainer.get("rank_receipts", [trainer["receipt"]])
+
+
+def trainer_receipt(restore, rank):
+    if "rank_receipts" not in restore["trainer"]:
+        need(rank == 0, "Recovery lacks this trainer rank")
+        return restore["trainer"]["receipt"]
+    selected = [row for row in trainer_receipts(restore) if row["payload"]["rank"] == rank]
+    need(len(selected) == 1, "Recovery lacks exactly one checkpoint for this trainer rank")
+    return selected[0]
+
+
 def validate_document(record):
     need(
         isinstance(record, dict)
@@ -105,7 +123,7 @@ def validate_document(record):
         return
     need(
         isinstance(restore, dict)
-        and set(restore)
+        and set(restore) - {"judge_parent"}
         == {
             "schema_version",
             "step",
@@ -128,7 +146,11 @@ def validate_document(record):
     need(restore["inputs"] == record["inputs"], "Recovery sealed input identity differs")
     for role, kind in (("trainer", "directory"), ("orchestrator", "file")):
         value = restore[role]
-        need(isinstance(value, dict) and set(value) == {"artifact", "receipt"}, "Invalid recovery role manifest")
+        need(
+            isinstance(value, dict)
+            and set(value) - ({"rank_receipts"} if role == "trainer" else set()) == {"artifact", "receipt"},
+            "Invalid recovery role manifest",
+        )
         artifact(value["artifact"])
         need(value["artifact"]["kind"] == kind, "Wrong recovery checkpoint artifact type")
         row = value["receipt"]
@@ -139,8 +161,31 @@ def validate_document(record):
             and row["payload"]["step"] == restore["step"],
             "Invalid recovery checkpoint receipt",
         )
+    ranks = trainer_receipts(restore)
+    need(isinstance(ranks, list) and ranks, "Recovery trainer rank roster is empty")
+    need(
+        [row["payload"]["rank"] for row in ranks] == list(range(len(ranks)))
+        and len({(row["host"], row["pid"]) for row in ranks}) == len(ranks)
+        and ranks[0] == restore["trainer"]["receipt"],
+        "Recovery trainer rank roster is incomplete, duplicated or unordered",
+    )
+    for row in ranks:
+        need(
+            row.get("event") == "trainer_recovery_checkpoint_saved"
+            and row.get("receipt") == digest({key: item for key, item in row.items() if key != "receipt"})
+            and row["payload"]["step"] == restore["step"]
+            and row["payload"]["world_size"] == len(ranks)
+            and row["payload"]["checkpoint"] == restore["trainer"]["artifact"],
+            "Invalid recovery trainer rank receipt",
+        )
     artifact(restore["rng"])
-    need(restore["rng"]["kind"] == "file", "Recovery RNG must be a pinned file")
+    need(
+        restore["rng"]["kind"] == ("file" if len(ranks) == 1 else "directory"),
+        "Recovery RNG artifact differs from the trainer rank roster",
+    )
+    if "judge_parent" in restore:
+        artifact(restore["judge_parent"])
+        need(restore["judge_parent"]["kind"] == "directory", "Recovery judge needs pinned parent bytes")
     source = restore["source"]
     need(
         isinstance(source, dict)
@@ -175,13 +220,12 @@ def validate_recovery(record, configs, effective, plan):
     validate_document(record)
     train, orch = configs["trainer"], configs["orchestrator"]
     need(
-        plan["trainer_world_size"] == plan["trainer_nodes"] == plan["gpus_per_node"] == 1
+        plan["trainer_world_size"] == plan["trainer_nodes"] * plan["gpus_per_node"]
         and train.native_bf16 is not None
         and "nccl" in plan
-        and "judge" not in plan
         and train.optim.type == "adamw"
         and not train.model.optim_cpu_offload,
-        "Recovery requires one native BF16 AdamW trainer without CPU offload, NCCL and no judge",
+        "Recovery requires fixed native BF16 AdamW trainer ranks without CPU offload and NCCL",
     )
     need(
         train.ckpt is not None
@@ -204,6 +248,11 @@ def validate_recovery(record, configs, effective, plan):
     restore = record["restore"]
     if restore is not None:
         step = restore["step"]
+        need(
+            len(trainer_receipts(restore)) == plan["trainer_world_size"]
+            and ("judge_parent" in restore) == ("judge" in plan),
+            "Recovery trainer or judge roster changed",
+        )
         need(
             type(step) is int and step >= 1 and step % train.ckpt.interval == 0 and plan["max_steps"] - step >= 3,
             "Recovery needs an explicit completed interval and at least three remaining NCCL updates",

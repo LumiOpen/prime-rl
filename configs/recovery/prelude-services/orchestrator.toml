@@ -1,0 +1,126 @@
+# Fixed-roster recovery services input; see docs/checkpoint-recovery.md.
+batch_size = 16
+group_size = 4
+max_steps = 8
+max_off_policy_steps = 1
+seq_len = 2048
+oversampling_factor = 2.0
+seed = 301
+exclude_tasks_path = "${EXCLUDE_TASKS_PATH}"
+pre_batch_filters = [
+    { type = "gibberish", enforce = false },
+    { type = "repetition", enforce = false },
+    { type = "zero_advantage", enforce = true },
+]
+num_train_workers = 4
+
+[sample_mixer]
+enabled = true
+inflight_headroom = 1.25
+batch_slack = 0.0
+
+[algo]
+type = "grpo"
+
+[algo.length_penalty]
+type = "linear"
+num_output_tokens_weight = 0.05
+num_input_tokens_weight = 0.0
+num_turns_weight = 0.0
+think_end_token_id = 17
+
+[algo.think_format_penalty]
+mode = "think"
+think_start_token_id = 18
+think_end_token_id = 17
+eos_token_ids = [
+    4,
+]
+prefill_think = false
+require_non_empty_answer = true
+zero_reward_on_violation = true
+
+[model]
+name = "${POLICY_MODEL}"
+
+[model.client]
+request_drain_replicas = 2
+dp_rank_count = 1
+base_url = [
+    "${ROLLOUT_URL_01}",
+    "${ROLLOUT_URL_02}",
+]
+weight_update_consistency = "request_drain"
+request_drain_timeout_s = 300.0
+
+[wandb]
+project = "prelude-9b-rl"
+name = "run3-recovery-services"
+offline = true
+
+[wandb.log_extras]
+samples = false
+
+[train.sampling]
+temperature = 1.0
+max_completion_tokens = 768
+
+[[train.env]]
+id = "math-env"
+name = "english-math"
+ratio = 0.5
+
+[train.env.args]
+dataset_name = "${DATA_MATH_EN}"
+dataset_subset = "default"
+question_key = "problem"
+answer_key = "answer"
+math_verify_max_workers = 64
+math_verify_timeout = 60
+
+[[train.env]]
+id = "rubric-judge-env"
+name = "judge-eu31-think"
+ratio = 0.5
+
+[train.env.args]
+custom_rm = true
+judge_model_path = "${JUDGE_MODEL}"
+rm_server_url = "${JUDGE_URL}"
+judge_prompt_style = "legacy"
+max_judge_tokens = 256
+dataset_path = "${DATA_EU_THINK}"
+use_finnish = false
+system_prompt = ""
+language_reward_weight = 0.3
+language_reward_scope = "answer"
+
+[renderer]
+name = "default"
+reasoning_parser = "think"
+tool_parser = "qwen3"
+enable_thinking = true
+
+[ckpt]
+interval = 3
+keep_last = "None"
+keep_interval = "None"
+resume_step = "None"
+wait_for_weights_timeout = 1800
+
+[weight_broadcast]
+type = "nccl"
+host = "${TRAINER_ZERO_HOST}"
+port = 29501
+inference_world_size = 2
+timeout = 1200
+quantize_in_weight_transfer = false
+
+[env_vars]
+USE_HUB_KERNELS = "NO"
+FASTTEXT_LID_PATH = "${FASTTEXT_LID_PATH}"
+NLTK_DATA = "${NLTK_DATA}"
+NCCL_SOCKET_IFNAME = "${NCCL_SOCKET_IFNAME}"
+GLOO_SOCKET_IFNAME = "${GLOO_SOCKET_IFNAME}"
+TRITON_F32_DEFAULT = "ieee"
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"

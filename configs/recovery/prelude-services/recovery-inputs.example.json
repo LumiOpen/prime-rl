@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "environments": {
+    "english-math": {
+      "source_roots": [
+        "/absolute/runtime/english-math-environment-source"
+      ],
+      "data_roots": [
+        "/absolute/shared/english-math-data",
+        "/absolute/shared/exclude-tasks.json"
+      ],
+      "data_identity": "verified_local_bytes",
+      "attestation": "Replace with actual source and data coverage, including reward resources and exclusions. Association with this environment remains caller declared."
+    },
+    "judge-eu31-think": {
+      "source_roots": [
+        "/absolute/runtime/judge-eu31-think-environment-source"
+      ],
+      "data_roots": [
+        "/absolute/shared/judge-eu31-think-data",
+        "/absolute/shared/exclude-tasks.json",
+        "/absolute/runtime/fasttext-lid-model-from-FASTTEXT_LID_PATH",
+        "/absolute/runtime/nltk-resources-from-NLTK_DATA"
+      ],
+      "data_identity": "verified_local_bytes",
+      "attestation": "Replace with actual source and data coverage, including reward resources and exclusions. Association with this environment remains caller declared."
+    }
+  }
+}
