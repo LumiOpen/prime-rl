@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+import uuid
 from collections import Counter
 from types import SimpleNamespace
 
@@ -316,7 +317,7 @@ def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure):
         assert config.model.client.request_timeout_s == plan.timeout_seconds
         inputs = json.loads((directory / "inputs.json").read_text())
         assert inputs["effective_config"]["model"]["client"]["request_timeout_s"] == plan.timeout_seconds
-        report.update(status="passed", cleanup_completed=failure != "cleanup_failure")
+        report.update(status="passed", failure=None, cleanup_completed=failure != "cleanup_failure")
         if failure == "parent_mutation":
             shard.write_bytes(b"changed during calibration")
         if failure == "cleanup_failure":
@@ -338,3 +339,154 @@ def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure):
     report = json.loads((output / "result.json").read_text())
     assert report["status"] == ("failed" if failure else "passed")
     assert report["cleanup_completed"] == (failure != "cleanup_failure")
+    if failure:
+        assert report["failure"] and "Traceback" in report["failure"]
+
+
+@pytest.mark.parametrize("mode", ["success", "deadline", "cancelled", "poisoned", "close_timeout"])
+def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(tmp_path, monkeypatch, mode):
+    from prime_rl.utils import client as client_module
+
+    events, active, counts = [], set(), Counter()
+    started = asyncio.Event()
+    identities = {host: str(uuid.uuid4()) for host in ("policy-a", "policy-b")}
+    raw = config().model_dump(mode="json")
+    raw["model"]["client"].update(
+        base_url=[f"http://{host}:8000/v1" for host in identities],
+        skip_model_check=True,
+        weight_update_consistency="request_drain",
+        request_drain_replicas=2,
+        request_drain_timeout_s=0.05,
+    )
+    cfg = OrchestratorConfig.model_validate(raw)
+    cohort = plan(timeout=0.05 if mode == "deadline" else 5)
+
+    class AdminTransport(httpx.MockTransport):
+        async def aclose(self):
+            events.append("admin_closed")
+
+    async def admin(request):
+        host = request.url.host
+        if request.url.path == "/health":
+            return httpx.Response(200)
+        poisoned = mode == "poisoned" and bool(counts) and host == "policy-a"
+        if request.url.path == "/consistent/status":
+            events.append("status")
+            return httpx.Response(
+                200,
+                json={
+                    "engine_id": identities[host],
+                    "mode": "request_drain",
+                    "state": "poisoned" if poisoned else "open",
+                    "current_generation": 0,
+                },
+            )
+        assert request.url.path == "/consistent/close"
+        assert not active, "Policy closed while rollout tasks were still active"
+        events.append("close:" + host)
+        if poisoned:
+            return httpx.Response(503, json={"error": "deliberately poisoned engine"})
+        if mode == "close_timeout" and host == "policy-a":
+            await asyncio.sleep(60)
+        return httpx.Response(
+            200,
+            json={
+                **json.loads(request.content),
+                "mode": "request_drain",
+                "status": "closed",
+                "generation": 0,
+                "closure_receipt": ("a" if host == "policy-a" else "b") * 64,
+            },
+        )
+
+    def admin_clients(client_config):
+        return [
+            httpx.AsyncClient(base_url=f"http://{host}:8000", transport=AdminTransport(admin)) for host in identities
+        ]
+
+    async def setup_pool(*, config, tokenizer):
+        return None, client_module.StaticInferencePool(
+            config.model.client, config.model.name, train_client_type="renderer"
+        )
+
+    async def start_envs(envs, *args):
+        for env in envs:
+            env.num_tasks = 1
+            env.sampling_args = {"temperature": 1.0}
+
+            async def rollout(client, task_idx, model_name, cache_salt):
+                task = asyncio.current_task()
+                active.add(task)
+                started.set()
+                index = counts[task_idx]
+                counts[task_idx] += 1
+                try:
+                    await asyncio.sleep(60 if mode in {"deadline", "cancelled"} else 0)
+                    return Rollout[vf.TaskData](
+                        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=task_idx, prompt="CPU fixture")),
+                        nodes=[
+                            vf.MessageNode(
+                                message=vf.AssistantMessage(content="CPU output"),
+                                sampled=True,
+                                token_ids=[120_001, 10],
+                                mask=[True, True],
+                                logprobs=[-20.0, -1.0],
+                            )
+                        ],
+                        calls=[
+                            vf.ModelCall(
+                                node=0, finish_reason="stop", usage=vf.Usage(prompt_tokens=1, completion_tokens=2)
+                            )
+                        ],
+                        rewards={"answer": float(index % 2)},
+                    )
+                finally:
+                    active.remove(task)
+                    events.append("rollout_settled")
+
+            env.run_rollout = rollout
+
+    close_envs = TrainEnvs.close
+
+    async def close(envs):
+        events.append("envs_closed")
+        await close_envs(envs)
+
+    monkeypatch.setattr(client_module, "setup_admin_clients", admin_clients)
+    monkeypatch.setattr(cohort_yield, "setup_tokenizer", lambda _: SimpleNamespace(vocab_size=128000))
+    monkeypatch.setattr(cohort_yield, "setup_policy_inference_pool", setup_pool)
+    monkeypatch.setattr(TrainEnvs, "start", start_envs)
+    monkeypatch.setattr(TrainEnvs, "close", close)
+    report = {}
+
+    async def run():
+        task = asyncio.create_task(cohort_yield.calibrate(cfg, cohort, tmp_path, report))
+        if mode == "cancelled":
+            await started.wait()
+            task.cancel()
+        if mode in {"cancelled", "poisoned", "close_timeout"}:
+            with pytest.raises((asyncio.CancelledError, BaseExceptionGroup)):
+                await task
+        else:
+            await task
+
+    asyncio.run(run())
+    assert not active
+    close_indices = [events.index("close:" + host) for host in identities]
+    assert len([event for event in events if event.startswith("close:")]) == 2
+    assert max(i for i, event in enumerate(events) if event == "rollout_settled") < min(close_indices)
+    assert max(close_indices) < min(i for i, event in enumerate(events) if event.endswith("closed"))
+    assert events.count("admin_closed") == 2 and "envs_closed" in events
+    assert report["policy_request_timeout_s"] == cohort.timeout_seconds
+    if mode in {"poisoned", "close_timeout"}:
+        assert report["status"] == "failed" and not report["cleanup_completed"]
+        assert "policy_closure_failure" in report and "policy_closure" not in report
+        if mode == "poisoned":
+            assert "Calibration needs fresh generation-zero" in report["failure"]
+    else:
+        assert report["cleanup_completed"]
+        assert len(report["policy_closure"]["engines"]) == 2
+        assert {receipt["engine_id"] for receipt in report["policy_closure"]["engines"]} == set(identities.values())
+        assert report["status"] == {"success": "passed", "deadline": "inconclusive", "cancelled": "failed"}[mode]
+        if mode != "cancelled":
+            assert all(state["state"] == "open" for state in report["policy_after"])

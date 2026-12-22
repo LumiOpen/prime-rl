@@ -473,11 +473,20 @@ async def calibrate(config, cohort, output, report):
     finally:
 
         async def cleanup():
+            errors = []
+            if pool is not None:
+                try:
+                    report["policy_closure"] = await pool.close_policy_requests(
+                        config.model.client.request_drain_timeout_s
+                    )
+                except BaseException as error:
+                    errors.append(error)
+                    report["policy_closure_failure"] = traceback.format_exc()
             actions = ([envs.close()] if envs is not None else []) + ([pool.stop()] if pool is not None else [])
             if pool is not None:
                 actions.extend(client.aclose() for client in pool.admin_clients)
             results = await asyncio.gather(*actions, return_exceptions=True)
-            errors = [value for value in results if isinstance(value, BaseException)]
+            errors.extend(value for value in results if isinstance(value, BaseException))
             report["cleanup_completed"] = not errors
             if errors:
                 report["status"] = "failed"
@@ -550,7 +559,8 @@ def main():
             raise ValueError("Authored calibration input changed during calibration")
     except BaseException:
         report["status"] = "failed"
-        report["failure"] = traceback.format_exc()
+        if not report.get("failure"):
+            report["failure"] = traceback.format_exc()
         raise
     finally:
         with (args.output / "result.json").open("x") as stream:

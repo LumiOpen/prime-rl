@@ -57,6 +57,10 @@ through the legacy verifier bridge. An explicitly shorter
 still bounds all requests and retries; effective values are recorded in
 `inputs.json` and `result.json`. Ordinary training runs keep their existing client
 defaults unless a request timeout is explicitly configured.
+Before client teardown, the screen closes every policy replica through
+`/consistent/close` and retains the acknowledged receipts in `policy_closure`.
+This uses `model.client.request_drain_timeout_s`, separate from the rollout budget.
+A failed or poisoned closure cannot produce a passing screen or qualify captured scoring.
 
 - **`passed` (exit `0`):** Targets met, admitted groups finished, zero errors or non-finite values.
 - **`rejected` (exit `2`):** Insufficient yield, native/non-finite errors, or `admission_starved` (an arm ran out of tasks while mixer caps blocked other arms).

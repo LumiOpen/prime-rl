@@ -72,6 +72,9 @@ filters or replace tasks after seeing their rewards to obtain admission.
 The cohort's declared deadline also reaches the serving HTTP client, including
 legacy environment bridges; a shorter explicit `model.client.request_timeout_s`
 still applies. Keep startup and terminal cleanup outside that rollout budget.
+Keep policy servers alive until the screen records terminal closure for every
+replica. Captured scoring requires these durable native journal closures;
+terminating the servers alone does not supply them.
 
 Use native preparation to bind a recipe, local model and site settings once. Add
 `--pin-parent` when the preparation will be executed; it records the complete local
