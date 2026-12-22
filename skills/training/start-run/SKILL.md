@@ -109,6 +109,12 @@ generated plan and CPU process simulation do not qualify real distributed traini
 While schema-2 workers are active, `run-completion.json` has `status="incomplete"`
 and no failure. A caught worker/coordinator error publishes explicit failure;
 only all successful terminal joins produce `status="completed"`.
+After a shared launch exists, failure handling cleans every local component and
+publishes its lifecycle before waiting for the coordinator's final failed report.
+The CLI delays its nonzero exit until that release or a bounded failure timeout,
+so scheduler kill-on-bad-exit cannot normally preempt a slower peer's cleanup.
+Missing or unclean receipts remain unqualified. Repeated signals do not abort
+this wait; SIGKILL, node loss, blocked storage and scheduler expiry are unsupported.
 See the [configs skill](../../configs/SKILL.md) for native deployment constraints.
 
 Schema-2 native BF16 uses the ordinary standalone inference entrypoint, which
@@ -174,9 +180,14 @@ path and environment prefix are retained without collapsing distinct virtual env
 30-second final observation drain follow, then streamed artifact inventories are
 collected. The enclosing execution stage must allow and enforce time for that work;
 this flag is not a deadline for the complete preparation and collection operation.
-Separated workers use local monotonic deadlines, up to 20 seconds of cleanup per
-local component and a 30-second budget per final observation drain. The outer
-step timeout must cover those phases and artifact hashing. Use kill-on-bad-exit
+Separated workers use local monotonic deadlines, a 27-second code budget per
+local component (TERM, KILL and wait), and a 30-second final observation drain.
+Failure finalization adds coordinator wait B=max(180, largest local cleanup
+budget+60) and peer wait B+coordinator cleanup budget+60 after local cleanup.
+For the three-host services recipe these waits are 180 and 321 seconds. The outer
+step timeout must cover those phases and artifact hashing. See the
+[recovery guide](../../../docs/checkpoint-recovery.md#seal-a-stopped-interval-and-prepare-a-new-attempt)
+for planned signal ownership and headroom. Use kill-on-bad-exit
 and step cancellation as additional scheduler backstops. The checkpoint auditors'
 `--config` accepts either the combined effective config or schema-2
 `trainer.effective.toml`; tensor and optimizer requirements are identical.

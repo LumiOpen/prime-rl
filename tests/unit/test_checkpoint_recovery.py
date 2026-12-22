@@ -378,7 +378,7 @@ def managed_recovery_worker(directory, task):
 
 @pytest.mark.parametrize("trainer_ranks", [1, 4])
 def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
-    recovery_inputs, tmp_path, monkeypatch, trainer_ranks, judge_tp=1, checkpoint_interval=2
+    recovery_inputs, tmp_path, monkeypatch, trainer_ranks, judge_tp=1, checkpoint_interval=2, run_attempt_override=None
 ):
     docs, declaration = recovery_inputs
     for role in ("trainer", "orchestrator"):
@@ -441,6 +441,8 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     monkeypatch.setattr(components, "commands", cpu_commands)
 
     def run_attempt(path):
+        if run_attempt_override is not None:
+            return run_attempt_override(path)
         workers = [
             multiprocessing.get_context("fork").Process(target=managed_recovery_worker, args=(path, task))
             for task in range(3 if trainer_ranks == 4 else 2)

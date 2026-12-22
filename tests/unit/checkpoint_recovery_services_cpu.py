@@ -8,6 +8,7 @@ No native GPU trainer/provider/collective execution is claimed.
 import asyncio
 import json
 import os
+import signal
 import socket
 import sys
 import time
@@ -70,6 +71,9 @@ def main():
             if time.monotonic() >= deadline:
                 raise TimeoutError("CPU orchestrator did not save")
             time.sleep(0.02)
+        if stage == "save" and os.environ.get("PRIME_CPU_CLEANUP_CASE"):
+            while True:
+                time.sleep(0.1)
         raise SystemExit(23)
     if role == "orchestrator":
         config = OrchestratorConfig.model_validate(tomllib.loads((directory / "orchestrator.toml").read_text()))
@@ -109,6 +113,9 @@ def main():
         while True:
             time.sleep(0.1)
     engine = str(uuid.uuid4())
+    slow_role = "inference-0" if os.environ.get("PRIME_CPU_CLEANUP_CASE") == "peer" else "judge"
+    if os.environ.get("PRIME_CPU_CLEANUP_CASE") and role == slow_role:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if role != "judge":
         observation.emit("request_consistency_initialized", _durable=True, engine_id=engine)
     (directory / f"cpu-service-{role}.json").write_text(json.dumps({"pid": os.getpid(), "engine": engine}))

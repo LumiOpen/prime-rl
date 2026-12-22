@@ -97,6 +97,31 @@ records, and stopped evidence for the entire source roster. Hard node loss
 without those records is unsupported. A checkpoint directory or a `STABLE`
 marker alone is insufficient.
 
+For a planned interruption, wait for every trainer rank's durable checkpoint
+receipt and the orchestrator's receipt for the selected interval. Verify the
+live coordinator supervisor's PID, start time and scheduler step before sending
+SIGTERM to that supervisor. Other tasks detect its failure and clean their owned
+trees. Later in-flight work may already have begun; select the explicit retained
+interval after cleanup. Interrupting the scheduler launcher itself bypasses this
+native protocol.
+
+Once the shared launch roster exists, failed workers retain their signal handlers
+while cleanup finishes. The coordinator waits for validated lifecycle receipts
+and atomically publishes the final failed report before any peer returns failure
+to the CLI. An already stopped lifecycle remains immutable when a later peer
+failure arrives. Cleanup errors or missing receipts remain failed, unqualified
+outcomes; release from the wait does not establish seal eligibility. SIGKILL,
+OOM, node loss, blocked storage and allocation expiry are outside this guarantee.
+
+Allow time after the native lifetime for local cleanup and failure finalization.
+For task i with n commands, the local code budget is C_i = 27n seconds. After
+local cleanup the coordinator waits B = max(180, max(C_i) + 60) seconds; each peer
+waits B + C_coordinator + 60. The three-host services recipe has C_coordinator =
+81, B = 180 and peer wait 321 seconds. Including a 30-second failure-detection
+allowance gives a nominal 432-second envelope. Admit scheduler headroom from
+measured cleanup and storage behavior; these code budgets cannot bound blocked
+kernel or filesystem operations. Retain scheduler kill-on-bad-exit as a backstop.
+
 ```bash
 uv run python -m prime_rl.utils.checkpoint_recovery \
   /absolute/shared/new-source-attempt --step 3 \

@@ -40,6 +40,186 @@ def read_record(path):
     return json.loads(path.read_text(), object_pairs_hook=_unique_object)
 
 
+FAILED_CLEANUP_WAIT_SECONDS = 180
+FAILED_CLEANUP_MARGIN_SECONDS = 60
+LOCAL_CLEANUP_COMPONENT_SECONDS = 27
+
+
+def failed_launch(directory, report):
+    """Recover shared membership even when a worker failed before local readiness."""
+    control = directory / "component-execution"
+    path = control / "launch.json"
+    if not path.exists():
+        return None
+    launch_pin = pin(path)
+    launch = read_record(path)
+    bootstrap = read_record(control / "bootstrap.json")
+    binding = input_binding(report)
+    need(
+        launch["binding"] == bootstrap["binding"] == binding
+        and launch["observation_id"] == bootstrap["observation_id"] == report["observation_id"]
+        and launch["step"] == bootstrap["step"]
+        and bootstrap["source"] == report["source"]
+        and bootstrap["parent"] == report["parent"]
+        and pin(control / "bootstrap.json") == report["bootstrap"],
+        "Failed cleanup has a foreign launch or bootstrap",
+    )
+    need(
+        [row["task"] for row in launch["tasks"]] == list(range(report["plan"]["nodes"])),
+        "Failed cleanup launch roster differs",
+    )
+    preflights = {
+        index: read_record(control / "tasks" / str(index) / "preflight.json")
+        for index in range(report["plan"]["nodes"])
+    }
+    validate_preflights(preflights, bootstrap, report["plan"])
+    endpoint = f"{preflights[0]['scheduler']['node_name']}:{preflights[0]['scheduler']['rdzv_port']}"
+    need(launch["rdzv_endpoint"] == endpoint, "Failed cleanup rendezvous differs")
+    for row in launch["tasks"]:
+        preflight_path = control / "tasks" / str(row["task"]) / "preflight.json"
+        preflight = preflights[row["task"]]
+        need(
+            row["preflight"] == pin(preflight_path)
+            and preflight["binding"] == binding
+            and preflight["observation_id"] == report["observation_id"]
+            and preflight["scheduler"]["task"] == row["task"]
+            and step_binding(preflight["scheduler"]) == launch["step"]
+            and row["hostname"] == preflight["scheduler"]["hostname"]
+            and row["role"] == preflight["role"]
+            and row["trainer_ranks"] == report["plan"]["tasks"][row["task"]]["trainer_ranks"]
+            and row["commands"]
+            == commands(
+                directory,
+                report["plan"],
+                row["task"],
+                preflight["runtime"]["python_executable"],
+                launch["rdzv_endpoint"],
+                report["observation_id"],
+            ),
+            "Failed cleanup preflight or command differs",
+        )
+    need(pin(path) == launch_pin, "Failed cleanup launch changed while reading")
+    need(report["launch"] is None or report["launch"] == launch_pin, "Failed cleanup launch changed")
+    report["launch"] = launch_pin
+    return launch
+
+
+def failed_cleanup_budgets(launch, coordinator):
+    local = {row["task"]: LOCAL_CLEANUP_COMPONENT_SECONDS * len(row["commands"]) for row in launch["tasks"]}
+    wait = max(FAILED_CLEANUP_WAIT_SECONDS, max(local.values()) + FAILED_CLEANUP_MARGIN_SECONDS)
+    return wait, wait + local[coordinator] + FAILED_CLEANUP_MARGIN_SECONDS
+
+
+def failed_lifecycle(directory, report, placement):
+    path = directory / "component-execution/tasks" / str(placement["task"]) / "lifecycle.json"
+    before = pin(path)
+    value = read_record(path)
+    need(
+        value["task"] == placement["task"]
+        and value["observation_id"] == report["observation_id"]
+        and value["binding"] == input_binding(report)
+        and value["preflight"] == placement["preflight"]
+        and value["status"] in {"failed", "stopped"}
+        and isinstance(value["components"], dict)
+        and set(value["components"]) <= set(placement["commands"]),
+        "Failed cleanup lifecycle identity differs",
+    )
+    for name, component in value["components"].items():
+        need(
+            component["command"] == placement["commands"][name]
+            and type(component["owned_processes_stopped"]) is bool
+            and (component["cleanup_error"] is None or isinstance(component["cleanup_error"], str)),
+            "Failed cleanup component record is invalid",
+        )
+    need(pin(path) == before, "Failed cleanup lifecycle changed while reading")
+    return {"task": placement["task"], "preflight": placement["preflight"], "lifecycle": before}, value
+
+
+def finish_failed_components(directory, report, task, launch):
+    """Delay nonzero CLI exit until all cleanup attempts precede the final report."""
+    coordinator = report["plan"]["trainer_nodes"]
+    coordinator_wait, peer_wait = failed_cleanup_budgets(launch, coordinator)
+    deadline = time.monotonic() + (coordinator_wait if task == coordinator else peer_wait)
+    output = directory / "run-completion.json"
+    issues = {}
+    receipts = {}
+    lifecycles = {}
+    while True:
+        if task == coordinator:
+            for placement in launch["tasks"]:
+                index = placement["task"]
+                try:
+                    receipts[index], lifecycles[index] = failed_lifecycle(directory, report, placement)
+                    issues.pop(index, None)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    receipts.pop(index, None)
+                    lifecycles.pop(index, None)
+                    issues[index] = f"{type(error).__name__}: {error}"
+            if len(receipts) == len(launch["tasks"]) or time.monotonic() >= deadline:
+                if issues:
+                    report["failure"] += f"; Failed cleanup barrier incomplete: {issues}"
+                unclean = []
+                for index in sorted(receipts):
+                    value = lifecycles[index]
+                    if set(value["components"]) != set(launch["tasks"][index]["commands"]) or any(
+                        not component["owned_processes_stopped"] or component["cleanup_error"] is not None
+                        for component in value["components"].values()
+                    ):
+                        unclean.append(index)
+                if unclean:
+                    report["failure"] += f"; Failed cleanup incomplete or unclean component attempts: {unclean}"
+                report["task_receipts"] = [receipts[index] for index in sorted(receipts)]
+                report["status"] = "failed"
+                write_report(output, report)
+                return report
+        else:
+            try:
+                result = read_record(output)
+                need(
+                    result["status"] == "failed"
+                    and isinstance(result["failure"], str)
+                    and bool(result["failure"])
+                    and isinstance(result["task_receipts"], list)
+                    and result["observation_id"] == report["observation_id"]
+                    and input_binding(result) == input_binding(report)
+                    and result["source"] == report["source"]
+                    and result["launch"] == report["launch"]
+                    and result["bootstrap"] == report["bootstrap"],
+                    "Failed cleanup awaits the bound terminal coordinator report",
+                )
+                listed = result["task_receipts"]
+                indices = [row["task"] for row in listed]
+                need(
+                    all(type(index) is int and 0 <= index < len(launch["tasks"]) for index in indices)
+                    and indices == sorted(set(indices)),
+                    "Failed cleanup final task receipt roster is invalid",
+                )
+                for receipt in listed:
+                    need(
+                        receipt == failed_lifecycle(directory, report, launch["tasks"][receipt["task"]])[0],
+                        "Failed cleanup final lifecycle pin differs",
+                    )
+                return result
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                issues[coordinator] = f"{type(error).__name__}: {error}"
+            if time.monotonic() >= deadline:
+                report["failure"] += f"; Failed cleanup coordinator release timed out: {issues}"
+                report["status"] = "failed"
+                path = directory / "component-execution/tasks" / str(task) / "failure.json"
+                write_report(
+                    path,
+                    {
+                        "task": task,
+                        "observation_id": report["observation_id"],
+                        "binding": input_binding(report),
+                        "failure": report["failure"],
+                    },
+                )
+                return report
+        # Ordinary tick() intentionally aborts on peer failures and signals.
+        time.sleep(0.1)
+
+
 def scheduler_identity(environment, plan, hostname):
     """Observe one worker per node, with explicit assignment and rendezvous controls."""
 
@@ -1050,28 +1230,53 @@ def run_components(directory, timeout_seconds):
                 result = read_record(output)
                 need(result["observation_id"] == report["observation_id"], "Global completion identity differs")
                 if result["status"] == "completed" or result["failure"] is not None:
+                    need(result["status"] == "completed", f"Coordinator failed: {result['failure']}")
                     return result
                 time.sleep(0.1)
     except Exception as error:
         report["failure"] = f"{type(error).__name__}: {error}"
+        report["status"] = "failed"
+
+        def cleanup_error(operation, error):
+            report["failure"] += f"; {operation}: {type(error).__name__}: {error}"
+
         if task_claimed:
-            write_report(
-                task_dir / "failure.json",
-                {
-                    "task": task,
-                    "observation_id": report["observation_id"],
-                    "binding": input_binding(report),
-                    "failure": report["failure"],
-                },
-            )
-            if local is not None:
+            try:
+                write_report(
+                    task_dir / "failure.json",
+                    {
+                        "task": task,
+                        "observation_id": report["observation_id"],
+                        "binding": input_binding(report),
+                        "failure": report["failure"],
+                    },
+                )
+            except Exception as secondary:
+                cleanup_error("Failure publication failed", secondary)
+            if local is not None and not receipt_written:
                 for name in local.children:
-                    local.stop(name)
+                    try:
+                        local.stop(name)
+                    except Exception as secondary:
+                        local.children[name]["cleanup_error"] = f"{type(secondary).__name__}: {secondary}"
+                    if local.children[name]["cleanup_error"] is not None:
+                        report["failure"] += f"; {name} cleanup: {local.children[name]['cleanup_error']}"
             if not receipt_written:
-                publish_lifecycle(report["failure"])
+                try:
+                    publish_lifecycle(report["failure"])
+                except Exception as secondary:
+                    cleanup_error("Lifecycle publication failed", secondary)
+            try:
+                shared_launch = failed_launch(directory, report)
+                if shared_launch is not None:
+                    return finish_failed_components(directory, report, task, shared_launch)
+            except Exception as secondary:
+                cleanup_error("Failed cleanup barrier failed", secondary)
         if coordinator_claimed:
-            report["status"] = "failed"
-            write_report(output, report)
+            try:
+                write_report(output, report)
+            except Exception as secondary:
+                cleanup_error("Final failure publication failed", secondary)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
