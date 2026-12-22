@@ -49,6 +49,12 @@ declared byte is verified. Runtime module identity alone does not inventory
 installed environment packages. Exact server `info()` values and task counts
 are captured and must match on restore.
 
+An exclusion file is one JSON object mapping environment names to lists of task
+indices. An intentional empty set is `{}`, not an empty file or JSON list.
+Separated `--pin-parent` preparation and pre-launch validation use the actual
+orchestrator loader before model inventory or GPU launch. Keep the exclusion file
+in the recovery declaration as well; parsing alone does not pin its identity.
+
 ```bash
 uv run python -m prime_rl.utils.prepare_components \
   --trainer trainer.toml --orchestrator orchestrator.toml \

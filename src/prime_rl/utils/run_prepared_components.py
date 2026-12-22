@@ -260,6 +260,7 @@ def step_binding(scheduler):
 
 def prepare_component_run(directory):
     """Read local assets/source explicitly; the config-package decoder stays pure."""
+    from prime_rl.orchestrator.train_source import load_exclude_tasks
     from prime_rl.utils.pathing import get_ckpt_dir, get_step_path, get_weights_dir
 
     directory = Path(directory).resolve()
@@ -301,6 +302,8 @@ def prepare_component_run(directory):
     )
     need(not forbidden, f"Prepared workers own process/observation controls; remove {forbidden}")
     configs = {name: cls.model_validate(tomllib.loads(files[name + ".toml"].decode())) for name, cls in classes.items()}
+    if configs["orchestrator"].exclude_tasks_path is not None:
+        load_exclude_tasks(configs["orchestrator"].exclude_tasks_path)
     parent = inventory(plan["parent_directory"])
     need(parent == json.loads(files["parent.json"]), "Parent changed after preparation")
     checkpoint_manifest(plan["parent_directory"])

@@ -67,6 +67,14 @@ Use native preparation to bind a recipe, local model and site settings once. Add
 parent inventory and requires trainer, orchestrator and inference to use that parent.
 Configuration-only preparation remains available without the flag.
 
+For separated components, `--pin-parent` preparation and the pre-launch asset
+check call the orchestrator's native exclusion loader. `exclude_tasks_path` must
+contain one JSON object mapping environment names to task-index lists, such as
+`{"english-math": [0, 2]}`. Use `{}` for an intentional empty exclusion set;
+an empty file or a top-level JSON list is invalid. Validate the bound file in the
+same runtime namespace before reserving GPU roles. Configuration-only preparation
+does not read this local input, and format validation is not an input identity pin.
+
 ```bash
 uv run python -m prime_rl.utils.prepare_rl --config recipe.toml --bindings bindings.json --site site.toml --output prepared --pin-parent
 uv run python -m prime_rl.utils.run_prepared prepared --timeout-seconds 3600

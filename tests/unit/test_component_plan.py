@@ -222,6 +222,10 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
         )
     recovery_args = {}
     if recovery:
+        if "EXCLUDE_TASKS_PATH" in bindings:
+            exclusions = tmp_path / "exclude-tasks.json"
+            exclusions.write_text("{}\n")
+            bindings["EXCLUDE_TASKS_PATH"] = str(exclusions)
         for key in ("POLICY_MODEL", "JUDGE_MODEL"):
             parent = tmp_path / key.lower()
             parent.mkdir()
@@ -923,3 +927,38 @@ def test_services_refuse_mismatched_or_unsupported_contract(documents, tmp_path,
     with pytest.raises(ValueError):
         prepare_documents(documents, tmp_path)
     assert not (tmp_path / "prepared").exists()
+
+
+@pytest.mark.parametrize("content", [None, "", "[]", "{", '{"toy": 2}', "{}\n", '{"toy": [0, 2, "3"]}'])
+def test_prepared_exclusions_use_native_loader_before_publication(documents, tmp_path, content):
+    from prime_rl.orchestrator.train_source import load_exclude_tasks
+    from prime_rl.utils.run_prepared_components import prepare_component_run
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (parent / "config.json").write_text("{}")
+    (parent / "model.safetensors").write_bytes(b"CPU parent inventory fixture")
+    for role in ("trainer", "orchestrator", "inference"):
+        documents[role]["model"]["name"] = str(parent)
+    exclusions = tmp_path / "exclude-tasks.json"
+    if content is not None:
+        exclusions.write_text(content)
+    documents["orchestrator"]["exclude_tasks_path"] = str(exclusions)
+    if content not in ("{}\n", '{"toy": [0, 2, "3"]}'):
+        with pytest.raises((OSError, ValueError)):
+            load_exclude_tasks(exclusions)
+        with pytest.raises((OSError, ValueError)):
+            prepare_documents(documents, tmp_path, pin_parent=True)
+        assert not (tmp_path / "prepared").exists()
+        # Configuration-only preparation remains independent of runtime file access.
+        output, _, _ = prepare_documents(documents, tmp_path, pin_parent=False)
+        assert output.exists()
+        return
+    expected = {} if content == "{}\n" else {"toy": {0, 2, 3}}
+    assert load_exclude_tasks(exclusions) == expected
+    output, _, _ = prepare_documents(documents, tmp_path, pin_parent=True)
+    prepare_component_run(output)
+    exclusions.write_text("")
+    with pytest.raises(ValueError):
+        prepare_component_run(output)
+    assert not (output / "component-execution").exists()
