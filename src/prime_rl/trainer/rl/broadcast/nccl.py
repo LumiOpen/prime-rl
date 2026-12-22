@@ -1,4 +1,3 @@
-import pickle
 import time
 from pathlib import Path
 from typing import Callable, Generator, cast
@@ -20,52 +19,11 @@ from prime_rl.trainer.utils import get_world
 from prime_rl.utils.client import NCCL_READY_MARKER
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.nccl import disable_nccl_p2p_if_unavailable
+from prime_rl.utils.nccl_observation import create_transfer, parent_schema, sender_completed, sender_go
+from prime_rl.utils.nccl_transfer import NCCLStreamDigest, broadcast_integer, broadcast_state_dict
 from prime_rl.utils.pathing import sync_wait_for_path
 from prime_rl.utils.utils import get_broadcast_dir, get_step_path
 from prime_rl.utils.vlm import get_layer_prefix
-
-
-def broadcast_integer(integer: int, communicator: PyNcclCommunicator) -> None:
-    """Broadcast an integer to a process group using NCCL communicator."""
-    integer_tensor = torch.tensor([integer], dtype=torch.long).cuda()
-    communicator.broadcast(integer_tensor, src=0)
-
-
-def broadcast_state_dict(state_dict: dict[str, Tensor], communicator: PyNcclCommunicator) -> None:
-    """Broadcast a state dict to NCCL process group using the PyNcclCommunicator."""
-    # Group tensors by dtype
-    dtype_groups: dict[torch.dtype, list[tuple[str, Tensor]]] = {}
-    for key, value in state_dict.items():
-        assert not isinstance(value, DTensor), (
-            "DTensor is not supported for broadcast, should have been converted to tensor already"
-        )
-        dtype = value.dtype
-        if dtype not in dtype_groups:
-            dtype_groups[dtype] = []
-        dtype_groups[dtype].append((key, value))
-
-    # Build metadata: for each dtype group, store keys and shapes
-    metadata = {}
-    for dtype, items in dtype_groups.items():
-        metadata[dtype] = [(key, value.shape, value.numel()) for key, value in items]
-
-    # Send metadata
-    state = pickle.dumps(metadata)
-    size_tensor = torch.tensor([len(state)], dtype=torch.long).cuda()
-    communicator.broadcast(size_tensor, src=0)
-    state_tensor = torch.ByteTensor(list(state)).cuda()
-    communicator.broadcast(state_tensor, src=0)
-
-    # Concatenate and broadcast tensors grouped by dtype
-    for dtype, items in dtype_groups.items():
-        # Flatten all tensors and concatenate
-        flat_tensors = [value.flatten() for _, value in items]
-        concatenated = torch.cat(flat_tensors)
-        communicator.broadcast(concatenated, src=0)
-        del concatenated
-        # Clean up individual tensors
-        for _, value in items:
-            del value
 
 
 def filter_state_dict_by_layers(
@@ -138,12 +96,14 @@ class NCCLWeightBroadcastSender:
             self.logger.debug("NCCL broadcast initialized on non-master rank (no communicator)")
 
     @torch.no_grad()
-    def broadcast_weights(self, model: nn.Module, step: int) -> None:
+    def broadcast_weights(self, model: nn.Module, step: int, stream_hasher=None) -> None:
         """Broadcast the state dict of a model into the inference pool using NCCL."""
         state_dict = model.state_dict()
         layer_prefix = get_layer_prefix(model.config)
         num_layers = get_max_layer_num(state_dict, layer_prefix)
         num_state_dict_to_send = num_layers + 1  # we send all layer plus the remaining weights
+        if stream_hasher is not None and num_state_dict_to_send != stream_hasher.frame_count:
+            raise ValueError("NCCL model state frame count differs from its configured layers")
 
         if self.world.is_master:
             broadcast_integer(num_state_dict_to_send, self.communicator)
@@ -159,7 +119,7 @@ class NCCLWeightBroadcastSender:
             layer_state_dict = self._resolve_dtensors(layer_state_dict)
             layer_state_dict = preprocess_fn(model, layer_state_dict, layer_id)
             if self.world.is_master:
-                broadcast_state_dict(layer_state_dict, self.communicator)
+                broadcast_state_dict(layer_state_dict, self.communicator, stream_hasher)
 
     def _resolve_dtensors(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
         for key, value in list(state_dict.items()):
@@ -177,11 +137,17 @@ class NCCLWeightBroadcast(WeightBroadcast):
         config: NCCLWeightBroadcastConfig,
         device: int | str | torch.device,
         dtype: torch.dtype = torch.bfloat16,
+        native_parent: str | None = None,
     ):
         super().__init__(output_dir)
         self.logger = get_logger()
         self.world = get_world()
         self.multi_run_manager = get_multi_run_manager()
+        self.native_parent = native_parent
+        self.native_schema = parent_schema(native_parent) if native_parent is not None else None
+        self.config = config
+        if native_parent is not None and config.quantize_in_weight_transfer:
+            raise ValueError("Native NCCL transfer cannot quantize weights")
         self.nccl_broadcast_sender = NCCLWeightBroadcastSender(
             config.host,
             config.port,
@@ -194,7 +160,7 @@ class NCCLWeightBroadcast(WeightBroadcast):
         )
 
     @torch.no_grad()
-    def broadcast_weights(self, model: nn.Module, step: int) -> None:
+    def broadcast_weights(self, model: nn.Module, step: int, *, optimizer_steps_completed=None) -> None:
         """Broadcast the state dict of a model into the inference pool using NCCL and notifies the orchestrator."""
         self.logger.debug("Starting broadcasting weights to inference engine via NCCL")
         start_time = time.perf_counter()
@@ -207,6 +173,14 @@ class NCCLWeightBroadcast(WeightBroadcast):
         # the orchestrator has paused inference, the collectives sit unmatched
         # until NCCL's watchdog kills the process after 10 min.
         notified_runs = self._compute_notified_runs()
+        if self.native_parent is not None:
+            try:
+                return self._native_broadcast(model, step, notified_runs, optimizer_steps_completed)
+            except BaseException as error:
+                from prime_rl.utils.nccl_observation import fail_transfer_group
+
+                fail_transfer_group(f"NCCL sender failed: {type(error).__name__}: {error}")
+                raise
         if self.world.is_master:
             self._notify_orchestrator(notified_runs)
             self._wait_for_nccl_ready(notified_runs)
@@ -214,6 +188,49 @@ class NCCLWeightBroadcast(WeightBroadcast):
             dist.barrier()
         self.nccl_broadcast_sender.broadcast_weights(model, step)
         self.logger.debug(f"Weights broadcasted in {time.perf_counter() - start_time:.2f}s")
+
+    def _native_broadcast(self, model, step, notified_runs, optimizer_steps_completed):
+        from prime_rl.utils.rl_observation import emit
+
+        if len(self.multi_run_manager.used_idxs) != 1 or len(notified_runs) != 1:
+            raise ValueError("Native NCCL transfer requires exactly one active notified run")
+        if type(optimizer_steps_completed) is not int or optimizer_steps_completed < 0:
+            raise ValueError("Native NCCL requires the actual completed optimizer count")
+        start = time.perf_counter()
+        hasher = None
+        if self.world.is_master:
+            run_index, directory = notified_runs[0]
+            transfer = create_transfer(
+                directory,
+                step=step,
+                optimizer_steps_completed=optimizer_steps_completed,
+                receiver_count=self.config.inference_world_size,
+                frame_count=model.config.num_hidden_layers + 1,
+                schema=self.native_schema,
+            )
+            (directory / "STABLE").touch(exist_ok=False)
+            self.multi_run_manager.ready_to_update[run_index] = False
+            roster = sender_go(transfer, self.config.timeout)
+            hasher = NCCLStreamDigest(
+                transfer["descriptor"]["transfer_id"], transfer["descriptor"]["frame_count"], self.native_schema
+            )
+        if self.world.world_size > 1:
+            dist.barrier()
+        self.nccl_broadcast_sender.broadcast_weights(model, step, hasher)
+        if self.world.is_master:
+            torch.cuda.synchronize(self.nccl_broadcast_sender.communicator.device)
+            stream = hasher.finish()
+            record, receipt = sender_completed(transfer, stream, roster, time.perf_counter() - start)
+            emit(
+                "trainer_transfer",
+                _durable=True,
+                transfer=transfer,
+                completion=record,
+                sender_receipt=receipt,
+                run_id=self.multi_run_manager.idx_2_id[run_index],
+                run_directory=transfer["descriptor"]["run_directory"],
+                step=step,
+            )
 
     def _compute_notified_runs(self) -> list[tuple[int, Path]]:
         """Derive the list of (run_idx, save_dir) pairs that need broadcasting.

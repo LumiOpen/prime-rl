@@ -46,6 +46,11 @@ async def setup_policy_inference_pool(*, config: OrchestratorConfig, tokenizer):
         eval_client_type="openai_chat_completions",
         renderer_config=config.renderer,
         pool_size=config.pool_size,
+        **(
+            {"weight_broadcast": config.weight_broadcast}
+            if client_config.weight_update_consistency == "request_drain" and config.weight_broadcast.type == "nccl"
+            else {}
+        ),
     )
     return renderer, inference_pool
 

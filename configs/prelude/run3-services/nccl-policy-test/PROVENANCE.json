@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "purpose": "New native NCCL policy transport experiment",
+  "parent_selection": "Explicit POLICY_MODEL binding; no automatic historical ancestry or optimizer recovery",
+  "simulation": null,
+  "historical_replay": false,
+  "gpu_execution_qualified": false,
+  "numerical_qualification": "unassessed",
+  "recipe": {
+    "updates": 5,
+    "trainer_ranks": 1,
+    "policy_replicas": 2,
+    "policy_tp": 1,
+    "policy_dp": 1,
+    "judge": null,
+    "environment": "reverse-text"
+  }
+}

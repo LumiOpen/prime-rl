@@ -1,5 +1,4 @@
-import pickle
-from typing import TYPE_CHECKING, Generator, cast
+from typing import TYPE_CHECKING
 
 import torch
 from torch.nn import Module
@@ -7,12 +6,14 @@ from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 
+from prime_rl.inference.request_consistency import RequestConsistencyWorker
 from prime_rl.inference.vllm.worker.weight_transfer import (
     load_weights_checkpoint_layerwise,
     load_weights_kernel,
     update_mla_absorbed_weights,
 )
 from prime_rl.utils.nccl import disable_nccl_p2p_if_unavailable
+from prime_rl.utils.nccl_transfer import receive_integer, receive_state_dict
 
 # This is to get type hints for the Worker class but not actually extend it at runtime as this is required by vLLM worker extension
 if TYPE_CHECKING:
@@ -23,42 +24,6 @@ else:
     Worker = object
 
 logger = init_logger("vllm.inference.vllm.worker_nccl")
-
-
-def receive_integer(communicator: PyNcclCommunicator) -> int:
-    """Receive an integer from the trainer master rank using NCCL communicator."""
-    integer_tensor = torch.tensor([10], dtype=torch.long).to(communicator.device)
-    communicator.broadcast(integer_tensor, src=0)
-    return cast(int, integer_tensor.item())
-
-
-def receive_state_dict(communicator: PyNcclCommunicator) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Stream tensors in a state dict broadcasted over NCCL."""
-    size_tensor = torch.tensor([10], dtype=torch.long).to(communicator.device)
-    communicator.broadcast(size_tensor, src=0)
-    state_tensor = torch.empty(cast(int, size_tensor.item()), dtype=torch.uint8).to(communicator.device)
-    communicator.broadcast(state_tensor, src=0)
-
-    metadata = pickle.loads(bytes(state_tensor.cpu().numpy()))
-
-    # Receive concatenated tensors per dtype and split them back
-    for dtype, tensor_info_list in metadata.items():
-        # Receive concatenated tensor for this dtype
-        total_elements = sum(numel for _, _, numel in tensor_info_list)
-        concatenated = torch.empty(total_elements, dtype=dtype, device=communicator.device)
-        communicator.broadcast(concatenated, src=0)
-
-        # Split concatenated tensor back into individual tensors
-        offset = 0
-        for key, shape, numel in tensor_info_list:
-            tensor = concatenated[offset : offset + numel].view(shape).clone()
-            offset += numel
-            try:
-                yield key, tensor
-            finally:
-                del tensor
-
-        del concatenated
 
 
 class NCCLWeightBroadcastReceiver:
@@ -78,19 +43,23 @@ class NCCLWeightBroadcastReceiver:
         self.communicator = PyNcclCommunicator(pg, device=device)
 
     @torch.no_grad()
-    def receive_state_dict(self):
+    def receive_state_dict(self, stream_hasher=None):
         """Receives the state dict of a model from the trainer master rank using NCCL communicator."""
         logger.info("Receiving weights from trainer")
         num_state_dict_to_receive = receive_integer(self.communicator)
+        if stream_hasher is not None and num_state_dict_to_receive != stream_hasher.frame_count:
+            raise ValueError("NCCL announced frame count differs from the receiver model")
         logger.info(f"Receiving {num_state_dict_to_receive} layer state dicts")
         for layer_id in range(num_state_dict_to_receive):
             logger.info(f"Receiving state dict {layer_id + 1}/{num_state_dict_to_receive}")
-            for key, value in receive_state_dict(self.communicator):
+            for key, value in receive_state_dict(self.communicator, stream_hasher):
                 yield key, value
 
 
-class NCCLWeightUpdateWorker(Worker):
+class NCCLWeightUpdateWorker(RequestConsistencyWorker, Worker):
     """vLLM worker extension for updating weights in-place using NCCL."""
+
+    weight_transport = "nccl"
 
     def init_broadcaster(
         self,

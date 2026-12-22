@@ -452,3 +452,12 @@ orchestrator base URL per replica; colocated replicas use consecutive ports and
 one assigned GPU each. Judge model/URL bindings must match all judge consumers.
 Full authoring and remaining supported-scope restrictions are in
 [`run3-services`](../../configs/prelude/run3-services/README.md).
+
+Schema-2 also accepts native NCCL with identical explicit native BF16 trainer
+and sampler profiles, an unquantized trainer/orchestrator transfer contract and
+`inference_world_size` equal to the owned policy endpoint count. Derive the
+client transport from `orchestrator.weight_broadcast`; do not add a second knob.
+Bind the same trainer-zero host and port in both components. Each TP1 engine
+sees one GPU at local device zero and owns receiver rank `replica_index + 1`.
+Start with `run3-services/nccl-policy-test` before adding the judge or scaling.
+CPU preparation and stream tests do not qualify an actual GPU runtime.

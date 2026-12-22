@@ -15,6 +15,8 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from typing import Protocol
 
+from prime_rl.utils.nccl_observation import NCCLReloadRequest
+
 
 class ConsistencyPoisoned(RuntimeError):
     """Engine state is ambiguous; an API-only restart is not recovery."""
@@ -91,7 +93,7 @@ class RequestLease:
 
 @dataclass
 class _Operation:
-    request: ReloadRequest
+    request: ReloadRequest | NCCLReloadRequest
     task: asyncio.Task | None = None
     result: dict | None = None
 
@@ -103,6 +105,7 @@ class RequestConsistency:
         drain_timeout_s: float,
         on_close: Callable | None = None,
         on_poison: Callable | None = None,
+        transport: str = "filesystem",
     ):
         if isinstance(drain_timeout_s, bool) or not math.isfinite(drain_timeout_s) or drain_timeout_s <= 0:
             raise ValueError("drain_timeout_s must be finite and positive")
@@ -124,6 +127,12 @@ class RequestConsistency:
         self._close_request: dict | None = None
         self._close_task: asyncio.Task | None = None
         self._close_result: dict | None = None
+        if transport not in {"filesystem", "nccl"}:
+            raise ValueError("Unsupported request-consistency transport")
+        self.transport = transport
+        self._transport_request = None
+        self._transport_task = None
+        self._transport_result = None
 
     def _check_healthy(self):
         if self._failure is not None:
@@ -133,6 +142,52 @@ class RequestConsistency:
         self._check_healthy()
         if self._closed:
             raise ConsistencyClosed("Request-consistent engine admission is permanently closed")
+        if self.transport == "nccl" and not (
+            self._transport_result is not None and self._transport_result["status"] == "initialized"
+        ):
+            raise ReloadConflict("NCCL transport is not initialized for this engine lifetime")
+
+    async def initialize_transport(self, request):
+        async with self._condition:
+            self._check_healthy()
+            if (
+                self.transport != "nccl"
+                or self._transport_request is not None
+                or self._generation != 0
+                or self._active is not None
+                or self._readers
+                or self._closed
+            ):
+                raise ReloadConflict("Transport initialization requires a fresh idle NCCL engine, exactly once")
+            self._transport_request = copy.deepcopy(request)
+            self._active = "@transport_initialization"
+            self._state = "initializing_transport"
+            self._transport_task = asyncio.create_task(self._run_transport_init())
+        result = await asyncio.shield(self._transport_task)
+        if result["status"] != "initialized":
+            raise ConsistencyPoisoned(result["error"])
+        return copy.deepcopy(result)
+
+    async def _run_transport_init(self):
+        try:
+            binding = await self._port.initialize_transport(copy.deepcopy(self._transport_request))
+            async with self._condition:
+                self._check_healthy()
+                self._transport_result = {"status": "initialized", "binding": binding}
+                self._state = "open"
+        except (Exception, asyncio.CancelledError) as error:
+            async with self._condition:
+                self._poison(
+                    f"NCCL initialization failed: {type(error).__name__}: {error}",
+                    operation="transport_initialization",
+                    phase="initializing_transport",
+                    request=self._transport_request,
+                )
+                self._transport_result = {"status": "failed", "error": self._failure}
+        async with self._condition:
+            self._active = None
+            self._condition.notify_all()
+        return self._transport_result
 
     def _poison(self, reason, *, operation, phase, request=None):
         first = self._failure is None
@@ -142,6 +197,10 @@ class RequestConsistency:
         self._condition.notify_all()
         if first and self._on_poison is not None:
             try:
+                if self.transport == "nccl":
+                    from prime_rl.utils.nccl_observation import fail_transfer_group
+
+                    fail_transfer_group(reason)
                 receipt = self._on_poison(
                     generation=self._generation,
                     operation=operation,
@@ -193,9 +252,11 @@ class RequestConsistency:
             self._readers -= 1
             self._condition.notify_all()
 
-    async def reload(self, request: ReloadRequest) -> dict:
-        if not isinstance(request, ReloadRequest):
+    async def reload(self, request: ReloadRequest | NCCLReloadRequest) -> dict:
+        if not isinstance(request, (ReloadRequest, NCCLReloadRequest)):
             raise InvalidReload("Supply a ReloadRequest")
+        if ("nccl" if isinstance(request, NCCLReloadRequest) else "filesystem") != self.transport:
+            raise InvalidReload("Reload transport differs from the engine's launch-fixed transport")
         async with self._condition:
             self._check_healthy()
             operation = self._operations.get(request.reload_id)
@@ -221,7 +282,7 @@ class RequestConsistency:
 
     def status(self, reload_id: str | None = None, close_id: str | None = None) -> dict:
         operation = self._operations.get(reload_id if reload_id is not None else self._active)
-        return {
+        result = {
             "mode": "request_drain",
             "state": self._state,
             "current_generation": self._generation,
@@ -240,6 +301,15 @@ class RequestConsistency:
                 "result": copy.deepcopy(operation.result),
             },
         }
+        if self.transport == "nccl":
+            result.update(
+                transport="nccl",
+                transport_initialization={
+                    "request": copy.deepcopy(self._transport_request),
+                    "result": copy.deepcopy(self._transport_result),
+                },
+            )
+        return result
 
     async def close(self, close_id: str, expected_generation: int) -> dict:
         uuid.UUID(close_id)

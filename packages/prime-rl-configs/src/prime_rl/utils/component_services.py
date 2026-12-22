@@ -97,7 +97,7 @@ def replica_configs(submitted, plan):
         document = copy.deepcopy(submitted["inference"])
         document.setdefault("server", {})["port"] = policy["port"]
         document["output_dir"] = str(Path(document["output_dir"]).parent / name)
-        config = InferenceConfig.model_validate(document)
+        config = InferenceConfig.model_validate(copy.deepcopy(document))
         effective = to_toml_dict(config)
         _authored(document, effective, name)
         _need(

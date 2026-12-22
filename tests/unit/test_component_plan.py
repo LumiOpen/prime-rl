@@ -140,6 +140,81 @@ def test_separated_native_bf16_preserves_recipe_and_completion_options(native_do
     assert not (output / "run").exists() and not report["qualified"]
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [None, "host", "world_size", "quantized", "profile", "port", "timeout", "orch_world_size", "two_updates"],
+)
+def test_prepared_nccl_requires_explicit_matched_transport_and_native_profile(native_documents, fault):
+    transfer = {
+        "type": "nccl",
+        "host": "trainer-zero",
+        "port": 29501,
+        "inference_world_size": 1,
+        "timeout": 1200,
+        "quantize_in_weight_transfer": False,
+    }
+    for name in ("trainer", "orchestrator"):
+        native_documents[name]["weight_broadcast"] = dict(transfer)
+    native_documents["inference"]["weight_broadcast"] = {"type": "nccl"}
+    if fault == "host":
+        native_documents["orchestrator"]["weight_broadcast"]["host"] = "other"
+    elif fault == "world_size":
+        for name in ("trainer", "orchestrator"):
+            native_documents[name]["weight_broadcast"]["inference_world_size"] = 2
+    elif fault == "quantized":
+        native_documents["trainer"]["weight_broadcast"]["quantize_in_weight_transfer"] = True
+    elif fault == "profile":
+        native_documents["trainer"].pop("native_bf16")
+    elif fault == "port":
+        native_documents["orchestrator"]["weight_broadcast"]["port"] = 29502
+    elif fault == "timeout":
+        native_documents["orchestrator"]["weight_broadcast"]["timeout"] = 1201
+    elif fault == "orch_world_size":
+        native_documents["orchestrator"]["weight_broadcast"]["inference_world_size"] = 2
+    elif fault == "two_updates":
+        for name in ("trainer", "orchestrator"):
+            native_documents[name]["max_steps"] = 2
+    if fault:
+        messages = {
+            "host": "same explicit trainer-zero rendezvous host",
+            "world_size": "exact policy receiver count",
+            "quantized": "quantiz",
+            "profile": "matched explicit native BF16 profile",
+            "port": r"Component mismatch for weight_broadcast\.port",
+            "timeout": r"Component mismatch for weight_broadcast\.timeout",
+            "orch_world_size": r"Component mismatch for weight_broadcast\.inference_world_size",
+            "two_updates": "at least three updates",
+        }
+        with pytest.raises(ValueError, match=messages[fault]):
+            resolve_plan(native_documents, Path("/fresh/run"))
+    else:
+        _, effective, plan = resolve_plan(native_documents, Path("/fresh/run"))
+        assert plan["nccl"] == transfer
+        assert effective["trainer"]["model"]["optimization_dtype"] == "float32"
+        assert effective["trainer"]["model"]["reduce_dtype"] == "float32"
+
+
+def test_actual_nccl_example_prepares_two_receivers_without_a_judge(tmp_path):
+    example = Path(__file__).parents[2] / "configs/prelude/run3-services/nccl-policy-test"
+    bindings = json.loads((example / "bindings.example.json").read_text())
+    for key in bindings:
+        if key.endswith("_SHA256"):
+            bindings[key] = "a" * 64
+    paths = tmp_path / "paths.json"
+    paths.write_text(json.dumps(bindings))
+    output = tmp_path / "prepared"
+    report = prepare(
+        **{name: example / (name + ".toml") for name in ("trainer", "orchestrator", "inference", "deployment")},
+        bindings=paths,
+        output=output,
+    )
+    plan = report["plan"]
+    assert plan["nccl"]["inference_world_size"] == 2
+    assert plan["max_steps"] == 5 and "judge" not in plan
+    assert len(plan["policies"]) == 2
+    assert json.loads((example / "PROVENANCE.json").read_text())["simulation"] is None
+
+
 @pytest.mark.parametrize("fault", ["trainer_only", "sampler_only", "different", "one_step", "skinny", "marker"])
 def test_separated_native_bf16_refuses_incomplete_or_conflicting_contract(native_documents, tmp_path, fault):
     if fault in {"trainer_only", "sampler_only"}:

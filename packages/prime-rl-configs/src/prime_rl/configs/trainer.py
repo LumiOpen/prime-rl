@@ -610,14 +610,17 @@ class TrainerConfig(BaseConfig):
             and self.model.vlm is None
             and not self.model.debug.random_init
             and self.max_concurrent_runs == 1
-            and self.weight_broadcast.type == "filesystem"
+            and (
+                self.weight_broadcast.type == "filesystem"
+                or (self.weight_broadcast.type == "nccl" and not self.weight_broadcast.quantize_in_weight_transfer)
+            )
             and self.enable_token_export
             and not self.data.fake
             and not self.data.replay
             and (self.ckpt is None or self.ckpt.resume_step is None)
         ):
             raise ValueError(
-                "native_bf16 requires a fresh single-run HF BF16/FA2 trainer, CP1, eager execution, filesystem broadcast, ordinary data/token exports and no LoRA/quantization/VLM"
+                "native_bf16 requires a fresh single-run HF BF16/FA2 trainer, CP1, eager execution, filesystem or unquantized NCCL broadcast, ordinary data/token exports and no LoRA/quantization/VLM"
             )
         return self
 

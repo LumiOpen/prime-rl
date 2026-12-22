@@ -87,8 +87,29 @@ async def consistent_close(request: Request):
         raise HTTPException(503, str(error)) from error
 
 
+@router.post("/consistent/init_broadcaster")
+async def consistent_init_broadcaster(request: Request):
+    from prime_rl.utils.request_consistency import ConsistencyPoisoned, ReloadConflict
+
+    gate = getattr(request.app.state, "request_consistency", None)
+    if gate is None:
+        raise HTTPException(409, "Server is not configured for request_drain")
+    data = await request.json()
+    if not isinstance(data, dict) or data.pop("engine_id", None) != request.app.state.consistency_engine_id:
+        raise HTTPException(409, "Initialization targets a different engine lifetime")
+    try:
+        return await gate.initialize_transport(data)
+    except ReloadConflict as error:
+        raise HTTPException(409, str(error)) from error
+    except (TypeError, ValueError) as error:
+        raise HTTPException(422, str(error)) from error
+    except ConsistencyPoisoned as error:
+        raise HTTPException(503, str(error)) from error
+
+
 @router.post("/consistent/reload")
 async def consistent_reload(request: Request):
+    from prime_rl.utils.nccl_observation import NCCLReloadRequest
     from prime_rl.utils.request_consistency import (
         ConsistencyClosed,
         ConsistencyPoisoned,
@@ -104,7 +125,8 @@ async def consistent_reload(request: Request):
     if not isinstance(data, dict) or data.pop("engine_id", None) != request.app.state.consistency_engine_id:
         raise HTTPException(409, "Reload targets a different engine lifetime")
     try:
-        result = await gate.reload(ReloadRequest(**data))
+        request_type = NCCLReloadRequest if data.get("transport") == "nccl" else ReloadRequest
+        result = await gate.reload(request_type(**data))
         return {
             **result,
             "mode": "request_drain",
@@ -117,6 +139,8 @@ async def consistent_reload(request: Request):
         raise HTTPException(409, str(error)) from error
     except ConsistencyPoisoned as error:
         raise HTTPException(503, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
 
 
 def engine_client(request: Request) -> EngineClient:
@@ -256,13 +280,17 @@ async def custom_init_app_state(
             raise ValueError("request_drain cannot share an engine with isolated parity capture")
         state.consistency_engine_id = str(uuid.uuid4())
         native = (getattr(args, "additional_config", None) or {}).get("native_bf16")
-        port = VllmReloadPort(engine_client, state.consistency_engine_id, native_bf16=native)
+        transport = (
+            "nccl" if getattr(args, "worker_extension_cls", "").endswith("NativeBF16NCCLWorker") else "filesystem"
+        )
+        port = VllmReloadPort(engine_client, state.consistency_engine_id, native_bf16=native, transport=transport)
         await port.initialize()
         state.request_consistency = RequestConsistency(
             port,
             args.request_drain_timeout_s,
             on_close=port.record_native_bf16_close if native is not None else port.record_close,
             on_poison=port.record_poison,
+            transport=transport,
         )
         logger.info("Request-consistent inference engine initialized: %s", state.consistency_engine_id)
 
@@ -379,7 +407,11 @@ def resolve_server_args(config: InferenceConfig, vllm_extra: dict[str, Any] | No
     if config.shared_fa2_diagnostic is not None:
         args.worker_extension_cls = "prime_rl.inference.vllm.worker.shared_fa2_parity.SharedFA2ParityWorker"
     if config.native_bf16 is not None:
-        args.worker_extension_cls = "prime_rl.inference.vllm.worker.native_bf16.NativeBF16Worker"
+        args.worker_extension_cls = (
+            "prime_rl.inference.vllm.worker.native_bf16_nccl.NativeBF16NCCLWorker"
+            if config.weight_broadcast.type == "nccl"
+            else "prime_rl.inference.vllm.worker.native_bf16.NativeBF16Worker"
+        )
     return args
 
 

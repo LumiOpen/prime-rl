@@ -128,7 +128,11 @@ class StaticInferencePool:
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
         pool_size: int | None = None,
+        weight_broadcast=None,
     ):
+        from prime_rl.utils.nccl_observation import TransportContract
+
+        self._transport = TransportContract.from_config(weight_broadcast)
         renderer_model_name = model_name if train_client_type == "renderer" else None
         self._train_clients = setup_clients(
             client_config,
@@ -152,7 +156,14 @@ class StaticInferencePool:
                 or train_client_type != "renderer"
             ):
                 raise ValueError("request_drain requires static token-generation clients with matching admin endpoints")
-            self._consistency = [RequestConsistencyClient(client) for client in self._admin_clients]
+            if self._transport.type == "nccl" and self._transport.inference_world_size != len(self._admin_clients):
+                raise ValueError("NCCL world size must equal the static TP1 policy client roster")
+            self._consistency = [
+                RequestConsistencyClient(client, transport=self._transport, replica_index=index)
+                if self._transport.type == "nccl"
+                else RequestConsistencyClient(client)
+                for index, client in enumerate(self._admin_clients)
+            ]
         self._skip_model_check = client_config.skip_model_check
         self._wait_for_ready_timeout = client_config.wait_for_ready_timeout
         self._eval_cycle = cycle(self._eval_clients)
@@ -195,10 +206,21 @@ class StaticInferencePool:
     async def update_weights(self, weight_dir: Path | None, lora_name: str | None = None, step: int = 0) -> None:
         if self._consistency is not None:
             if weight_dir is None or lora_name is not None:
-                raise ValueError("request_drain requires a complete filesystem checkpoint without LoRA")
+                raise ValueError("request_drain requires a complete transfer directory without LoRA")
             from prime_rl.utils.rl_observation import checkpoint_manifest
 
-            source = await asyncio.to_thread(checkpoint_manifest, weight_dir)
+            if self._transport.type == "nccl":
+                from prime_rl.utils.nccl_observation import wait_transfer_for_step
+                from prime_rl.utils.rl_observation import ID_ENV
+
+                source = await asyncio.to_thread(
+                    wait_transfer_for_step,
+                    weight_dir,
+                    observation_id=os.environ[ID_ENV],
+                    timeout=self._transport.timeout,
+                )
+            else:
+                source = await asyncio.to_thread(checkpoint_manifest, weight_dir)
             await self._settle_consistency("reload", weight_dir, step, source=source)
             return
         await update_weights(self._admin_clients, weight_dir, lora_name=lora_name, step=step)
@@ -219,6 +241,11 @@ class StaticInferencePool:
         )
         errors = [result for result in results if isinstance(result, BaseException)]
         if errors:
+            if self._transport.type == "nccl":
+                raise BaseExceptionGroup(
+                    f"NCCL transfer group failed to {method}; terminate sender and every receiver; communicator reuse is forbidden",
+                    errors,
+                )
             if len(self._consistency) == 1:
                 raise errors[0]
             failures = [
@@ -230,6 +257,11 @@ class StaticInferencePool:
                 f"Policy replicas failed to {method}; every operation settled: " + "; ".join(failures), errors
             )
         return results
+
+    async def initialize_nccl_broadcast(self):
+        if self._consistency is None or self._transport.type != "nccl":
+            raise ValueError("Owned NCCL initialization requires the authored request-drain transport")
+        return await self._settle_consistency("initialize_transport")
 
     async def close_policy_requests(self, timeout_s: float) -> dict:
         if self._consistency is None:
@@ -245,6 +277,7 @@ async def setup_inference_pool(
     eval_client_type: str = "openai_chat_completions",
     renderer_config: RendererConfig | None = None,
     pool_size: int | None = None,
+    weight_broadcast=None,
 ) -> InferencePool:
     """Create an inference pool from config (static or elastic)."""
     if client_config.is_elastic:
@@ -268,6 +301,7 @@ async def setup_inference_pool(
         eval_client_type=eval_client_type,
         renderer_config=renderer_config,
         pool_size=pool_size,
+        **({"weight_broadcast": weight_broadcast} if weight_broadcast is not None else {}),
     )
 
 

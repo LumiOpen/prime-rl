@@ -218,8 +218,8 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         "Inference must run locally without Slurm submission or dry-run",
     )
     _need(
-        all(c.weight_broadcast.type == "filesystem" for c in (train, orch, infer)),
-        "Component execution requires filesystem weight transport",
+        len({c.weight_broadcast.type for c in (train, orch, infer)}) == 1,
+        "Component execution requires the same authored weight transport",
     )
     _need(
         infer.weight_update_consistency == orch.model.client.weight_update_consistency == "request_drain",
@@ -247,6 +247,26 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     )
     client = orch.model.client
     replicas = deploy.num_infer_replicas
+    if train.weight_broadcast.type == "nccl":
+        _need(
+            train.max_steps is not None and train.max_steps >= 3,
+            "Prepared NCCL needs at least three updates for a reachable trained transfer; completion still requires observed post-update requests",
+        )
+        _need(
+            train.native_bf16 is not None and train.native_bf16 == infer.native_bf16,
+            "Prepared NCCL requires the matched explicit native BF16 profile",
+        )
+        _need(
+            not train.weight_broadcast.quantize_in_weight_transfer
+            and train.weight_broadcast.inference_world_size == replicas,
+            "Prepared NCCL requires unquantized transfer and the exact policy receiver count",
+        )
+        _need(
+            train.weight_broadcast.host == orch.weight_broadcast.host
+            and not _loopback(train.weight_broadcast.host)
+            and train.weight_broadcast.host not in {"0.0.0.0", "::"},
+            "Prepared NCCL requires the same explicit trainer-zero rendezvous host",
+        )
     _need(
         client.request_drain_replicas == replicas,
         "Author matching client.request_drain_replicas and deployment.num_infer_replicas",
@@ -423,6 +443,8 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         ]
         + [{"task": deploy.num_train_nodes, "role": "policy_orchestrator", "trainer_ranks": []}],
     }
+    if train.weight_broadcast.type == "nccl":
+        plan["nccl"] = train.weight_broadcast.model_dump()
     if "observation_timeout_seconds" in deployment:
         plan["observation_timeout_seconds"] = deploy.observation_timeout_seconds
     if replicas > 1:

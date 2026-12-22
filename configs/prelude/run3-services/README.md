@@ -8,6 +8,7 @@ nodes, download data or qualify a new model/runtime/layout.
 | Example | Purpose | Layout and science |
 | --- | --- | --- |
 | `bounded-test/` | Service/runtime test, not a learning result | 3 hosts with 2 assigned GPUs each: 2 trainer ranks, 2 policies on one host, one TP1/DP1 judge. Two updates, context 2048, batch 16/group 4; English math and thinking judge arms only. |
+| `nccl-policy-test/` | NCCL transport qualification input | 3 hosts with one assigned GPU each: one trainer rank and two TP1/DP1 policies. Five updates, context 2048, batch 16/group 4, reverse-text environment; no judge. |
 | `full-fresh-filesystem/` | Proposed full reward-mix experiment, not a historical replay | 6 hosts with 8 assigned GPUs each: 8 trainer ranks, 32 policies on 4 hosts, one TP1/DP8 judge. Run 3d's 150 updates, context 32768, batch 1024/group 8 and nine reward arms. |
 
 The full example explicitly replaces historical NCCL with filesystem
@@ -19,10 +20,20 @@ The separate judge settings are an authored proposal derived from the retained
 launcher, not recovered exact Run 3d judge configuration. `PROVENANCE.json`
 records these changes. **Confirm this experiment choice before site execution.**
 
-NCCL and resume remain explicitly unsupported by schema-2. Passing CPU
-preparation does not establish 32K fit, numerical parity or support for all
-multi-turn/truncation observation cases. The full example must pass those
-native checks before it can be called ready for the intended run.
+Schema-2 NCCL requires matching explicit native BF16 profiles, one visible GPU
+per policy engine, and the authored trainer/orchestrator rendezvous and exact
+policy count. `nccl-policy-test` is a new transport experiment, not Run 3d's
+reward recipe or recovered optimizer state. Resume remains unsupported here.
+Passing CPU preparation does not establish GPU transfer support, 32K fit or
+numerical parity. Qualify the policy-only NCCL case before adding the judge or
+extending the replica count.
+
+The five-update NCCL horizon leaves the ordinary dispatch gate closed after
+batch two until policy v1 arrives; the final-batch exception does not apply yet.
+This makes post-v1 sampling reachable while retaining the existing broadcast
+skip and lag rules. In-flight requests and batch composition still determine
+actual evidence: completion requires real startup and trained-transfer requests.
+Two updates have no trained NCCL broadcast and are rejected for this route.
 
 Copy the selected example, fill `bindings.example.json` as `paths.json` and
 prepare within the selected native runtime. Every placeholder is a complete
@@ -44,6 +55,18 @@ uv run --no-project --offline --python "$RUNTIME_PYTHON" \
   python -m prime_rl.utils.run_prepared /absolute/shared/NEW_PREP \
   --timeout-seconds 3600
 ```
+
+For `nccl-policy-test`, omit `--judge judge.toml` from preparation. Bind
+`TRAINER_ZERO_HOST` to the observed trainer-zero host. Its weight-transfer port
+must differ from `PRIME_RL_TRAINER_RDZV_PORT`; both trainer and orchestrator use
+the same explicit weight-transfer host, port, timeout and policy world size.
+The receiver rank is its endpoint index plus one, independent of physical GPU
+number. Each engine must see exactly one GPU at local device zero.
+Owned NCCL reload waits up to the authored transport timeout for the sender's
+`STABLE` descriptor publication. Drain, ready/go, transfer and completion waits
+are separate stages; their combined duration can exceed the reload POST timeout.
+The client then reconciles status with a bounded read-only poll and never repeats
+the mutation. Set the overall execution budget to cover those stages and teardown.
 
 The example lifetime is an execution budget to replace with an explicit site
 budget. Set `PRIME_RL_TRAINER_RDZV_PORT` identically on every worker. Reserve one
@@ -68,6 +91,20 @@ controls. Its readiness requires an owned listening process and the expected
 model ID. Its model inventory is checked again before completion. A completed
 run remains unqualified until numerical, checkpoint/export and evaluation checks
 for the intended runtime and recipe pass.
+
+NCCL preserves the native tensor stream and startup/final broadcast schedule.
+Each transfer writes metadata under `broadcasts/step_N/nccl/UUID`; these files
+contain no stored weights. Every receiver validates the parent BF16 schema,
+drains requests and publishes readiness before the sender publishes go/abort.
+The actual wire buffers are copied to CPU and SHA256-hashed on sender and
+receivers; this is full-byte critical-path overhead, with elapsed time retained.
+Receivers accept a generation only after synchronization and a matching durable
+sender receipt. Any collective failure fails the whole transfer group and the
+prepared supervisors terminate every participant; never reuse its communicator.
+The completed report adds `transfer_receipts` inventories. NCCL identities never
+occupy filesystem checkpoint-content fields. Startup v0 is physical generation
+one and cannot count as trained-policy evidence; that requires a joined transfer
+after an observed optimizer step.
 
 Multi-policy request-drain is an explicit client opt-in:
 `model.client.request_drain_replicas` must equal the deployment's replica count.

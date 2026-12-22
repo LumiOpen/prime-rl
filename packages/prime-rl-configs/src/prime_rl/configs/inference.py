@@ -455,7 +455,7 @@ class InferenceConfig(BaseConfig):
             and not self.enable_lora
             and self.quantization is None
             and self.parallel.tp == self.parallel.dp == 1
-            and self.weight_broadcast.type == "filesystem"
+            and self.weight_broadcast.type in {"filesystem", "nccl"}
             and self.weight_update_consistency == "request_drain"
             and self.kv_cache_offload is None
             and not self.use_pd_kv_transfer
@@ -466,7 +466,7 @@ class InferenceConfig(BaseConfig):
             and self.env_vars.get("VLLM_ROCM_USE_SKINNY_GEMM", "0") == "0"
         ):
             raise ValueError(
-                "native_bf16 requires explicit request_drain/filesystem, eager preserved-HF BF16/FP32-head, TP/DP1, no prefix cache/chunking/LoRA/offload or parity diagnostic"
+                "native_bf16 requires explicit request_drain with filesystem or NCCL, eager preserved-HF BF16/FP32-head, TP/DP1, no prefix cache/chunking/LoRA/offload or parity diagnostic"
             )
         return self
 
@@ -674,7 +674,7 @@ class InferenceConfig(BaseConfig):
         if self.weight_update_consistency != "request_drain":
             return self
         if (
-            self.weight_broadcast.type != "filesystem"
+            (self.weight_broadcast.type != "filesystem" and self.native_bf16 is None)
             or self.parallel.dp != 1
             or self.api_server_count != 1
             or self.data_parallel_size_local not in (None, 1)
@@ -688,7 +688,7 @@ class InferenceConfig(BaseConfig):
             or self.kv_cache_offload
         ):
             raise ValueError(
-                "request_drain requires one API/replica, DP1, filesystem full weights, unquantized dense text, without LoRA or KV transfer"
+                "request_drain requires one API/replica, DP1, filesystem full weights or native BF16 NCCL, unquantized dense text, without LoRA or KV transfer"
             )
         validate_request_drain_args(self.to_vllm(), self.vllm_extra)
         return self

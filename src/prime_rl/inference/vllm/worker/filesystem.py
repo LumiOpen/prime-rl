@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 from torch.nn import Module
 from vllm.model_executor.model_loader import DefaultModelLoader, get_model_loader
 
+from prime_rl.inference.request_consistency import RequestConsistencyWorker
 from prime_rl.inference.vllm.worker.weight_transfer import load_weights_checkpoint_layerwise
 from prime_rl.utils.parity_capture import (
     worker_hidden_context,
@@ -11,8 +12,7 @@ from prime_rl.utils.parity_capture import (
     worker_load_start,
     worker_state,
 )
-from prime_rl.utils.rl_observation import audit, observe_reload
-from prime_rl.utils.rl_observation import worker_state as observed_worker_state
+from prime_rl.utils.rl_observation import observe_reload
 
 # This is to get type hints for the Worker class but not actually extend it at runtime as this is required by vLLM worker extension
 if TYPE_CHECKING:
@@ -23,7 +23,7 @@ else:
     Worker = object
 
 
-class FileSystemWeightUpdateWorker(Worker):
+class FileSystemWeightUpdateWorker(RequestConsistencyWorker, Worker):
     """vLLM worker extension for updating weights in-place using shared filesystem."""
 
     def init_broadcaster(self) -> None:
@@ -33,28 +33,6 @@ class FileSystemWeightUpdateWorker(Worker):
     def liveness_probe(self) -> None:
         """No-op RPC used by the API server liveness endpoint."""
         return None
-
-    def request_consistency_state(self) -> dict:
-        from prime_rl.inference.request_consistency import worker_consistency_state
-
-        return worker_consistency_state(self)
-
-    def request_consistency_synchronize(self) -> None:
-        import torch
-
-        torch.cuda.synchronize(self.device)
-
-    def request_consistency_bind(self, owner: str) -> dict:
-        from prime_rl.inference.request_consistency import bind_worker
-
-        return bind_worker(self, owner)
-
-    def request_consistent_update_weights(self, payload: dict, owner: str) -> dict:
-        from prime_rl.inference.request_consistency import reload_worker
-        from prime_rl.utils.exact_weight_readback import weight_lock
-
-        with weight_lock(self):
-            return reload_worker(self, payload, owner)
 
     def request_consistency_exact_readback(
         self, expected: dict, scope: str, output_dir: str, artifact_kind: str
@@ -113,9 +91,6 @@ class FileSystemWeightUpdateWorker(Worker):
                 self._prime_fp32_runtime = fp32_sampler_runtime(self)
                 get_logger().info(f"FP32 sampler after weight load: {self._prime_fp32_runtime}")
         return worker_load_complete(self, weight_path, capture)
-
-    def rl_observation_state(self) -> dict | None:
-        return audit(lambda: observed_worker_state(self))
 
     def parity_weight_state(self) -> dict:
         return worker_state(self)

@@ -8,6 +8,7 @@ import torch
 
 from prime_rl.configs.shared import NativeBF16Config
 from prime_rl.utils.attention_observer import require, runtime_pin, source_pin
+from prime_rl.utils.nccl_observation import weight_source
 from prime_rl.utils.parity_blas import ProcessBlasPreference
 from prime_rl.utils.parity_blas import validate_state as validate_blas
 from prime_rl.utils.rl_observation import checkpoint_manifest, digest, emit, require_request_consistency_observation
@@ -36,8 +37,7 @@ def validate_sampler_bindings(states, observed, *, recipe, owner, generation):
         and load["generation"] == worker["generation"] == generation
         and load["complete"] is True
         and load["weight_receipt"] == worker["receipt"]
-        and load["checkpoint_sha256"] == worker["checkpoint"]["content_sha256"]
-        and load["weight_dir"] == worker["checkpoint"]["directory"],
+        and weight_source(load) == weight_source(worker, observed=True),
         "Native BF16 controls do not bind the ordinary worker load",
     )
 

@@ -5,6 +5,7 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
+from prime_rl.utils.nccl_observation import NCCLReloadRequest, weight_source
 from prime_rl.utils.request_consistency import ReloadRequest
 from prime_rl.utils.rl_observation import (
     audit,
@@ -94,6 +95,8 @@ def bind_worker(worker, owner):
 
 
 def reload_worker(worker, payload, owner):
+    if getattr(worker, "weight_transport", "filesystem") == "nccl":
+        return reload_nccl_worker(worker, NCCLReloadRequest(**payload), owner)
     request = ReloadRequest(**payload)
     before = worker_consistency_state(worker)
     if before["owner"] != owner or owner is None:
@@ -122,6 +125,130 @@ def reload_worker(worker, payload, owner):
     return dict(state)
 
 
+def reload_nccl_worker(worker, request, owner):
+    import socket
+
+    from prime_rl.utils.exact_weight_readback import physical_reload
+    from prime_rl.utils.nccl_observation import (
+        load_transfer,
+        receiver_completed,
+        receiver_ready,
+        receiver_reject,
+        receiver_wait_go,
+    )
+    from prime_rl.utils.nccl_transfer import NCCLStreamDigest
+    from prime_rl.utils.rl_observation import parameter_sample, worker_state
+
+    before = worker_consistency_state(worker)
+    binding = worker._nccl_binding
+    from prime_rl.utils.rl_observation import ID_ENV
+
+    transfer = load_transfer(request.transfer_dir, request, observation_id=os.environ[ID_ENV])
+    descriptor = transfer["descriptor"]
+    try:
+        if (
+            before["owner"] != owner
+            or owner is None
+            or binding["engine_id"] != owner
+            or binding["complete"] is not True
+            or before["generation"] != request.expected_generation
+            or descriptor["receiver_count"] != binding["inference_world_size"]
+            or descriptor["frame_count"] != worker.model_runner.model_config.hf_config.num_hidden_layers + 1
+            or descriptor["schema_sha256"] != digest(worker._nccl_schema)
+        ):
+            raise ValueError("NCCL transfer differs from the owned receiver, generation or parent schema")
+        hasher = NCCLStreamDigest(request.transfer_id, descriptor["frame_count"], worker._nccl_schema)
+        previous = worker_state(worker)
+        model = getattr(worker.model_runner.model, "runnable", worker.model_runner.model)
+        sample_before = parameter_sample(model)
+        ready = receiver_ready(transfer, request, engine_id=owner, rank=binding["nccl_rank"])
+    except BaseException as error:
+        receiver_reject(transfer, binding["nccl_rank"], error)
+        raise
+    receiver_wait_go(transfer, ready, binding["timeout"])
+    nonce = request.reload_id
+    emit(
+        "worker_load_started",
+        rank=worker.rank,
+        nonce=nonce,
+        previous=previous,
+        transfer=transfer,
+        parameter_sample=sample_before,
+    )
+    worker._request_consistency_state = {**before, "complete": False}
+    worker._prime_rl_observation = {**previous, "incomplete_load": True}
+    try:
+        with physical_reload(worker):
+            stream = worker._receive_transfer(hasher)
+            worker.request_consistency_synchronize()
+            source = receiver_completed(transfer, stream, ready, binding["timeout"])
+            sample_after = parameter_sample(model)
+            observed = {
+                "rank": worker.rank,
+                "tensor_parallel_size": before["tensor_parallel_size"],
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "generation": request.expected_generation + 1,
+                "weight_source": source,
+                "parameter_sample": sample_after,
+                "origin": "native_nccl_load_completed",
+            }
+            observed["receipt"] = emit(
+                "worker_load_completed",
+                _durable=True,
+                **observed,
+                nonce=nonce,
+                nccl_rank=binding["nccl_rank"],
+                engine_id=owner,
+                stream=stream,
+                sampled_change="observed" if sample_before != sample_after else "inconclusive",
+            )
+            worker._prime_rl_observation = observed
+    except BaseException as error:
+        emit(
+            "worker_load_failed",
+            _durable=True,
+            rank=worker.rank,
+            nonce=nonce,
+            error=type(error).__name__,
+            transfer_id=request.transfer_id,
+            failure_scope="entire_nccl_transfer_group",
+        )
+        raise
+    state = {key: value for key, value in before.items() if key not in {"checkpoint_sha256", "weight_dir"}}
+    state.update(
+        generation=request.expected_generation + 1, weight_source=source, reload_id=request.reload_id, complete=True
+    )
+    worker._request_consistency_state = state
+    return dict(state)
+
+
+class RequestConsistencyWorker:
+    weight_transport = "filesystem"
+
+    def request_consistency_state(self):
+        return worker_consistency_state(self)
+
+    def request_consistency_synchronize(self):
+        import torch
+
+        torch.cuda.synchronize(self.device)
+
+    def request_consistency_bind(self, owner):
+        return bind_worker(self, owner)
+
+    def request_consistent_update_weights(self, payload, owner):
+        from prime_rl.utils.exact_weight_readback import weight_lock
+
+        with weight_lock(self):
+            return reload_worker(self, payload, owner)
+
+    def rl_observation_state(self):
+        from prime_rl.utils.rl_observation import worker_state
+
+        return audit(lambda: worker_state(self))
+
+
 def validate_worker_states(states, *, generation, request=None, owner=None):
     if not isinstance(states, list) or not states:
         raise ValueError("Missing physical worker completion states")
@@ -130,11 +257,21 @@ def validate_worker_states(states, *, generation, request=None, owner=None):
         raise ValueError("Physical completion states do not cover all tensor-parallel ranks")
     if any(row["complete"] is not True or row["generation"] != generation for row in states):
         raise ValueError("Workers disagree on the completed physical generation")
-    if len({row["checkpoint_sha256"] for row in states}) != 1:
+    if len({digest(weight_source(row)) for row in states}) != 1:
         raise ValueError("Workers disagree on the loaded checkpoint")
     if owner is not None and any(row["owner"] != owner for row in states):
         raise ValueError("Workers belong to a different API lifetime")
     if request is not None:
+        if isinstance(request, NCCLReloadRequest):
+            if any(
+                weight_source(row).get("transfer_id") != request.transfer_id
+                or weight_source(row).get("transfer_dir") != request.transfer_dir
+                or weight_source(row).get("descriptor_sha256") != request.descriptor_sha256
+                or row["reload_id"] != request.reload_id
+                for row in states
+            ):
+                raise ValueError("Physical completion states do not bind this NCCL transfer")
+            return generation
         if any(
             row["checkpoint_sha256"] != request.checkpoint_sha256
             or row["weight_dir"] != str(Path(request.weight_dir).resolve())
@@ -146,10 +283,13 @@ def validate_worker_states(states, *, generation, request=None, owner=None):
 
 
 class VllmReloadPort:
-    def __init__(self, engine, owner, native_bf16=None):
+    def __init__(self, engine, owner, native_bf16=None, transport="filesystem"):
         self.engine = engine
         self.owner = owner
         self.native_bf16 = native_bf16
+        self.transport = transport
+        if transport not in {"filesystem", "nccl"} or (transport == "nccl" and native_bf16 is None):
+            raise ValueError("Request-drained NCCL requires the explicit native BF16 worker")
         self.exact_readback_dir = os.environ.get("PRIME_RL_EXACT_WEIGHT_READBACK_DIR")
         if native_bf16 is not None and self.exact_readback_dir:
             raise ValueError("native_bf16 does not support FP32 exact-weight readback")
@@ -192,6 +332,24 @@ class VllmReloadPort:
             )
         )
 
+    async def initialize_transport(self, request):
+        self._require_empty_frontend()
+        if self.transport != "nccl":
+            raise ValueError("This worker does not own an NCCL transport")
+        bindings = await self.engine.collective_rpc("request_consistent_init_broadcaster", args=(request, self.owner))
+        expected = {
+            "engine_id": self.owner,
+            "nccl_rank": request["rank_offset"] + 1,
+            "rendezvous_host": request["host"],
+            "rendezvous_port": request["port"],
+            "inference_world_size": request["inference_world_size"],
+        }
+        if len(bindings) != 1 or any(bindings[0].get(key) != value for key, value in expected.items()):
+            raise ValueError("NCCL initialization did not bind the sole owned TP1 worker")
+        self._require_empty_frontend()
+        emit("request_consistency_transport_initialized", _durable=True, binding=bindings[0])
+        return bindings[0]
+
     async def _exact_readback(self, states, scope, artifact_kind):
         if len(states) != 1:
             raise ValueError("Exact weight readback requires TP1")
@@ -229,8 +387,7 @@ class VllmReloadPort:
             bound = by_rank[worker["rank"]]
             if (
                 worker["generation"] != bound["generation"]
-                or worker["checkpoint"]["content_sha256"] != bound["checkpoint_sha256"]
-                or worker["checkpoint"]["directory"] != bound["weight_dir"]
+                or weight_source(worker, observed=True) != weight_source(bound)
                 or not worker.get("receipt")
             ):
                 raise ValueError("Observed worker does not bind the completed physical state")
@@ -390,6 +547,7 @@ class RequestConsistencyRoutes:
         ("GET", "/consistent/status"),
         ("POST", "/inference/v1/generate"),
         ("POST", "/consistent/reload"),
+        ("POST", "/consistent/init_broadcaster"),
         ("POST", "/consistent/close"),
     }
 

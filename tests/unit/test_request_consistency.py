@@ -1,10 +1,12 @@
 """Independent queued token/KV simulator for the opt-in request barrier."""
 
 import asyncio
+import uuid
 from dataclasses import replace
 
 import pytest
 
+from prime_rl.utils.nccl_observation import NCCLReloadRequest
 from prime_rl.utils.request_consistency import (
     ConsistencyPoisoned,
     InvalidReload,
@@ -16,6 +18,57 @@ from prime_rl.utils.request_consistency import (
 
 def operation(identity="reload-1", generation=0):
     return ReloadRequest(identity, "/complete/checkpoint", "a" * 64, generation + 1, generation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_nccl_transport_initialization_is_once_only_owned_and_reconcilable(failure):
+    class Port:
+        async def initialize_transport(self, request):
+            await proceed.wait()
+            if failure:
+                raise RuntimeError("collective initialization failed")
+            return {"rank": request["rank"]}
+
+    proceed = asyncio.Event()
+    gate = RequestConsistency(Port(), 1, transport="nccl")
+    with pytest.raises(ReloadConflict, match="not initialized"):
+        async with gate.request("too-early"):
+            pytest.fail("must not admit a request before transport initialization")
+    request = {"rank": 1, "owner": str(uuid.uuid4())}
+    pending = asyncio.create_task(gate.initialize_transport(request))
+    await turns()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert gate.status()["state"] == "initializing_transport"
+    with pytest.raises(ReloadConflict, match="exactly once"):
+        await gate.initialize_transport(request)
+    proceed.set()
+    await turns()
+    state = gate.status()
+    assert state["transport_initialization"]["request"] == request
+    if failure:
+        assert state["state"] == "poisoned"
+        with pytest.raises(ConsistencyPoisoned):
+            async with gate.request("failed"):
+                pytest.fail("must not admit requests after group initialization failed")
+    else:
+        assert state["state"] == "open" and state["current_generation"] == 0
+        assert state["transport_initialization"]["result"]["binding"] == {"rank": 1}
+        with pytest.raises(ReloadConflict, match="exactly once"):
+            await gate.initialize_transport(request)
+        async with gate.request("ready"):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_engine_transport_never_accepts_a_reload_of_the_other_type():
+    request = NCCLReloadRequest("reload", "/transfer", str(uuid.uuid4()), "a" * 64, 0, 0)
+    with pytest.raises(InvalidReload, match="launch-fixed transport"):
+        await RequestConsistency(object(), 1).reload(request)
+    with pytest.raises(InvalidReload, match="launch-fixed transport"):
+        await RequestConsistency(object(), 1, transport="nccl").reload(operation())
 
 
 async def turns(count=5):

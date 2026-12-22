@@ -120,6 +120,26 @@ trainer, sampler and request receipts. At least two updates and a real request
 after a physical reload are required. Source integration and CPU shims do not
 qualify the actual placement or distributed arithmetic.
 
+For schema-2 native NCCL, use the prepared pool's owned
+`/consistent/init_broadcaster` operation exactly once before sampling. Direct
+`/init_broadcaster` and `/update_weights` remain blocked. Retain every transfer
+descriptor, ready/go record and sender completion under its unique NCCL transfer
+directory; these metadata files are not filesystem weight checkpoints. The
+pool waits for the trainer's `STABLE` publication before resolving a startup
+descriptor, bounded by the authored transport timeout. Budget drain, transfer,
+receipt reconciliation and whole-group teardown separately from the HTTP POST.
+The receiver and sender hash the actual full wire buffers, including host copies,
+and synchronize before accepting completion. Any failure poisons the entire
+transfer group and signals all prepared supervisors to stop every participant.
+Do not retry a collective or reuse the communicator. Preserve the failed attempt.
+Startup v0 uses physical generation one; completion needs real requests from
+that startup transfer and a later joined optimizer-update transfer. Final unused
+broadcasts remain skipped. Completed reports add `transfer_receipts`; existing
+filesystem receipts cannot qualify NCCL. The small policy-only example has one
+trainer rank, two isolated policy engines, five updates and no judge. Its horizon
+leaves the normal lag gate closed after batch two until v1 arrives. A two-update
+NCCL run skips every trained broadcast and cannot satisfy the completion check.
+
 `run-completion.json` records the submitted and effective configs, parent and native
 source inventories, each rank's observed optimizer steps, final saved artifacts,
 closed training observations and the original process-supervision report. Completion

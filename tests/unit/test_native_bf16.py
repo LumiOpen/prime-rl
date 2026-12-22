@@ -260,7 +260,7 @@ def completion(recipe):
     return completion_rows(recipe)
 
 
-def completion_rows(recipe):
+def completion_rows(recipe, *, transfer_sources=None, observation_id="run"):
     """Declared CPU control receipts shared by journal and component simulations."""
     profile = {"hip": "test", "gcn_arch": "gfx90a", "sources": {"flash_attn/flash_attn_interface.py": "b" * 64}}
     recipe.update(trainer_runtime_sha256=digest(profile), sampler_runtime_sha256=digest(profile))
@@ -275,7 +275,7 @@ def completion_rows(recipe):
             "pid": pid,
             "sequence": len(rows),
             "receipt": str(len(rows)),
-            "observation_id": "run",
+            "observation_id": observation_id,
         }
         rows.append(result)
         return result
@@ -326,7 +326,7 @@ def completion_rows(recipe):
             "rank": 0,
             "pid": 11,
             "parent": {"directory": "/parent"},
-            "observation_id": "run",
+            "observation_id": observation_id,
         },
     )
     for event, step, micro in [
@@ -354,7 +354,14 @@ def completion_rows(recipe):
         )
         if event == "optimizer_complete":
             row("prepared_trainer_optimizer_step", {"rank": 0, "step": step}, 11)
-    for generation in (0, 1):
+    generations = (0, 1) if transfer_sources is None else (0, 1, 2)
+    for generation in generations:
+        source = None if transfer_sources is None else transfer_sources.get(generation)
+        load_source = (
+            {"checkpoint_sha256": "checkpoint" + str(generation), "weight_dir": "/weights" + str(generation)}
+            if source is None
+            else {"weight_source": source}
+        )
         state = {
             "process": process(
                 "sampler",
@@ -365,8 +372,7 @@ def completion_rows(recipe):
                     "pid": 22,
                     "complete": True,
                     "weight_receipt": "weights" + str(generation),
-                    "checkpoint_sha256": "checkpoint" + str(generation),
-                    "weight_dir": "/weights" + str(generation),
+                    **load_source,
                 },
             ),
             "attention": {
@@ -384,7 +390,16 @@ def completion_rows(recipe):
             "pid": 22,
             "generation": generation,
             "receipt": "weights" + str(generation),
-            "checkpoint": {"content_sha256": "checkpoint" + str(generation), "directory": "/weights" + str(generation)},
+            **(
+                {
+                    "checkpoint": {
+                        "content_sha256": "checkpoint" + str(generation),
+                        "directory": "/weights" + str(generation),
+                    }
+                }
+                if source is None
+                else {"weight_source": source}
+            ),
         }
         physical = {
             key: value for key, value in state["process"]["load"].items() if key not in ("pid", "weight_receipt")
@@ -398,9 +413,31 @@ def completion_rows(recipe):
                 "observed_workers": [worker],
                 "workers": [physical],
                 "generation": generation,
+                **(
+                    {
+                        "request": {
+                            "transport": "nccl",
+                            "transfer_dir": source["transfer_dir"],
+                            "transfer_id": source["transfer_id"],
+                            "descriptor_sha256": source["descriptor_sha256"],
+                            "reload_id": "reload-" + str(generation),
+                            "expected_generation": generation - 1,
+                            "step": generation - 1,
+                        }
+                    }
+                    if source is not None
+                    else {}
+                ),
             },
             33,
         )
+        if transfer_sources is not None and generation == 0:
+            row(
+                "native_bf16_sampler_generation_closed",
+                {"state": state, "calls": {"0": {"dense": 0, "varlen": 0, "tokens": 0}}},
+                22,
+            )
+            continue
         started = row(
             "request_started",
             {"workers": [worker], "consistency_generation": generation, "request_id": str(generation)},
@@ -414,16 +451,56 @@ def completion_rows(recipe):
         row("request_completed", {"start_receipt": started["receipt"], "workers": [worker], "samples": ["sample"]}, 33)
         row("native_bf16_request_completed", {**native["payload"], "native_start_receipt": native["receipt"]}, 33)
         closed = row(
-            "native_bf16_sampler_" + ("generation_closed" if generation == 0 else "closed"),
+            "native_bf16_sampler_" + ("generation_closed" if generation != generations[-1] else "closed"),
             {"state": state, "calls": {"0": {"dense": 1, "varlen": 3, "tokens": 5}}},
             22,
         )
     row(
         "request_consistency_closed",
-        {"engine_id": "engine", "generation": 1, "native_bf16": [{"receipt": closed["receipt"], "state": state}]},
+        {
+            "engine_id": "engine",
+            "generation": generations[-1],
+            "native_bf16": [{"receipt": closed["receipt"], "state": state}],
+        },
         33,
     )
     return rows, configured
+
+
+def test_native_nccl_completion_uses_journal_launch_without_ambient_environment(recipe, tmp_path, monkeypatch):
+    from prime_rl.utils import nccl_observation as nccl
+    from prime_rl.utils.rl_observation import ID_ENV
+
+    identity = str(uuid.uuid4())
+    monkeypatch.setenv(ID_ENV, identity)
+    sources = {}
+    for step in (0, 1):
+        transfer = nccl.create_transfer(
+            tmp_path / "run" / "broadcasts" / f"step_{step}",
+            step=step,
+            optimizer_steps_completed=step,
+            receiver_count=1,
+            frame_count=1,
+            schema={"weight": {"shape": [1], "dtype": "BF16"}},
+        )
+        sources[step + 1] = {
+            "transport": "nccl",
+            "transfer_id": transfer["descriptor"]["transfer_id"],
+            "transfer_dir": transfer["directory"],
+            "descriptor_sha256": transfer["descriptor_sha256"],
+            "sender_receipt": "a" * 64,
+            "stream_sha256": "b" * 64,
+            "schema_sha256": transfer["descriptor"]["schema_sha256"],
+        }
+    rows, configured = completion_rows(recipe, transfer_sources=sources, observation_id=identity)
+    monkeypatch.delenv(ID_ENV)
+    result = join_native_completion(rows, configured)
+    assert result["requested_generations"] == [1, 2]
+    assert result["qualification"] == "unassessed"
+    phase = next(row for row in rows if row["event"] == "request_consistent_reload_completed")
+    phase["payload"]["request"]["descriptor_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="requested identity"):
+        join_native_completion(rows, configured)
 
 
 def test_complete_native_receipts_remain_unqualified(completion):

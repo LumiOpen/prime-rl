@@ -926,6 +926,6 @@ def test_static_replicas_require_common_observed_checkpoint_schedule(fault):
         broadcasts = []
     if fault:
         with pytest.raises(ValueError, match="replicas disagree|observed trainer broadcast"):
-            obs.verify_replica_checkpoints(groups, broadcasts)
+            obs.verify_replica_checkpoints(groups, broadcasts, observation_id=str(uuid.uuid4()))
     else:
-        obs.verify_replica_checkpoints(groups, broadcasts)
+        obs.verify_replica_checkpoints(groups, broadcasts, observation_id=str(uuid.uuid4()))

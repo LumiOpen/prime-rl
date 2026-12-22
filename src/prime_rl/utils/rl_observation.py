@@ -513,6 +513,8 @@ def read_journals(directory, *, process_owners=None, allow_incomplete=False):
 
 def verify_consistency_chain(rows):
     """Validate the retained API lifetime and acknowledged physical reload chain."""
+    from prime_rl.utils.nccl_observation import load_start_matches, request_source_matches, weight_source
+
     if any(row["event"] == "request_consistency_poisoned" for row in rows):
         raise ValueError("request_drain retains a poisoned engine lifetime")
     initial = [row for row in rows if row["event"] == "request_consistency_initialized"]
@@ -559,8 +561,7 @@ def verify_consistency_chain(rows):
                 or worker["generation"] != generation
                 or worker.get("owner") != engine_id
                 or worker["reload_id"] != request["reload_id"]
-                or worker["checkpoint_sha256"] != request["checkpoint_sha256"]
-                or Path(worker["weight_dir"]) != Path(request["weight_dir"]).resolve()
+                or not request_source_matches(worker, request)
             ):
                 raise ValueError("Physical worker does not bind its completed reload")
         generations[generation] = row, {w["rank"]: w for w in workers}
@@ -581,8 +582,7 @@ def verify_consistency_chain(rows):
                 match is None
                 or match["event"] != event
                 or state["generation"] != generation
-                or state["checkpoint"]["content_sha256"] != physical["checkpoint_sha256"]
-                or Path(state["checkpoint"]["directory"]) != Path(physical["weight_dir"])
+                or weight_source(state, observed=True) != weight_source(physical)
                 or any(match["payload"].get(key) != value for key, value in state.items() if key != "receipt")
             ):
                 raise ValueError("Physical reload chain lacks matching observed worker load evidence")
@@ -612,7 +612,7 @@ def verify_consistency_chain(rows):
             key in completed_nonces
             or start is None
             or start["payload"]["previous"] != observed_generations[payload["generation"] - 1][payload["rank"]]
-            or start["payload"]["checkpoint"] != payload["checkpoint"]
+            or not load_start_matches(start["payload"], payload)
         ):
             raise ValueError("Physical load completion does not join its predecessor and start nonce")
         completed_nonces.add(key)
@@ -650,7 +650,7 @@ def verify_consistency_chain(rows):
             if (
                 expected is None
                 or worker["generation"] != generation
-                or worker["checkpoint"]["content_sha256"] != expected["checkpoint_sha256"]
+                or weight_source(worker, observed=True) != weight_source(expected)
                 or worker != observed_generations[generation][worker["rank"]]
             ):
                 raise ValueError("Request snapshot differs from its acknowledged physical generation")
@@ -760,8 +760,11 @@ def consistency_partitions(rows):
     return partitions
 
 
-def verify_replica_checkpoints(partitions, rows):
+def verify_replica_checkpoints(partitions, rows, *, observation_id):
     """All static replicas must acknowledge the same parent and reload sequence."""
+    from prime_rl.utils.nccl_observation import verify_transfers
+
+    transfers = verify_transfers(rows, observation_id=observation_id)
     schedules = []
     broadcasts = {
         (r["payload"]["checkpoint"]["directory"], r["payload"]["checkpoint"]["content_sha256"], r["payload"]["step"])
@@ -778,6 +781,20 @@ def verify_replica_checkpoints(partitions, rows):
         schedule = []
         for payload in reloads:
             request = payload["request"]
+            if request.get("transport") == "nccl":
+                source = transfers.get(request["transfer_id"])
+                if source is None or source["payload"]["transfer"]["descriptor_sha256"] != request["descriptor_sha256"]:
+                    raise ValueError("Replica reload does not bind an observed trainer transfer")
+                schedule.append(
+                    (
+                        payload["generation"],
+                        "nccl",
+                        request["transfer_id"],
+                        request["descriptor_sha256"],
+                        request["step"],
+                    )
+                )
+                continue
             source = (str(Path(request["weight_dir"]).resolve()), request["checkpoint_sha256"], request["step"])
             if source not in broadcasts:
                 raise ValueError("Replica reload does not bind an observed trainer broadcast")
@@ -809,6 +826,8 @@ def verify(directory, observation_id=None):
     """Join an observed single-run prefix; this does not establish run completion."""
     from collections import Counter, defaultdict
 
+    from prime_rl.utils.nccl_observation import optimizer_transfer, verify_transfers, weight_source
+
     rows = read_journals(directory)
     expected_id = observation_id or os.environ.get(ID_ENV)
     if not expected_id or rows[0]["observation_id"] != str(uuid.UUID(expected_id)):
@@ -818,6 +837,7 @@ def verify(directory, observation_id=None):
     preparations = defaultdict(dict)
     run_ids, request_ids, completed_starts, exported_sequences = set(), set(), set(), set()
     broadcasts = {}
+    transfers = verify_transfers(rows, observation_id=expected_id)
     modes = {
         row["payload"].get("weight_update_consistency", "async") for row in rows if row["event"] == "request_started"
     }
@@ -826,6 +846,8 @@ def verify(directory, observation_id=None):
     strict_events = any(
         row["event"] in {"request_consistency_initialized", "request_consistent_reload_completed"} for row in rows
     )
+    if transfers and not strict_events:
+        raise ValueError("Native NCCL transfer evidence requires its owned request-drain chain")
     consistency_summary = None
     if strict_events and modes - {"request_drain"}:
         raise ValueError("Observation journals mix request consistency modes")
@@ -843,7 +865,7 @@ def verify(directory, observation_id=None):
             if not engines <= partitions.keys():
                 raise ValueError("Request refers to an unbound policy engine")
             consistency_summary = {"engines": [verify_terminal_consistency(group) for group in partitions.values()]}
-            verify_replica_checkpoints(partitions, rows)
+            verify_replica_checkpoints(partitions, rows, observation_id=expected_id)
     for row in rows:
         event, payload = row["event"], row["payload"]
         if event == "request_started":
@@ -882,7 +904,7 @@ def verify(directory, observation_id=None):
             workers = payload["workers"]
             if validate_workers(workers) != start["payload"]["tensor_parallel_size"]:
                 raise ValueError("request TP size differs from its worker states")
-            if len({(w["checkpoint"]["content_sha256"], w["generation"]) for w in workers}) != 1:
+            if len({(digest(weight_source(w, observed=True)), w["generation"]) for w in workers}) != 1:
                 raise ValueError("request workers have mixed checkpoint identities or load generations")
             for worker in payload["workers"]:
                 load = by_receipt.get(worker["receipt"])
@@ -921,7 +943,7 @@ def verify(directory, observation_id=None):
     run_directory = next(iter(sent.values()))["run_directory"]
     if any(
         row["payload"]["run_directory"] != run_directory or row["payload"]["run_id"] not in run_ids
-        for row in broadcasts.values()
+        for row in [*broadcasts.values(), *transfers.values()]
     ):
         raise ValueError("trainer broadcasts do not belong to the observed training run")
     expected, used = defaultdict(Counter), Counter()
@@ -948,10 +970,7 @@ def verify(directory, observation_id=None):
                                 {
                                     "rank": w["rank"],
                                     "generation": w["generation"],
-                                    "checkpoint": {
-                                        "directory": w["checkpoint"]["directory"],
-                                        "content_sha256": w["checkpoint"]["content_sha256"],
-                                    },
+                                    "weight_source": weight_source(w, observed=True),
                                 }
                                 for w in c["workers"]
                             ]
@@ -977,10 +996,14 @@ def verify(directory, observation_id=None):
                 w["generation"] > 0 and by_receipt[w["receipt"]]["payload"].get("sampled_change") == "observed"
                 for w in workers
             )
+            identities = [weight_source(w, observed=True) for w in workers]
             sources = [
-                broadcasts.get((w["checkpoint"]["directory"], w["checkpoint"]["content_sha256"])) for w in workers
+                transfers.get(source["transfer_id"])
+                if source["transport"] == "nccl"
+                else broadcasts.get((source["directory"], source["content_sha256"]))
+                for source in identities
             ]
-            trainer_reload = changed and all(source is not None for source in sources)
+            trainer_reload = changed and all(optimizer_transfer(source) for source in sources)
             joined.append(
                 {
                     "step": payload["step"],
@@ -994,14 +1017,37 @@ def verify(directory, observation_id=None):
                     "worker_load_receipts": [w["receipt"] for w in workers],
                     "sampled_parameter_change_observed": changed,
                     "trainer_broadcast_receipts": sorted(
-                        {source["receipt"] for source in sources if source is not None}
+                        {
+                            source["receipt"]
+                            for source in sources
+                            if source is not None and source["event"] == "trainer_broadcast"
+                        }
                     ),
                     "trainer_broadcast_steps": sorted(
-                        {source["payload"]["step"] for source in sources if source is not None}
+                        {
+                            source["payload"]["step"]
+                            for source in sources
+                            if source is not None and source["event"] == "trainer_broadcast"
+                        }
                     ),
                     "observed_trainer_reload": trainer_reload and prepared["supported"],
                 }
             )
+            if any(source["transport"] == "nccl" for source in identities):
+                joined[-1]["trainer_transfer_receipts"] = sorted(
+                    {
+                        source["receipt"]
+                        for source in sources
+                        if source is not None and source["event"] == "trainer_transfer"
+                    }
+                )
+                joined[-1]["trainer_transfer_steps"] = sorted(
+                    {
+                        source["payload"]["step"]
+                        for source in sources
+                        if source is not None and source["event"] == "trainer_transfer"
+                    }
+                )
             if prepared["supported"]:
                 expected[payload["step"]][prepared["sample_sha256"]] += 1
     if dict(expected) != dict(consumed):

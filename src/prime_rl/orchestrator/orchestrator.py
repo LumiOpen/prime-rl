@@ -310,7 +310,9 @@ class Orchestrator:
             await self.inference_metrics.start()
 
         get_logger().info(f"Initializing weight broadcast ({config.weight_broadcast})")
-        if config.weight_broadcast.type == "nccl":
+        if config.weight_broadcast.type == "nccl" and self.request_drain:
+            await self.policy_inference.initialize_nccl_broadcast()
+        elif config.weight_broadcast.type == "nccl":
             await init_nccl_broadcast(
                 self.policy_inference.admin_clients,
                 config.weight_broadcast.host,

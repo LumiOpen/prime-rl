@@ -360,6 +360,10 @@ def policy_ready(endpoint, report, owner):
         return False
     need(status.get("mode") == "request_drain", "Policy does not expose request_drain status")
     need(
+        status.get("transport", "filesystem") == ("nccl" if "nccl" in report["plan"] else "filesystem"),
+        "Policy transport differs from the prepared plan",
+    )
+    need(
         not status.get("error") and not status.get("poison_receipt") and not status.get("poison_record_error"),
         "Policy consistency is poisoned",
     )
@@ -583,6 +587,12 @@ def run_components(directory, timeout_seconds):
         if control.exists():
             failures = list(control.glob("tasks/*/failure.json"))
             need(not failures, f"Peer worker failed: {[str(path) for path in failures]}")
+        if "nccl" in plan:
+            failure_path = Path(report["observation_directory"]) / "nccl-failed.json"
+            if failure_path.exists():
+                failure = read_record(failure_path)
+                need(failure["observation_id"] == report["observation_id"], "Foreign NCCL group failure")
+                raise RuntimeError(f"NCCL transfer group failed; terminate every participant: {failure['reason']}")
         if inspector is not None:
             inspector.scan()
         if local is not None:
@@ -746,6 +756,14 @@ def run_components(directory, timeout_seconds):
         }
         validate_preflights(preflights, bootstrap, plan)
         exact_tasks()
+        if "nccl" in plan:
+            validate_service_host(
+                f"http://{plan['nccl']['host']}:{plan['nccl']['port']}/v1", preflights[0]["scheduler"]
+            )
+            need(
+                plan["nccl"]["port"] != scheduler["rdzv_port"],
+                "NCCL weight rendezvous cannot reuse the trainer process-group port",
+            )
         endpoint = f"{preflights[0]['scheduler']['node_name']}:{scheduler['rdzv_port']}"
         need(launch["rdzv_endpoint"] == endpoint, "Trainer rendezvous differs from observed task zero")
         socket.getaddrinfo(preflights[0]["scheduler"]["node_name"], scheduler["rdzv_port"], type=socket.SOCK_STREAM)

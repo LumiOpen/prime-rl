@@ -307,10 +307,35 @@ def join_sampler_completion(rows, configured, trainer_receipts):
         )
         if finished["payload"]["samples"]:
             requested.add(generation)
-    require(
-        0 in requested and any(generation > 0 for generation in requested),
-        "Native BF16 lacks initial and post-reload real requests",
-    )
+    if any(phase["payload"].get("request", {}).get("transport") == "nccl" for phase in phases):
+        from prime_rl.utils.nccl_observation import NCCLReloadRequest, load_transfer
+
+        descriptors = {
+            generation: load_transfer(
+                phase["payload"]["request"]["transfer_dir"],
+                NCCLReloadRequest(**phase["payload"]["request"]),
+                observation_id=phase["observation_id"],
+            )["descriptor"]
+            for generation, phase in enumerate(phases)
+            if generation > 0
+        }
+        require(
+            1 in requested
+            and requested <= descriptors.keys()
+            and descriptors[1]["update_kind"] == "startup"
+            and descriptors[1]["optimizer_steps_completed"] == 0
+            and any(
+                descriptors[generation]["update_kind"] == "optimizer_update"
+                and descriptors[generation]["optimizer_steps_completed"] > 0
+                for generation in requested
+            ),
+            "Native BF16 NCCL lacks startup and trained-transfer real requests",
+        )
+    else:
+        require(
+            0 in requested and any(generation > 0 for generation in requested),
+            "Native BF16 lacks initial and post-reload real requests",
+        )
     require(
         all(
             all(call["tokens"] > 0 and call["dense"] + call["varlen"] > 0 for call in counters[generation].values())

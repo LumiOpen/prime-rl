@@ -182,6 +182,7 @@ def test_single_consistency_failure_preserves_original_exception_type():
     from types import SimpleNamespace
 
     from prime_rl.utils.client import StaticInferencePool
+    from prime_rl.utils.nccl_observation import TransportContract
 
     error = TimeoutError("original timeout detail")
 
@@ -189,6 +190,7 @@ def test_single_consistency_failure_preserves_original_exception_type():
         raise error
 
     pool = object.__new__(StaticInferencePool)
+    pool._transport = TransportContract()
     pool._consistency = [SimpleNamespace(close=fail)]
     try:
         asyncio.run(pool._settle_consistency("close"))

@@ -11,11 +11,12 @@ from prime_rl.inference.vllm.worker.filesystem import FileSystemWeightUpdateWork
 from prime_rl.utils.attention_observer import require, source_pin
 from prime_rl.utils.exact_weight_readback import weight_lock
 from prime_rl.utils.native_bf16 import GenerationOwner, NativeBF16Process, emit_native, json_value
+from prime_rl.utils.nccl_observation import weight_source
 from prime_rl.utils.parity_blas import sampler_linear_controls, validate_sampler_linear_controls
 from prime_rl.utils.rl_observation import worker_state
 
 
-class NativeBF16Worker(FileSystemWeightUpdateWorker):
+class NativeBF16Controls:
     def _native_controls(self):
         config = self.vllm_config
         model = config.model_config
@@ -52,8 +53,7 @@ class NativeBF16Worker(FileSystemWeightUpdateWorker):
             and tracked == {"generation": physical["generation"], "complete": True}
             and observed["pid"] == os.getpid()
             and physical["generation"] == observed["generation"]
-            and physical["checkpoint_sha256"] == observed["checkpoint"]["content_sha256"]
-            and physical["weight_dir"] == observed["checkpoint"]["directory"]
+            and weight_source(physical) == weight_source(observed, observed=True)
             and observed["receipt"],
             "Native BF16 physical and observed weight generation differ",
         )
@@ -194,3 +194,7 @@ class NativeBF16Worker(FileSystemWeightUpdateWorker):
             except BaseException:
                 self._native_poison("close")
                 raise
+
+
+class NativeBF16Worker(NativeBF16Controls, FileSystemWeightUpdateWorker):
+    """Pinned BF16 controls over the ordinary filesystem worker."""

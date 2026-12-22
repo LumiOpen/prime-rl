@@ -161,10 +161,19 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing model ({config.model})")
     loading_from_ckpt_later = config.ckpt and checkpoint_step is not None
     parity_journal = trainer_start(config, world)
-    audit(lambda: emit("prepared_trainer_started", _durable=True,
-                       rank=world.rank, world_size=world.world_size, parent=str(Path(config.model.name).resolve()),
-                       trainer_module=file_identity(__file__), python_executable=str(Path(sys.executable).absolute()),
-                       python_prefix=sys.prefix, prepared_worker=prepared_worker_identity()))
+    audit(
+        lambda: emit(
+            "prepared_trainer_started",
+            _durable=True,
+            rank=world.rank,
+            world_size=world.world_size,
+            parent=str(Path(config.model.name).resolve()),
+            trainer_module=file_identity(__file__),
+            python_executable=str(Path(sys.executable).absolute()),
+            python_prefix=sys.prefix,
+            prepared_worker=prepared_worker_identity(),
+        )
+    )
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     trainer_loaded(parity_journal, config, model)
 
@@ -210,6 +219,11 @@ def train(config: TrainerConfig):
             config.weight_broadcast,
             config.model.lora,
             dtype=getattr(torch, config.model.compute_dtype),
+            **(
+                {"native_parent": config.model.name}
+                if config.native_bf16 is not None and config.weight_broadcast.type == "nccl"
+                else {}
+            ),
         )
 
     if parallel_dims.cp_enabled:
@@ -251,6 +265,7 @@ def train(config: TrainerConfig):
     from prime_rl.utils.native_bf16 import observe_trainer, trainer_runtime
 
     native_bf16 = trainer_runtime(config, model, world)
+    optimizer_steps_completed = 0
     logger.info(
         f"Starting from step {progress.step} (total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
     )
@@ -303,7 +318,15 @@ def train(config: TrainerConfig):
             multi_run_manager.wait_for_run(0)
             for idx in multi_run_manager.used_idxs:
                 multi_run_manager.ready_to_update[idx] = True
-            weight_broadcast.broadcast_weights(model, step=progress.step - 1)
+            weight_broadcast.broadcast_weights(
+                model,
+                step=progress.step - 1,
+                **(
+                    {"optimizer_steps_completed": optimizer_steps_completed}
+                    if config.native_bf16 is not None and config.weight_broadcast.type == "nccl"
+                    else {}
+                ),
+            )
 
         # Wait for the batch to be available
         logger.debug("Waiting for training batch to arrive")
@@ -603,10 +626,18 @@ def train(config: TrainerConfig):
         trainer_optimizer(parity_journal, optimizer)
         observe_trainer(native_bf16, "optimizer_start", step=progress.step)
         optimizer.step()
+        optimizer_steps_completed += 1
         observe_trainer(native_bf16, "optimizer_complete", step=progress.step)
         trainer_optimizer_complete(parity_journal, optimizer)
-        audit(lambda: emit("prepared_trainer_optimizer_step", _durable=True,
-                           rank=world.rank, world_size=world.world_size, step=progress.step))
+        audit(
+            lambda: emit(
+                "prepared_trainer_optimizer_step",
+                _durable=True,
+                rank=world.rank,
+                world_size=world.world_size,
+                step=progress.step,
+            )
+        )
         optimizer.zero_grad()
 
         # Update learning rate scheduler
@@ -633,7 +664,15 @@ def train(config: TrainerConfig):
             )
             if not nccl_broadcast_unused:
                 broadcast_weights_start_time = time.perf_counter()
-                weight_broadcast.broadcast_weights(model, step=progress.step)
+                weight_broadcast.broadcast_weights(
+                    model,
+                    step=progress.step,
+                    **(
+                        {"optimizer_steps_completed": optimizer_steps_completed}
+                        if config.native_bf16 is not None and config.weight_broadcast.type == "nccl"
+                        else {}
+                    ),
+                )
                 broadcast_weights_time = time.perf_counter() - broadcast_weights_start_time
                 # Clean up old broadcast directories (unless at ckpt interval if using filesystem weight broadcast)
                 if config.weight_broadcast.type == "filesystem":
@@ -822,17 +861,31 @@ def train(config: TrainerConfig):
         if not (config.ckpt and config.ckpt.weights_only):
             logger.info("Writing final checkpoint")
             ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress)
-            audit(lambda: emit("prepared_trainer_final_checkpoint", _durable=True,
-                               rank=world.rank, world_size=world.world_size, step=progress.step,
-                               path=str(ckpt_manager.get_ckpt_path(progress.step).resolve())))
+            audit(
+                lambda: emit(
+                    "prepared_trainer_final_checkpoint",
+                    _durable=True,
+                    rank=world.rank,
+                    world_size=world.world_size,
+                    step=progress.step,
+                    path=str(ckpt_manager.get_ckpt_path(progress.step).resolve()),
+                )
+            )
         ckpt_manager.maybe_clean()
 
     if config.max_concurrent_runs == 1 and weight_ckpt_manager is not None:
         logger.info("Writing final weight checkpoint")
         weight_ckpt_manager.save(progress.step, model, tokenizer)
-        audit(lambda: emit("prepared_trainer_final_export", _durable=True,
-                           rank=world.rank, world_size=world.world_size, step=progress.step,
-                           path=str(weight_ckpt_manager.get_step_path(progress.step).resolve())))
+        audit(
+            lambda: emit(
+                "prepared_trainer_final_export",
+                _durable=True,
+                rank=world.rank,
+                world_size=world.world_size,
+                step=progress.step,
+                path=str(weight_ckpt_manager.get_step_path(progress.step).resolve()),
+            )
+        )
         weight_ckpt_manager.maybe_clean()
 
     if native_bf16 is not None:

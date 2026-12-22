@@ -469,6 +469,20 @@ def collect_completion(report, lifecycle, *, rank_owners=None, observation=None)
     from prime_rl.utils.native_bf16_completion import join_native_completion
 
     report["native_bf16"] = join_native_completion(read_journals(report["observation_directory"]), report["configured"])
+    from prime_rl.utils.nccl_observation import verify_transfers
+
+    transfers = verify_transfers(
+        read_journals(report["observation_directory"]), observation_id=report["observation_id"]
+    )
+    if transfers:
+        report["transfer_receipts"] = [
+            {
+                "transfer_id": identity,
+                "trainer_receipt": row["receipt"],
+                "files": inventory(row["payload"]["transfer"]["directory"]),
+            }
+            for identity, row in sorted(transfers.items(), key=lambda item: item[1]["payload"]["step"])
+        ]
     checkpoint = inventory(report["configured"]["checkpoint_path"])
     need(
         ".metadata" in checkpoint["files"] and any(name.endswith(".distcp") for name in checkpoint["files"]),

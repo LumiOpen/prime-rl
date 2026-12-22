@@ -13,7 +13,7 @@ def test_setup_policy_inference_pool_uses_renderer_when_enabled():
         renderer_settings = Qwen3VLRendererConfig()
         config = SimpleNamespace(
             model=SimpleNamespace(
-                client=SimpleNamespace(base_url=["http://localhost:8000/v1"]),
+                client=SimpleNamespace(base_url=["http://localhost:8000/v1"], weight_update_consistency=None),
                 name="policy-model",
             ),
             renderer=renderer_settings,
@@ -61,7 +61,7 @@ def test_setup_policy_inference_pool_keeps_renderer_without_policy_sampling():
         renderer_settings = Qwen3VLRendererConfig()
         config = SimpleNamespace(
             model=SimpleNamespace(
-                client=SimpleNamespace(base_url=["http://localhost:8000/v1"]),
+                client=SimpleNamespace(base_url=["http://localhost:8000/v1"], weight_update_consistency=None),
                 name="policy-model",
             ),
             renderer=renderer_settings,

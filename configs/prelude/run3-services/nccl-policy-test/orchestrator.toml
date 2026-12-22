@@ -1,0 +1,58 @@
+# Five-update NCCL transport experiment; see ../README.md.
+batch_size = 16
+group_size = 4
+max_steps = 5
+max_off_policy_steps = 1
+seq_len = 2048
+num_train_workers = 1
+
+[model]
+name = "${POLICY_MODEL}"
+
+[model.client]
+request_drain_replicas = 2
+dp_rank_count = 1
+base_url = [
+    "${ROLLOUT_URL_01}",
+    "${ROLLOUT_URL_02}",
+]
+weight_update_consistency = "request_drain"
+request_drain_timeout_s = 300.0
+
+[train]
+env = [
+    { id = "reverse-text", name = "transport-test" },
+]
+
+[train.sampling]
+temperature = 1.0
+max_completion_tokens = 768
+
+[renderer]
+name = "default"
+
+[ckpt]
+interval = 10
+keep_last = 3
+resume_step = "None"
+wait_for_weights_timeout = 1800
+
+[weight_broadcast]
+type = "nccl"
+host = "${TRAINER_ZERO_HOST}"
+port = 29501
+inference_world_size = 2
+timeout = 1200
+quantize_in_weight_transfer = false
+
+[env_vars]
+USE_HUB_KERNELS = "NO"
+NCCL_SOCKET_IFNAME = "${NCCL_SOCKET_IFNAME}"
+GLOO_SOCKET_IFNAME = "${GLOO_SOCKET_IFNAME}"
+TRITON_F32_DEFAULT = "ieee"
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"
+
+[wandb]
+project = "prelude-9b-rl"
+name = "run3-nccl-policy-test"
+offline = true
