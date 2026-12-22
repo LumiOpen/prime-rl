@@ -398,7 +398,7 @@ def validate_workers(workers):
     return size
 
 
-async def request_started(engine, request, request_id, lora_request=None, *, consistency=None):
+async def request_started(engine, request, request_id, lora_request=None, *, consistency=None, sampling_evidence=None):
     if consistency is not None:
         require_request_consistency_observation()
     if not enabled():
@@ -417,6 +417,8 @@ async def request_started(engine, request, request_id, lora_request=None, *, con
             "prompt_token_ids": list(request.token_ids),
             "cache_salt": request.cache_salt,
         }
+        if sampling_evidence is not None:
+            context["sampling_evidence"] = sampling_evidence
         if consistency is not None:
             if consistency["weight_update_consistency"] != "request_drain" or any(
                 w["generation"] != consistency["consistency_generation"] for w in workers

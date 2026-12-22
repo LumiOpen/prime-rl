@@ -276,6 +276,16 @@ native receipt verifier must succeed across the separated journals; ordinary
 completion alone is insufficient. The standalone runtime-stack CLI observes its
 own process and does not attest loaded trainer/sampler libraries or transport.
 
+For an already completed stationary cohort, use
+[captured-rollout scoring](../../../docs/captured-rollout-scoring.md) to compare
+the original token arrays with the trainer. Retain all authored cases, including
+zero-reward and filtered groups. Do not re-encode text, truncate completions,
+replace missing sampled probabilities with zero, or reuse fixed-score/reload
+journals as rollout evidence. Keep the existing numerical policy. Treat reviewed
+source-derived sampling settings separately from server-observed receipts;
+missing prospective metadata alone does not justify replacing the captured
+population. A numerical pass does not establish reload or learning stability.
+
 For a predeclared diagnostic, use
 [`diagnostic_supervision.supervise`](../../../scripts/parity_diagnostics/SUPERVISION.md)
 with the prepared inspector and native command. Keep scientific thresholds in the

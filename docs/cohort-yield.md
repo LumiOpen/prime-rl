@@ -66,3 +66,7 @@ For rejections, inspect `group_finalized` events in `events.jsonl` (raw rewards,
 - `result.json`: written last, after cleanup and post-run checks confirm source, inputs, parent checkpoint, and policy engine generation/identity stayed unchanged.
 
 **Scope limits:** Verifies native rollout yield only—not training, numerical parity, resident-weight identity, or judge context budgets. Bindings record dataset paths, not content or environment-dependency hashes; keep serving configs, container identity, process-cleanup receipts, and immutable dataset/runtime manifests alongside the check.
+
+To compare these exact sampled tokens with the trainer, use
+[captured-rollout scoring](captured-rollout-scoring.md). Keep the complete cohort,
+including rejected groups, and its sampler observation journals.

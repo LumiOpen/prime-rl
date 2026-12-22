@@ -302,8 +302,20 @@ class PrimeRlServingTokens(ServingTokens):
                         "consistency_engine_id": self.consistency_engine_id,
                     }
                 )
+                from prime_rl.utils.rl_observation import enabled
+                from prime_rl.utils.sampling_evidence import resolved_sampling
+
                 observation_context = await request_started(
-                    self.engine_client, request, request_id, lora_request, consistency=consistency
+                    self.engine_client,
+                    request,
+                    request_id,
+                    lora_request,
+                    consistency=consistency,
+                    sampling_evidence=(
+                        resolved_sampling(sampling_params, self.model_config.logprobs_mode, __file__)
+                        if enabled()
+                        else None
+                    ),
                 )
                 native_context = None
                 if getattr(self, "native_bf16", None) is not None:

@@ -645,6 +645,7 @@ def native_serving_class():
         return True
 
     namespace = {
+        "__file__": str(source),
         "ServingTokens": Parent,
         "cached_property": cached_property,
         "nullcontext": nullcontext,
@@ -703,7 +704,7 @@ def test_exact_native_generation_holds_lease_until_terminal_output(outcome, tmp_
         serving.engine_client = Engine()
         serving.request_consistency = gate
         serving.consistency_engine_id = journal.owner
-        serving.model_config = NS(enable_return_routed_experts=False)
+        serving.model_config = NS(enable_return_routed_experts=False, logprobs_mode="raw_logprobs")
         serving.models = NS(model_name=lambda lora: "model")
         serving.force_no_detokenize = False
 
