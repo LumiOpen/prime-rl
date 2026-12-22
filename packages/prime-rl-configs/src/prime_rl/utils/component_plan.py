@@ -22,10 +22,12 @@ from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.utils.component_services import (
     ComponentDeploymentConfig,
+    deployment_class,
     endpoint,
     judge_references,
     kinds,
     replica_configs,
+    reserved_ports,
 )
 from prime_rl.utils.config import to_toml_dict
 from prime_rl.utils.prepare_components import _bytes, _sha, _unique_object, bind, resolve
@@ -180,23 +182,38 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
     )
     documents = copy.deepcopy(documents)
     deployment = documents["deployment"]
-    _need(DEPLOYMENT_FIELDS <= deployment.keys(), "Author every supported deployment field explicitly")
+    classes["deployment"] = deployment_class(deployment)
+    colocated = deployment["type"] == "single_node"
+    fields = {"type", "gpus_per_node", "num_train_gpus", "num_infer_gpus"} if colocated else DEPLOYMENT_FIELDS
+    if colocated and "judge" in documents:
+        fields.add("num_rm_gpus")
+    _need(fields <= deployment.keys(), "Author every supported deployment field explicitly")
     _need(
         deployment.keys()
-        <= DEPLOYMENT_FIELDS | {"nodes_per_fsdp_group", "policy_replicas_per_node", "observation_timeout_seconds"},
+        <= fields
+        | (
+            {"observation_timeout_seconds"}
+            if colocated
+            else {"nodes_per_fsdp_group", "policy_replicas_per_node", "observation_timeout_seconds"}
+        ),
         "Unsupported deployment field outside the separated-component subset",
     )
-    for field in ("num_train_nodes", "gpus_per_node", "num_infer_nodes", "num_infer_replicas"):
+    counts = (
+        (fields - {"type"})
+        if colocated
+        else {"num_train_nodes", "gpus_per_node", "num_infer_nodes", "num_infer_replicas"}
+    )
+    for field in counts:
         _need(
             type(deployment[field]) is int and deployment[field] > 0, f"deployment.{field} must be a positive integer"
         )
-    _need(deployment["orchestrator_on_inference"] is True, "Place the orchestrator on the policy node")
+    _need(colocated or deployment["orchestrator_on_inference"] is True, "Place the orchestrator on the policy node")
     _need(
         deployment.get("nodes_per_fsdp_group") in (None, "None"),
         "Author trainer parallelism; FSDP auto-setup is unsupported",
     )
     _need(
-        deployment["num_infer_nodes"] == 1,
+        colocated or deployment["num_infer_nodes"] == 1,
         "Each TP1/DP1 policy replica occupies one host",
     )
     _need(documents["inference"].get("slurm") in (None, "None"), "Inference must not submit Slurm work")
@@ -246,7 +263,8 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
         "Policy and orchestrator request-drain timeouts must agree",
     )
     client = orch.model.client
-    replicas = deploy.num_infer_replicas
+    trainer_nodes = 1 if colocated else deploy.num_train_nodes
+    replicas = deploy.num_infer_gpus if colocated else deploy.num_infer_replicas
     if train.weight_broadcast.type == "nccl":
         _need(
             train.max_steps is not None and train.max_steps >= 3,
@@ -271,7 +289,7 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
         client.request_drain_replicas == replicas,
         "Author matching client.request_drain_replicas and deployment.num_infer_replicas",
     )
-    per_node = deploy.policy_replicas_per_node
+    per_node = replicas if colocated else deploy.policy_replicas_per_node
     _need(
         type(deployment.get("policy_replicas_per_node", 1)) is int and per_node <= deploy.gpus_per_node,
         "policy_replicas_per_node must fit the assigned GPUs",
@@ -279,14 +297,14 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
     _need(len(client.base_url) == replicas, "Author one endpoint for every policy replica")
     policies = []
     for index, url in enumerate(client.base_url):
-        gpu = index % per_node
-        port = infer.server.port + gpu
+        gpu = deploy.num_train_gpus + index if colocated else index % per_node
+        port = infer.server.port + (index if colocated else gpu)
         _need(port <= 65535, "Policy replica port exceeds 65535")
-        endpoint(url, port, loopback=replicas == 1)
+        endpoint(url, port, loopback=colocated or replicas == 1)
         policies.append(
             {
-                "name": "inference" if replicas == 1 else f"inference-{index}",
-                "task": deploy.num_train_nodes + index // per_node,
+                "name": "inference" if replicas == 1 and not colocated else f"inference-{index}",
+                "task": 0 if colocated else trainer_nodes + index // per_node,
                 "gpu": gpu,
                 "endpoint": url,
                 "port": port,
@@ -298,10 +316,10 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
         or infer.server.host in (None, "0.0.0.0", "::"),
         "Remote policy replicas require a wildcard inference listen host",
     )
-    for task in range(deploy.num_train_nodes, deploy.num_train_nodes + policy_nodes):
+    for task in sorted({p["task"] for p in policies}):
         hosts = {urlsplit(p["endpoint"]).hostname for p in policies if p["task"] == task}
         _need(len(hosts) == 1, "Replicas on one task must use the same explicit host")
-        if task != deploy.num_train_nodes:
+        if not colocated and task != trainer_nodes:
             _need(
                 not any(_loopback(host) for host in hosts), "Remote policy endpoints must use assigned host addresses"
             )
@@ -321,7 +339,7 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
         train.model.cp == train.model.ep == train.model.dp_replicate == 1,
         "Component execution currently requires CP1/EP1 and one FSDP shard group",
     )
-    world_size = deploy.num_train_nodes * deploy.gpus_per_node
+    world_size = deploy.num_train_gpus if colocated else trainer_nodes * deploy.gpus_per_node
     _need(orch.num_train_workers == world_size, "orchestrator.num_train_workers must equal the trainer world size")
     _need(
         type(train.max_steps) is int and train.max_steps > 0 and orch.max_steps == train.max_steps,
@@ -389,7 +407,14 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
             "Judge must be one local frozen async inference service without policy controls",
         )
         _need(judge.parallel.tp * judge.parallel.dp <= deploy.gpus_per_node, "Judge parallelism exceeds assigned GPUs")
-        _need(judge.server.host in (None, "0.0.0.0", "::"), "Judge must listen on its assigned host")
+        _need(
+            judge.server.host in (None, "0.0.0.0", "::") or (colocated and _loopback(judge.server.host)),
+            "Judge must listen on its assigned host",
+        )
+        if colocated:
+            _need(
+                deploy.num_rm_gpus == judge.parallel.tp * judge.parallel.dp, "num_rm_gpus must equal judge TP times DP"
+            )
         _need(
             judge.vllm_extra.get("load_format") != "dummy" and not judge.vllm_extra,
             "Judge vllm_extra overrides are unsupported; use native fields",
@@ -404,13 +429,17 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
         args = [env.args for env in orch.train.env if env.id == "rubric-judge-env"]
         _need(bool(args), "Managed judge needs a rubric-judge-env consumer")
         judge_url = args[0].get("rm_server_url")
-        endpoint(judge_url, judge.server.port, path="")
+        endpoint(judge_url, judge.server.port, loopback=colocated, path="")
         _need(
-            urlsplit(judge_url).hostname not in policy_hosts.values(), "Judge and policy tasks must use different hosts"
+            colocated or urlsplit(judge_url).hostname not in policy_hosts.values(),
+            "Judge and policy tasks must use different hosts",
         )
-        _need(not _loopback(urlsplit(judge_url).hostname), "Judge endpoint must address the assigned judge host")
+        _need(
+            colocated or not _loopback(urlsplit(judge_url).hostname),
+            "Judge endpoint must address the assigned judge host",
+        )
         judge_plan = {
-            "task": deploy.num_train_nodes + policy_nodes,
+            "task": 0 if colocated else trainer_nodes + policy_nodes,
             "endpoint": judge_url,
             "model": judge_model,
             "gpus": judge.parallel.tp * judge.parallel.dp,
@@ -426,9 +455,9 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
             f"Native effective config changed on TOML reload: {name}",
         )
     plan = {
-        "trainer_nodes": deploy.num_train_nodes,
+        "trainer_nodes": trainer_nodes,
         "gpus_per_node": deploy.gpus_per_node,
-        "nodes": deploy.num_train_nodes + policy_nodes + int(judge_plan is not None),
+        "nodes": 1 if colocated else trainer_nodes + policy_nodes + int(judge_plan is not None),
         "trainer_world_size": world_size,
         "max_steps": train.max_steps,
         "parent_directory": str(parent),
@@ -439,23 +468,40 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) ->
                 "role": "trainer",
                 "trainer_ranks": list(range(index * deploy.gpus_per_node, (index + 1) * deploy.gpus_per_node)),
             }
-            for index in range(deploy.num_train_nodes)
+            for index in range(trainer_nodes)
         ]
-        + [{"task": deploy.num_train_nodes, "role": "policy_orchestrator", "trainer_ranks": []}],
+        + [{"task": trainer_nodes, "role": "policy_orchestrator", "trainer_ranks": []}],
     }
     if train.weight_broadcast.type == "nccl":
         plan["nccl"] = train.weight_broadcast.model_dump()
     if "observation_timeout_seconds" in deployment:
         plan["observation_timeout_seconds"] = deploy.observation_timeout_seconds
-    if replicas > 1:
+    if replicas > 1 or colocated:
         plan["policies"] = policies
         plan["tasks"] += [
             {"task": task, "role": "policy", "trainer_ranks": []}
-            for task in range(deploy.num_train_nodes + 1, deploy.num_train_nodes + policy_nodes)
+            for task in range(trainer_nodes + 1, trainer_nodes + policy_nodes)
         ]
     if judge_plan is not None:
         plan["judge"] = judge_plan
         plan["tasks"].append({"task": judge_plan["task"], "role": "judge", "trainer_ranks": []})
+    if colocated:
+        slots = {
+            "trainer": list(range(world_size)),
+            **{row["name"]: [row["gpu"]] for row in policies},
+            "orchestrator": [],
+        }
+        if judge_plan is not None:
+            first = world_size + replicas
+            slots["judge"] = list(range(first, first + judge_plan["gpus"]))
+        plan.update(
+            layout="single_node",
+            coordinator_task=0,
+            tasks=[
+                {"task": 0, "role": "colocated", "trainer_ranks": list(range(world_size)), "component_devices": slots}
+            ],
+        )
+        reserved_ports(plan, configs)
     if recovery is not None:
         from prime_rl.utils.recovery_plan import validate_recovery
 

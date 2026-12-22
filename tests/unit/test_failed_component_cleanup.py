@@ -28,9 +28,9 @@ def failed_records(tmp_path):
         ],
         "judge": {"task": 2, "gpus": 2},
         "tasks": [
-            {"role": "trainer", "trainer_ranks": list(range(4))},
-            {"role": "coordinator", "trainer_ranks": []},
-            {"role": "judge", "trainer_ranks": []},
+            {"task": 0, "role": "trainer", "trainer_ranks": list(range(4))},
+            {"task": 1, "role": "coordinator", "trainer_ranks": []},
+            {"task": 2, "role": "judge", "trainer_ranks": []},
         ],
     }
     report = {
@@ -80,7 +80,6 @@ def failed_records(tmp_path):
             tmp_path, plan, task, "/usr/bin/python", launch["rdzv_endpoint"], report["observation_id"]
         )
         placement = dict(
-            task=task,
             hostname=host,
             **plan["tasks"][task],
             preflight=components.pin(directory / "preflight.json"),

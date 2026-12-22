@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from prime_rl.utils.component_services import recovery_topology, trainer_rank_tasks
+
 
 def need(condition, message):
     if not condition:
@@ -123,7 +125,7 @@ def validate_document(record):
         return
     need(
         isinstance(restore, dict)
-        and set(restore) - {"judge_parent"}
+        and set(restore) - {"judge_parent", "topology"}
         == {
             "schema_version",
             "step",
@@ -144,6 +146,13 @@ def validate_document(record):
         "Invalid sealed recovery manifest",
     )
     need(restore["inputs"] == record["inputs"], "Recovery sealed input identity differs")
+    colocated = restore["science"]["deployment"]["type"] == "single_node"
+    need(("topology" in restore) == colocated, "Single-node recovery requires its explicit topology")
+    if colocated:
+        need(
+            isinstance(restore["topology"], dict) and restore["topology"].get("layout") == "single_node",
+            "Invalid single-node recovery topology",
+        )
     for role, kind in (("trainer", "directory"), ("orchestrator", "file")):
         value = restore[role]
         need(
@@ -220,7 +229,11 @@ def validate_recovery(record, configs, effective, plan):
     validate_document(record)
     train, orch = configs["trainer"], configs["orchestrator"]
     need(
-        plan["trainer_world_size"] == plan["trainer_nodes"] * plan["gpus_per_node"]
+        len(trainer_rank_tasks(plan)) == plan["trainer_world_size"]
+        and (
+            recovery_topology(plan) is not None
+            or plan["trainer_world_size"] == plan["trainer_nodes"] * plan["gpus_per_node"]
+        )
         and train.native_bf16 is not None
         and "nccl" in plan
         and train.optim.type == "adamw"
@@ -261,4 +274,5 @@ def validate_recovery(record, configs, effective, plan):
             restore["inputs"] == record["inputs"] and restore["science"] == science(effective),
             "Recovery science or input identity changed outside allowed attempt placement",
         )
+        need(restore.get("topology") == recovery_topology(plan), "Recovery component topology changed")
     return {"sha256": digest(record), "resume_step": None if restore is None else restore["step"]}

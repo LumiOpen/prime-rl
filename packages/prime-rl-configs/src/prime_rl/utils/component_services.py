@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from pydantic import Field
 
-from prime_rl.configs.rl import MultiNodeDeploymentConfig
+from prime_rl.configs.rl import MultiNodeDeploymentConfig, SingleNodeDeploymentConfig
 
 
 class ComponentDeploymentConfig(MultiNodeDeploymentConfig):
@@ -17,6 +17,99 @@ class ComponentDeploymentConfig(MultiNodeDeploymentConfig):
     @property
     def total_infer_nodes(self) -> int:
         return (self.num_infer_replicas + self.policy_replicas_per_node - 1) // self.policy_replicas_per_node
+
+
+class SingleNodeComponentDeploymentConfig(SingleNodeDeploymentConfig):
+    gpus_per_node: int = Field(8, gt=0, strict=True)
+    num_train_gpus: int = Field(1, gt=0, strict=True)
+    num_infer_gpus: int = Field(1, gt=0, strict=True)
+    num_rm_gpus: int | None = Field(None, gt=0, strict=True)
+
+    observation_timeout_seconds: float = Field(30.0, gt=0, allow_inf_nan=False)
+    """Site budget for final post-stop journal verification."""
+
+
+def deployment_class(document):
+    from prime_rl.utils.component_plan import _need
+
+    classes = {"multi_node": ComponentDeploymentConfig, "single_node": SingleNodeComponentDeploymentConfig}
+    _need(document.get("type") in classes, "Author component deployment.type as single_node or multi_node")
+    return classes[document["type"]]
+
+
+def single_node(plan):
+    from prime_rl.utils.component_plan import _need
+
+    if "layout" in plan:
+        _need(plan["layout"] == "single_node", "Unknown native component layout")
+        return True
+    _need(
+        "coordinator_task" not in plan and all("component_devices" not in row for row in plan.get("tasks", [])),
+        "Single-node component fields require an explicit single_node layout",
+    )
+    return False
+
+
+def coordinator_task(plan):
+    return plan["coordinator_task"] if single_node(plan) else plan["trainer_nodes"]
+
+
+def trainer_tasks(plan):
+    return [row["task"] for row in plan["tasks"] if row["trainer_ranks"]]
+
+
+def service_tasks(plan):
+    tasks = {row["task"] for row in policy_services(plan)}
+    if "judge" in plan:
+        tasks.add(plan["judge"]["task"])
+    return sorted(tasks)
+
+
+def trainer_rank_tasks(plan):
+    from prime_rl.utils.component_plan import _need
+
+    pairs = [(rank, row["task"]) for row in plan["tasks"] for rank in row["trainer_ranks"]]
+    _need([rank for rank, _ in pairs] == list(range(plan["trainer_world_size"])), "Trainer rank roster differs")
+    return dict(pairs)
+
+
+def recovery_topology(plan):
+    if not single_node(plan):
+        return None
+    return {
+        "layout": plan["layout"],
+        "coordinator_task": coordinator_task(plan),
+        "nodes": plan["nodes"],
+        "trainer_nodes": plan["trainer_nodes"],
+        "gpus_per_node": plan["gpus_per_node"],
+        "trainer_world_size": plan["trainer_world_size"],
+        "tasks": plan["tasks"],
+        "policies": [{key: row[key] for key in ("name", "task", "gpu")} for row in policy_services(plan)],
+        "judge": {key: plan["judge"][key] for key in ("task", "gpus")} if "judge" in plan else None,
+    }
+
+
+def reserved_ports(plan, configs):
+    """Explicit single-host listeners, including conservatively reserved DP RPC ports."""
+    from prime_rl.utils.component_plan import _need
+
+    if not single_node(plan):
+        return {}
+    ports = {}
+    base = configs["inference"].data_parallel_rpc_port
+    for index, policy in enumerate(policy_services(plan)):
+        ports[policy["name"] + ".http"] = policy["port"]
+        ports[policy["name"] + ".rpc"] = base + index
+    if "judge" in plan:
+        ports.update({"judge.http": configs["judge"].server.port, "judge.rpc": configs["judge"].data_parallel_rpc_port})
+    if "nccl" in plan:
+        ports["weight_broadcast"] = plan["nccl"]["port"]
+    _need(
+        all(type(port) is int and 1024 <= port <= 65535 for port in ports.values()),
+        "Component ports must be in 1024..65535",
+    )
+    _need(len(set(ports.values())) == len(ports), f"Single-node component ports overlap: {ports}")
+    return ports
 
 
 def kinds(files, base):
@@ -51,6 +144,13 @@ def endpoint(value, port, *, loopback=False, path="/v1"):
 
 
 def policy_services(plan):
+    if single_node(plan):
+        from prime_rl.utils.component_plan import _need
+
+        _need(
+            isinstance(plan.get("policies"), list) and bool(plan["policies"]), "Single-node policy roster is required"
+        )
+        return plan["policies"]
     return plan.get(
         "policies",
         [
@@ -66,6 +166,16 @@ def policy_services(plan):
 
 
 def selected_devices(plan, task, assigned):
+    if single_node(plan):
+        from prime_rl.utils.component_plan import _need
+
+        slots = plan["tasks"][task]["component_devices"]
+        used = [index for indices in slots.values() for index in indices]
+        _need(
+            all(type(index) is int and 0 <= index < len(assigned) for index in used) and len(set(used)) == len(used),
+            "Component GPU slots must be disjoint and within the assigned device list",
+        )
+        return {name: [assigned[index] for index in indices] for name, indices in slots.items()}
     if task < plan["trainer_nodes"]:
         return {"trainer": assigned}
     selected = {p["name"]: [assigned[p["gpu"]]] for p in policy_services(plan) if p["task"] == task}
@@ -96,6 +206,9 @@ def replica_configs(submitted, plan):
         name = policy["name"]
         document = copy.deepcopy(submitted["inference"])
         document.setdefault("server", {})["port"] = policy["port"]
+        if single_node(plan):
+            base = InferenceConfig.model_validate(copy.deepcopy(submitted["inference"])).data_parallel_rpc_port
+            document["data_parallel_rpc_port"] = base + int(name.removeprefix("inference-"))
         document["output_dir"] = str(Path(document["output_dir"]).parent / name)
         config = InferenceConfig.model_validate(copy.deepcopy(document))
         effective = to_toml_dict(config)

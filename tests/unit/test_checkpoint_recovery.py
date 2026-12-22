@@ -5,6 +5,7 @@ import copy
 import json
 import multiprocessing
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -359,6 +360,11 @@ def write_json(path, value):
 def managed_recovery_worker(directory, task):
     hostname = "cpu-judge" if task == 2 else f"127.0.0.{task + 1}"
     nodes = json.loads((directory / "handoff.json").read_text())["plan"]["nodes"]
+    rdzv_port = 29531
+    if nodes == 1:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            rdzv_port = listener.getsockname()[1]
     os.environ.update(
         SLURM_PROCID=str(task),
         SLURM_NODEID=str(task),
@@ -368,7 +374,7 @@ def managed_recovery_worker(directory, task):
         SLURM_JOB_ID="123",
         SLURM_STEP_ID="4",
         SLURMD_NODENAME=hostname,
-        PRIME_RL_TRAINER_RDZV_PORT="29531",
+        PRIME_RL_TRAINER_RDZV_PORT=str(rdzv_port),
         OMP_NUM_THREADS="1",
     )
     socket.gethostname = lambda: hostname
@@ -378,7 +384,15 @@ def managed_recovery_worker(directory, task):
 
 @pytest.mark.parametrize("trainer_ranks", [1, 4])
 def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
-    recovery_inputs, tmp_path, monkeypatch, trainer_ranks, judge_tp=1, checkpoint_interval=2, run_attempt_override=None
+    recovery_inputs,
+    tmp_path,
+    monkeypatch,
+    trainer_ranks,
+    judge_tp=1,
+    checkpoint_interval=2,
+    run_attempt_override=None,
+    colocated=False,
+    planned_stop=False,
 ):
     docs, declaration = recovery_inputs
     for role in ("trainer", "orchestrator"):
@@ -424,6 +438,12 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
         inputs = json.loads(declaration.read_text())
         inputs["environments"]["judge-think"] = copy.deepcopy(inputs["environments"]["toy"])
         write_json(declaration, inputs)
+    if colocated:
+        docs["deployment"] = dict(
+            type="single_node", gpus_per_node=8, num_train_gpus=4, num_infer_gpus=2, num_rm_gpus=judge_tp
+        )
+        docs["judge"]["data_parallel_rpc_port"] = 13347
+        docs["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://127.0.0.1:{judge_port}"
     paths = write_inputs(docs, tmp_path)
     directory = tmp_path / "managed"
     prepare(**paths, output=directory, pin_parent=True, recovery=declaration)
@@ -437,20 +457,48 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
             {"cpu-trainer": "127.0.0.1", "cpu-judge": "127.0.0.3"}.get(host, host), *args, **kwargs
         ),
     )
-    monkeypatch.setattr(components, "observe_devices", lambda environment, plan: (False, list(range(trainer_ranks))))
+    monkeypatch.setattr(
+        components, "observe_devices", lambda environment, plan: (False, list(range(plan["gpus_per_node"])))
+    )
     monkeypatch.setattr(components, "commands", cpu_commands)
+    if planned_stop:
+        monkeypatch.setenv("PRIME_CPU_CLEANUP_CASE", "colocated")
 
     def run_attempt(path):
         if run_attempt_override is not None:
             return run_attempt_override(path)
         workers = [
             multiprocessing.get_context("fork").Process(target=managed_recovery_worker, args=(path, task))
-            for task in range(3 if trainer_ranks == 4 else 2)
+            for task in range(json.loads((path / "handoff.json").read_text())["plan"]["nodes"])
         ]
         try:
             for worker in workers:
                 worker.start()
             deadline = time.monotonic() + 85
+            if planned_stop and path == directory:
+                while True:
+                    assert time.monotonic() < deadline, "Checkpoint commitments did not arrive before planned stop"
+                    if (path / "observations").is_dir():
+                        rows = observation.read_journals(path / "observations", allow_incomplete=True)
+                        committed = [
+                            row
+                            for row in rows
+                            if row["event"].endswith("_recovery_checkpoint_saved")
+                            and row["payload"]["step"] == checkpoint_interval
+                        ]
+                        if len(committed) == trainer_ranks + 1:
+                            break
+                    time.sleep(0.02)
+                owner = json.loads((path / "component-execution/coordinator-owner.json").read_text())
+                assert len(workers) == 1 and owner["pid"] == workers[0].pid
+                os.kill(workers[0].pid, signal.SIGTERM)
+                while not (path / "component-execution/tasks/0/failure.json").exists():
+                    assert time.monotonic() < deadline and workers[0].is_alive()
+                    time.sleep(0.02)
+                for _ in range(3):
+                    assert workers[0].is_alive()
+                    os.kill(workers[0].pid, signal.SIGTERM)
+                    time.sleep(0.02)
             for worker in workers:
                 worker.join(max(0, deadline - time.monotonic()))
                 assert not worker.is_alive() and worker.exitcode == 0
@@ -463,6 +511,8 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     run_attempt(directory)
     report = json.loads((directory / "run-completion.json").read_text())
     assert report["status"] == "failed" and report["launch"] and report["bootstrap"]
+    if planned_stop:
+        assert "Worker received signal [15]" in report["failure"]
     if trainer_ranks == 4:
         assert report["plan"]["judge"]["gpus"] == judge_tp
         effective_judge = tomllib.loads((directory / "judge.effective.toml").read_text())
@@ -479,6 +529,18 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     if trainer_ranks == 1:
         return
     retained = sealed["restore"]
+    if colocated:
+        assert retained["topology"]["layout"] == "single_node"
+        assert retained["topology"]["trainer_world_size"] == 4 and retained["topology"]["gpus_per_node"] == 8
+        assert set(lifecycle["components"]) == {"trainer", "orchestrator", "inference-0", "inference-1", "judge"}
+        changed = copy.deepcopy(sealed)
+        changed["restore"]["topology"]["tasks"][0]["component_devices"]["judge"] = [0, 1]
+        with pytest.raises(ValueError, match="topology"):
+            resolve_plan(docs, tmp_path / "wrong-topology/run", recovery=changed)
+        missing = copy.deepcopy(sealed)
+        missing["restore"].pop("topology")
+        with pytest.raises(ValueError, match="topology"):
+            recovery.validate_document(missing)
     ranks = recovery.trainer_receipts(retained)
     assert [row["payload"]["rank"] for row in ranks] == list(range(4))
     assert len({row["payload"]["rng_state_sha256"] for row in ranks}) == 4
@@ -491,7 +553,8 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     assert retained["judge_parent"]["inventory"]["directory"] == str(judge)
     placed = copy.deepcopy(docs)
     placed["judge"]["server"]["port"] += 1
-    placed["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://new-judge:{judge_port + 1}"
+    judge_host = "127.0.0.1" if colocated else "new-judge"
+    placed["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://{judge_host}:{judge_port + 1}"
     assert (
         resolve_plan(placed, tmp_path / "relocated/run", recovery=sealed)[2]["recovery"]["resume_step"]
         == checkpoint_interval
@@ -578,6 +641,23 @@ def test_real_four_rank_recovery_with_pinned_tp2_judge_and_step_three(recovery_i
     """Actual CPU trainer state; TP2 judge remains a readiness-only CPU service."""
     test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
         recovery_inputs, tmp_path, monkeypatch, trainer_ranks=4, judge_tp=2, checkpoint_interval=3
+    )
+
+
+@pytest.mark.parametrize("planned_stop", [False, True])
+def test_real_single_node_four_rank_recovery_with_two_policies_and_tp2_judge(
+    recovery_inputs, tmp_path, monkeypatch, planned_stop
+):
+    """One actual CPU supervisor; real sharded trainer state and synthetic services."""
+    test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
+        recovery_inputs,
+        tmp_path,
+        monkeypatch,
+        trainer_ranks=4,
+        judge_tp=2,
+        checkpoint_interval=3,
+        colocated=True,
+        planned_stop=planned_stop,
     )
 
 

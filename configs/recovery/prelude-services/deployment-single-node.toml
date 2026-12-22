@@ -1,0 +1,6 @@
+# Four trainer ranks, two policy replicas and one TP2 judge on eight assigned GPUs.
+type = "single_node"
+gpus_per_node = 8
+num_train_gpus = 4
+num_infer_gpus = 2
+num_rm_gpus = 2

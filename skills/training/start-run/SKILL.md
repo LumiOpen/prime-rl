@@ -303,7 +303,9 @@ curl http://localhost:8000/v1/chat/completions \
 ### Managed schema-2 judge and policy replicas
 
 For the explicit extended component route, `prepare_components --judge judge.toml`
-adds one dedicated frozen rubric-judge task after the policy tasks. Every
+adds an owned frozen rubric judge. A `single_node` deployment runs all components
+under one supervisor with the prepared disjoint GPU slots; a `multi_node`
+deployment uses a dedicated judge task after the policy tasks. Every
 `rubric-judge-env` consumer must bind that model and root HTTP URL exactly.
 `--pin-parent` pins both policy and judge model inventories. The judge uses one
 API server with authored local TP/DP; set `api_server_count=1` explicitly when
@@ -318,6 +320,15 @@ and J is one when a judge is selected. The first policy task is coordinator.
 Every endpoint is explicit and must match its observed assigned host. A remote
 policy needs a wildcard listen address. Reuse the normal native worker command
 once per node; no nested scheduler work is created.
+
+For single-node component recovery, select
+`configs/recovery/prelude-services/deployment-single-node.toml` with the existing
+TP2 judge profile. Use loopback policy/judge URLs and the assigned node's explicit
+NCCL address. Start one worker, retain its complete lifecycle, and use the same
+explicit checkpoint seal/restore path. Stop its verified supervisor after every
+selected checkpoint receipt is durable. Capture and restore must retain the same
+source, runtime, ranks, slot map and service roster; do not convert a separated
+source checkpoint into a colocated recovery attempt.
 
 Per-engine request-drain reload and terminal proofs remain mandatory. A failure
 in any service stops the attempt; services shut down intentionally only after

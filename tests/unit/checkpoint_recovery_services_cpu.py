@@ -26,12 +26,28 @@ from prime_rl.orchestrator.types import Progress
 from prime_rl.utils import checkpoint_recovery as recovery
 from prime_rl.utils import rl_observation as observation
 from prime_rl.utils.component_services import policy_services
+from prime_rl.utils.run_prepared_components import commands as production_commands
 
 
 def cpu_commands(directory, plan, task, python, endpoint, observation_id):
     from prime_rl.utils.component_services import selected_devices
 
     script = Path(__file__).resolve()
+    if plan.get("layout") == "single_node":
+        original = production_commands(directory, plan, task, python, endpoint, observation_id)
+        names = selected_devices(plan, task, list(range(plan["gpus_per_node"])))
+        assert set(original) == set(names)
+        result = {}
+        for name, argv in original.items():
+            if name == "trainer":
+                boundary = argv.index("prime_rl.trainer.rl.train") - 1
+                assert argv[boundary] == "-m"
+                assert f"--nproc-per-node={plan['trainer_world_size']}" in argv
+                result[name] = [*argv[:boundary], str(script), str(directory), name]
+            else:
+                assert argv[:2] == [python, "-m"]
+                result[name] = [python, str(script), str(directory), name]
+        return result
     if task == 0:
         return {
             "trainer": [

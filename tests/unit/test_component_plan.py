@@ -195,17 +195,18 @@ def test_prepared_nccl_requires_explicit_matched_transport_and_native_profile(na
 
 
 @pytest.mark.parametrize(
-    "example_name,trainer_ranks,judge_file",
+    "example_name,trainer_ranks,judge_file,colocated",
     [
-        ("nccl-policy-test", 1, None),
-        ("nccl-services-test", 4, "judge.toml"),
-        ("nccl-services-test", 4, "judge-max16.toml"),
-        ("recovery/prelude-services", 4, "judge.toml"),
-        ("recovery/prelude-services", 4, "judge-tp2-max16.toml"),
-        ("nccl-services-test", 4, "judge-tp2-max16.toml"),
+        ("nccl-policy-test", 1, None, False),
+        ("nccl-services-test", 4, "judge.toml", False),
+        ("nccl-services-test", 4, "judge-max16.toml", False),
+        ("recovery/prelude-services", 4, "judge.toml", False),
+        ("recovery/prelude-services", 4, "judge-tp2-max16.toml", False),
+        ("nccl-services-test", 4, "judge-tp2-max16.toml", False),
+        ("recovery/prelude-services", 4, "judge-tp2-max16.toml", True),
     ],
 )
-def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trainer_ranks, judge_file):
+def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trainer_ranks, judge_file, colocated):
     recovery = example_name.startswith("recovery/")
     example = Path(__file__).parents[2] / ("configs" if recovery else "configs/prelude/run3-services") / example_name
     bindings = json.loads((example / "bindings.example.json").read_text())
@@ -219,6 +220,12 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
             JUDGE_URL="http://judge:8100",
             ROLLOUT_URL_01="http://policy:8000/v1",
             ROLLOUT_URL_02="http://policy:8001/v1",
+        )
+    if colocated:
+        bindings.update(
+            JUDGE_URL="http://127.0.0.1:8100",
+            ROLLOUT_URL_01="http://127.0.0.1:8000/v1",
+            ROLLOUT_URL_02="http://127.0.0.1:8001/v1",
         )
     recovery_args = {}
     if recovery:
@@ -244,7 +251,8 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
     paths.write_text(json.dumps(bindings))
     output = tmp_path / "prepared"
     report = prepare(
-        **{name: example / (name + ".toml") for name in ("trainer", "orchestrator", "inference", "deployment")},
+        **{name: example / (name + ".toml") for name in ("trainer", "orchestrator", "inference")},
+        deployment=example / ("deployment-single-node.toml" if colocated else "deployment.toml"),
         bindings=paths,
         output=output,
         **({"judge": example / judge_file} if judge_file else {}),
@@ -253,18 +261,19 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
     plan = report["plan"]
     assert plan["nccl"]["inference_world_size"] == 2
     assert plan["max_steps"] == (8 if recovery else 5) and ("judge" in plan) == (trainer_ranks == 4)
-    assert plan["trainer_world_size"] == plan["gpus_per_node"] == trainer_ranks
-    assert plan["nodes"] == 3
+    assert plan["trainer_world_size"] == trainer_ranks
+    assert plan["gpus_per_node"] == (8 if colocated else trainer_ranks)
+    assert plan["nodes"] == (1 if colocated else 3)
     assert len(plan["policies"]) == 2
     files = {name: (output / name).read_bytes() for name in report["files"]}
     assert decode_plan(report, files, output, expected_producer=producer_context()) == plan
     if trainer_ranks == 4:
         assert plan["tasks"][0]["trainer_ranks"] == [0, 1, 2, 3]
-        assert [policy["task"] for policy in plan["policies"]] == [1, 1]
-        assert [policy["gpu"] for policy in plan["policies"]] == [0, 1]
+        assert [policy["task"] for policy in plan["policies"]] == ([0, 0] if colocated else [1, 1])
+        assert [policy["gpu"] for policy in plan["policies"]] == ([4, 5] if colocated else [0, 1])
         assert [policy["port"] for policy in plan["policies"]] == [8000, 8001]
         judge_tp = 2 if judge_file == "judge-tp2-max16.toml" else 1
-        assert plan["judge"]["task"] == 2 and plan["judge"]["gpus"] == judge_tp
+        assert plan["judge"]["task"] == (0 if colocated else 2) and plan["judge"]["gpus"] == judge_tp
         effective = tomllib.loads(files["trainer.effective.toml"].decode())
         assert effective["model"]["optimization_dtype"] == effective["model"]["reduce_dtype"] == "float32"
         assert effective["model"]["optim_cpu_offload"] is False
@@ -841,6 +850,159 @@ def test_cli_schema2_and_complete_string_bindings(documents, tmp_path, monkeypat
     assert report["schema_version"] == 2 and report["bound_names"] == ["PARENT"]
     effective = tomllib.loads((tmp_path / "prepared/trainer.effective.toml").read_text())
     assert effective["model"]["name"] == "/models/a 'quote' $(literal)"
+
+
+def single_node_documents(documents, *, replicas=2, judge=False):
+    documents = copy.deepcopy(documents)
+    documents["deployment"] = dict(type="single_node", gpus_per_node=8, num_train_gpus=4, num_infer_gpus=replicas)
+    documents["orchestrator"]["num_train_workers"] = 4
+    documents["orchestrator"]["model"]["client"].update(
+        base_url=[f"http://127.0.0.1:{8000 + index}/v1" for index in range(replicas)],
+        request_drain_replicas=replicas,
+    )
+    documents["inference"]["server"] = {"port": 8000, "host": "127.0.0.1"}
+    documents["inference"]["data_parallel_rpc_port"] = 13361
+    if documents["trainer"].get("native_bf16") is not None:
+        for name in ("trainer", "orchestrator"):
+            documents[name]["weight_broadcast"] = {
+                "type": "nccl",
+                "host": "cpu-trainer",
+                "port": 29501,
+                "inference_world_size": replicas,
+                "quantize_in_weight_transfer": False,
+            }
+        documents["inference"]["weight_broadcast"] = {"type": "nccl"}
+    for name in ("trainer", "orchestrator"):
+        if documents[name]["weight_broadcast"]["type"] == "nccl":
+            documents[name]["weight_broadcast"]["inference_world_size"] = replicas
+    if judge:
+        documents["deployment"]["num_rm_gpus"] = 2
+        documents["judge"] = {
+            "model": {"name": "/models/judge", "max_model_len": 128, "dtype": "bfloat16"},
+            "parallel": {"tp": 2, "dp": 1},
+            "server": {"host": "127.0.0.1", "port": 8100},
+            "data_parallel_rpc_port": 13371,
+        }
+        documents["orchestrator"]["train"]["env"].append(
+            {
+                "id": "rubric-judge-env",
+                "name": "judge-think",
+                "args": {
+                    "custom_rm": True,
+                    "judge_model_path": "/models/judge",
+                    "rm_server_url": "http://127.0.0.1:8100",
+                },
+            }
+        )
+    return documents
+
+
+@pytest.mark.parametrize("replicas,judge", [(1, False), (2, False), (1, True), (2, True)])
+def test_single_node_components_prepare_explicit_slots_and_preserve_science(
+    native_documents, tmp_path, replicas, judge
+):
+    from prime_rl.utils.component_services import selected_devices
+    from prime_rl.utils.device_visibility import child_gpu_environment
+    from prime_rl.utils.run_prepared_components import commands
+
+    docs = single_node_documents(native_documents, replicas=replicas, judge=judge)
+    if replicas == 1:
+        docs["inference"].pop("data_parallel_rpc_port")
+    output, handoff, files = prepare_documents(docs, tmp_path)
+    plan = decode_plan(handoff, files, output, expected_producer=producer_context())
+    assert plan["layout"] == "single_node" and plan["nodes"] == 1 and plan["coordinator_task"] == 0
+    assert plan["trainer_world_size"] == 4 and plan["gpus_per_node"] == 8
+    assert plan["tasks"][0]["role"] == "colocated" and plan["tasks"][0]["trainer_ranks"] == list(range(4))
+    actual = selected_devices(plan, 0, list(range(10, 18)))
+    expected = {"trainer": [10, 11, 12, 13], "orchestrator": []}
+    expected.update({f"inference-{index}": [14 + index] for index in range(replicas)})
+    if judge:
+        expected["judge"] = [14 + replicas, 15 + replicas]
+    assert actual == expected
+    assert child_gpu_environment(actual["trainer"], rocm=True) == {
+        "ROCR_VISIBLE_DEVICES": "10,11,12,13",
+        "HIP_VISIBLE_DEVICES": "0,1,2,3",
+        "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+        "GPU_DEVICE_ORDINAL": "0,1,2,3",
+    }
+    argv = commands(output, plan, 0, "/python", "host:29531", "attempt")
+    assert set(argv) == set(expected)
+    assert {"--nnodes=1", "--nproc-per-node=4", "--node-rank=0"} <= set(argv["trainer"])
+    for index in range(replicas):
+        config = tomllib.loads(files[f"inference-{index}.effective.toml"].decode())
+        assert config["server"]["port"] == 8000 + index
+        assert config["data_parallel_rpc_port"] == (13345 if replicas == 1 else 13361) + index
+        assert config["parallel"] == {"tp": 1, "dp": 1}
+    train = tomllib.loads(files["trainer.effective.toml"].decode())
+    assert train["model"]["optimization_dtype"] == train["model"]["reduce_dtype"] == "float32"
+    for kind, change in [("layout", "other"), ("coordinator_task", 1), ("trainer_world_size", 8)]:
+        broken = copy.deepcopy(handoff)
+        broken["plan"][kind] = change
+        with pytest.raises(ValueError, match="plan differs"):
+            decode_plan(broken, files, output, expected_producer=producer_context())
+    broken = copy.deepcopy(plan)
+    broken["tasks"][0]["component_devices"]["inference-0"] = [0]
+    with pytest.raises(ValueError, match="disjoint"):
+        selected_devices(broken, 0, list(range(8)))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "bool",
+        "zero",
+        "negative",
+        "missing",
+        "overbooked",
+        "extra_rm",
+        "missing_rm",
+        "wrong_rm",
+        "url_count",
+        "drain_count",
+        "receiver_count",
+        "http_port",
+        "rpc_port",
+        "rpc_overflow",
+        "nccl_port",
+        "remote_judge",
+        "remote_policy",
+        "mixed",
+    ],
+)
+def test_single_node_rejects_invalid_resources_and_service_placement(native_documents, fault):
+    docs = single_node_documents(native_documents, judge=fault != "extra_rm")
+    if fault in {"bool", "zero", "negative"}:
+        docs["deployment"]["num_train_gpus"] = {"bool": True, "zero": 0, "negative": -1}[fault]
+    elif fault == "missing":
+        del docs["deployment"]["num_train_gpus"]
+    elif fault == "overbooked":
+        docs["deployment"]["gpus_per_node"] = 7
+    elif fault == "extra_rm":
+        docs["deployment"]["num_rm_gpus"] = "None"
+    elif fault == "missing_rm":
+        del docs["deployment"]["num_rm_gpus"]
+    elif fault == "wrong_rm":
+        docs["deployment"]["num_rm_gpus"] = 1
+    elif fault == "url_count":
+        docs["orchestrator"]["model"]["client"]["base_url"].pop()
+    elif fault == "drain_count":
+        docs["orchestrator"]["model"]["client"]["request_drain_replicas"] = 1
+    elif fault == "receiver_count":
+        docs["trainer"]["weight_broadcast"]["inference_world_size"] = 1
+    elif fault in {"http_port", "rpc_port", "nccl_port"}:
+        port = {"http_port": 8000, "rpc_port": 13361, "nccl_port": docs["trainer"]["weight_broadcast"]["port"]}[fault]
+        docs["judge"]["server"]["port"] = port
+        docs["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://127.0.0.1:{port}"
+    elif fault == "rpc_overflow":
+        docs["inference"]["data_parallel_rpc_port"] = 65535
+    elif fault == "remote_judge":
+        docs["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = "http://remote:8100"
+    elif fault == "remote_policy":
+        docs["orchestrator"]["model"]["client"]["base_url"][0] = "http://remote:8000/v1"
+    else:
+        docs["deployment"]["num_train_nodes"] = 1
+    with pytest.raises(ValueError):
+        resolve_plan(docs, Path("/fresh/run"))
 
 
 def test_managed_judge_and_replicas_pin_exact_layout_and_models(documents, tmp_path):

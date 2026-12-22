@@ -291,7 +291,17 @@ def test_local_process_cleanup_tracks_detached_children_and_failure(tmp_path):
 
 
 def test_scheduler_and_static_command_contract():
-    plan = {"nodes": 3, "trainer_nodes": 2, "gpus_per_node": 3}
+    plan = {
+        "nodes": 3,
+        "trainer_nodes": 2,
+        "gpus_per_node": 3,
+        "tasks": [
+            {"task": 0, "trainer_ranks": [0, 1, 2]},
+            {"task": 1, "trainer_ranks": [3, 4, 5]},
+            {"task": 2, "trainer_ranks": []},
+        ],
+        "policy_endpoint": "http://127.0.0.1:8000/v1",
+    }
     environment = dict(
         SLURM_PROCID="1",
         SLURM_NODEID="1",
@@ -326,6 +336,11 @@ def test_scheduler_and_static_command_contract():
 
 def managed_services_worker(output, script, task, nodes, fault):
     hostname = f"127.0.0.{task + 1}"
+    rdzv_port = 29531
+    if nodes == 1:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            rdzv_port = listener.getsockname()[1]
     os.environ.update(
         SLURM_PROCID=str(task),
         SLURM_NODEID=str(task),
@@ -335,7 +350,7 @@ def managed_services_worker(output, script, task, nodes, fault):
         SLURM_JOB_ID="123",
         SLURM_STEP_ID="4",
         SLURMD_NODENAME=hostname,
-        PRIME_RL_TRAINER_RDZV_PORT="29531",
+        PRIME_RL_TRAINER_RDZV_PORT=str(rdzv_port),
     )
     os.environ["PYTHONPATH"] = os.pathsep.join(
         (str(Path(__file__).parent.resolve()), str(Path(__file__).resolve().parents[2]), os.environ["PYTHONPATH"])
@@ -349,19 +364,46 @@ def managed_services_worker(output, script, task, nodes, fault):
     )
     components.observe_devices = lambda environment, plan: (False, list(range(plan["gpus_per_node"])))
 
+    production_commands = components.commands
+
     def cpu_commands(directory, plan, index, python, endpoint, observation_id):
-        names = components.selected_devices(plan, index, [0, 1])
+        names = components.selected_devices(plan, index, list(range(plan["gpus_per_node"])))
+        if plan.get("layout") == "single_node":
+            original = production_commands(directory, plan, index, python, endpoint, observation_id)
+            assert set(original) == set(names)
+            actual = {}
+            for name, argv in original.items():
+                if name == "trainer":
+                    boundary = argv.index("prime_rl.trainer.rl.train") - 1
+                    assert argv[boundary] == "-m"
+                    assert "--nproc-per-node=4" in argv and "--nnodes=1" in argv
+                    actual[name] = [*argv[:boundary], str(script), str(directory), name, fault]
+                else:
+                    assert argv[:2] == [python, "-m"]
+                    actual[name] = [python, str(script), str(directory), name, fault]
+            (directory / "production-commands.json").write_text(json.dumps(original))
+            return actual
         return {name: [python, str(script), str(directory), name, fault] for name in names}
 
     components.commands = cpu_commands
-    result = components.run_components(output, 20)
+    result = components.run_components(output, 45 if nodes == 1 else 20)
     (output / f"result-{task}.json").write_text(json.dumps(result))
 
 
 @pytest.mark.parametrize(
-    "fault", ["none", "remote", "judge_exit", "replica_exit", "replica_late_exit", "slow_orchestrator"]
+    "fault,colocated",
+    [
+        *[
+            (name, False)
+            for name in ("none", "remote", "judge_exit", "replica_exit", "replica_late_exit", "slow_orchestrator")
+        ],
+        *[
+            (name, True)
+            for name in ("none", "judge_exit", "replica_exit", "replica_late_exit", "trainer_exit", "orchestrator_exit")
+        ],
+    ],
 )
-def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path, fault):  # noqa: F811
+def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path, fault, colocated):  # noqa: F811
     documents["deployment"].update(num_train_nodes=1, gpus_per_node=2, num_infer_replicas=2, policy_replicas_per_node=2)
     if fault == "slow_orchestrator":
         documents["deployment"]["observation_timeout_seconds"] = 1.0
@@ -404,6 +446,15 @@ def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path
             },
         }
     )
+    if colocated:
+        nodes = 1
+        documents["deployment"] = dict(
+            type="single_node", gpus_per_node=8, num_train_gpus=4, num_infer_gpus=2, num_rm_gpus=2
+        )
+        documents["orchestrator"]["num_train_workers"] = 4
+        documents["judge"]["parallel"] = {"tp": 2, "dp": 1}
+        documents["judge"]["data_parallel_rpc_port"] = 13347
+        documents["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://127.0.0.1:{judge_port}"
     output, _, _ = prepare_documents(documents, tmp_path, pin_parent=True)
     source = SCRIPT.replace(
         'if role == "inference":',
@@ -435,6 +486,7 @@ def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path
     source = (
         source[:a]
         + """elif role == "orchestrator":
+    if fault == "orchestrator_exit": sys.exit(24)
     if fault == "slow_orchestrator": time.sleep(1.25)
     (root / "go").touch()
     for policy in plan["policies"]:
@@ -446,7 +498,7 @@ def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path
     )
     source = source.replace(
         'rank = task\n    os.environ.update(LOCAL_RANK="0", LOCAL_WORLD_SIZE="1")',
-        'rank = int(os.environ["SIMULATION_RANK"])\n    os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE="2")',
+        'rank = int(os.environ["SIMULATION_RANK"])\n    os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(len(plan["tasks"][task]["trainer_ranks"])))',
     )
     a = source.index('if report["configured"].get("native_bf16")')
     source = (
@@ -462,9 +514,12 @@ def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path
     HTTPServer(("0.0.0.0", urlsplit(plan["judge"]["endpoint"]).port), Judge).serve_forever()
     sys.exit(0)
 if role == "trainer" and "SIMULATION_RANK" not in os.environ:
-    import subprocess
-    children = [subprocess.Popen([sys.executable, *sys.argv], env={**os.environ, "SIMULATION_RANK":str(rank)}) for rank in range(2)]
-    sys.exit(max(child.wait() for child in children))
+    if plan.get("layout") == "single_node":
+        os.environ["SIMULATION_RANK"] = os.environ["LOCAL_RANK"]
+    else:
+        import subprocess
+        children = [subprocess.Popen([sys.executable, *sys.argv], env={**os.environ, "SIMULATION_RANK":str(rank)}) for rank in range(2)]
+        sys.exit(max(child.wait() for child in children))
 """
         + source[a:]
     )
@@ -479,7 +534,7 @@ if role == "trainer" and "SIMULATION_RANK" not in os.environ:
     try:
         for worker in workers:
             worker.start()
-        deadline = time.monotonic() + 35
+        deadline = time.monotonic() + (65 if colocated else 35)
         for worker in workers:
             worker.join(max(0, deadline - time.monotonic()))
             assert not worker.is_alive()
@@ -496,7 +551,16 @@ if role == "trainer" and "SIMULATION_RANK" not in os.environ:
     assert not report["qualified"]
     if fault in {"none", "remote", "slow_orchestrator"}:
         assert len(report["observation"]["request_consistency"]["engines"]) == 2
-        assert report["updates"]["ranks"] == [0, 1]
+        assert report["updates"]["ranks"] == list(range(4 if colocated else 2))
+    if colocated and fault == "none":
+        assert len(report["task_receipts"]) == 1
+        assert set(json.loads((output / "production-commands.json").read_text())) == {
+            "trainer",
+            "inference-0",
+            "inference-1",
+            "judge",
+            "orchestrator",
+        }
     for path in (output / "component-execution/tasks").glob("*/lifecycle.json"):
         for component in json.loads(path.read_text())["components"].values():
             assert component["owned_processes_stopped"] and component["cleanup_error"] is None

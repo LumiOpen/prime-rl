@@ -17,7 +17,19 @@ import uuid
 from pathlib import Path
 
 from prime_rl.utils.component_plan import KINDS, decode_plan, producer_context
-from prime_rl.utils.component_services import is_service, kinds, policy_services, selected_devices, service_component
+from prime_rl.utils.component_services import (
+    coordinator_task,
+    deployment_class,
+    is_service,
+    kinds,
+    policy_services,
+    reserved_ports,
+    selected_devices,
+    service_component,
+    service_tasks,
+    single_node,
+    trainer_tasks,
+)
 from prime_rl.utils.device_visibility import child_gpu_environment, physical_gpu_ids
 from prime_rl.utils.diagnostic_supervision import OwnedProcesses
 from prime_rl.utils.prepare_components import _bytes, _unique_object
@@ -137,7 +149,7 @@ def failed_lifecycle(directory, report, placement):
 
 def finish_failed_components(directory, report, task, launch):
     """Delay nonzero CLI exit until all cleanup attempts precede the final report."""
-    coordinator = report["plan"]["trainer_nodes"]
+    coordinator = coordinator_task(report["plan"])
     coordinator_wait, peer_wait = failed_cleanup_budgets(launch, coordinator)
     deadline = time.monotonic() + (coordinator_wait if task == coordinator else peer_wait)
     output = directory / "run-completion.json"
@@ -273,6 +285,7 @@ def prepare_component_run(directory):
     names.update(name for name in handoff["files"] if re.fullmatch(r"inference-[0-9]+(?:\.effective)?\.toml", name))
     need(set(handoff["files"]) <= names, "Unexpected prepared component file")
     files = {name: (directory / name).read_bytes() for name in handoff["files"]}
+    classes["deployment"] = deployment_class(tomllib.loads(files["deployment.toml"].decode()))
     plan = decode_plan(handoff, files, directory, expected_producer=producer_context(), require_parent=True)
     forbidden = sorted(
         key
@@ -398,26 +411,24 @@ def input_binding(report):
 
 
 def commands(directory, plan, task, python, endpoint, observation_id):
-    if task < plan["trainer_nodes"]:
-        return {
-            "trainer": [
-                python,
-                "-m",
-                "torch.distributed.run",
-                f"--nnodes={plan['trainer_nodes']}",
-                f"--nproc-per-node={plan['gpus_per_node']}",
-                f"--node-rank={task}",
-                "--rdzv-backend=static",
-                f"--rdzv-endpoint={endpoint}",
-                f"--rdzv-id={observation_id}",
-                "--max-restarts=0",
-                "-m",
-                "prime_rl.trainer.rl.train",
-                "@",
-                str(directory / "trainer.toml"),
-            ]
-        }
     result = {}
+    if task in trainer_tasks(plan):
+        result["trainer"] = [
+            python,
+            "-m",
+            "torch.distributed.run",
+            f"--nnodes={plan['trainer_nodes']}",
+            f"--nproc-per-node={len(plan['tasks'][task]['trainer_ranks'])}",
+            f"--node-rank={trainer_tasks(plan).index(task)}",
+            "--rdzv-backend=static",
+            f"--rdzv-endpoint={endpoint}",
+            f"--rdzv-id={observation_id}",
+            "--max-restarts=0",
+            "-m",
+            "prime_rl.trainer.rl.train",
+            "@",
+            str(directory / "trainer.toml"),
+        ]
     for policy in policy_services(plan):
         if policy["task"] == task:
             result[policy["name"]] = [
@@ -427,7 +438,7 @@ def commands(directory, plan, task, python, endpoint, observation_id):
                 "@",
                 str(directory / (policy["name"] + ".toml")),
             ]
-    if task == plan["trainer_nodes"]:
+    if task == coordinator_task(plan):
         result["orchestrator"] = [
             python,
             "-m",
@@ -735,7 +746,7 @@ def rank_ownership(preflights, lifecycles, plan, observation_id):
                 need(component["exit_code"] in (0, -signal.SIGTERM, -signal.SIGKILL), "Policy did not stop on request")
             else:
                 need(component["exit_code"] == 0, "Component exit was unsuccessful")
-        if task < plan["trainer_nodes"]:
+        if task in trainer_tasks(plan):
             for local_rank, rank in enumerate(plan["tasks"][task]["trainer_ranks"]):
                 result[rank] = {
                     "host": preflight["scheduler"]["hostname"],
@@ -744,7 +755,7 @@ def rank_ownership(preflights, lifecycles, plan, observation_id):
                     "attribution": {
                         "task": task,
                         "local_rank": local_rank,
-                        "local_world_size": plan["gpus_per_node"],
+                        "local_world_size": len(plan["tasks"][task]["trainer_ranks"]),
                         "step": step_binding(preflight["scheduler"]),
                         "observation_id": observation_id,
                     },
@@ -758,7 +769,10 @@ def run_components(directory, timeout_seconds):
     plan = report["plan"]
     scheduler = scheduler_identity(os.environ, plan, socket.gethostname())
     task = scheduler["task"]
-    coordinator = task == plan["trainer_nodes"]
+    coordinator = task == coordinator_task(plan)
+    if single_node(plan):
+        ports = reserved_ports(plan, configs)
+        need(scheduler["rdzv_port"] not in ports.values(), "Trainer rendezvous port overlaps a component port")
     control = directory / "component-execution"
     output = directory / "run-completion.json"
     deadline = time.monotonic() + timeout_seconds
@@ -1041,7 +1055,7 @@ def run_components(directory, timeout_seconds):
         services = {}
         for policy in policy_services(plan):
             if policy["task"] == task:
-                validate_service_host(policy["endpoint"], scheduler, local=task == plan["trainer_nodes"])
+                validate_service_host(policy["endpoint"], scheduler, local=coordinator)
                 start(policy["name"])
                 while True:
                     tick()
@@ -1051,13 +1065,13 @@ def run_components(directory, timeout_seconds):
                         break
                     time.sleep(0.1)
         if "judge" in selected:
-            validate_service_host(plan["judge"]["endpoint"], scheduler)
+            validate_service_host(plan["judge"]["endpoint"], scheduler, local=single_node(plan))
             start("judge")
             while not judge_ready(plan["judge"], local.children["judge"]["owner"]):
                 tick()
                 time.sleep(0.1)
             services["judge"] = {"endpoint": plan["judge"]["endpoint"], "model": plan["judge"]["model"]}
-        if task >= plan["trainer_nodes"]:
+        if task in service_tasks(plan):
             write_report(
                 task_dir / "services-ready.json",
                 {
@@ -1070,7 +1084,7 @@ def run_components(directory, timeout_seconds):
         if coordinator:
             service_records = {}
             service_documents = {}
-            for index in range(plan["trainer_nodes"], plan["nodes"]):
+            for index in service_tasks(plan):
                 service_record = bound_record(control / "tasks" / str(index) / "services-ready.json")
                 need(service_record["launch"] == report["launch"], "Services ready for a different launch")
                 expected_services = {name for name in launch["tasks"][index]["commands"] if is_service(name)}
@@ -1108,11 +1122,14 @@ def run_components(directory, timeout_seconds):
                     "launch": report["launch"],
                 },
             )
-            while not local.finished("orchestrator"):
+            if task in trainer_tasks(plan):
+                start("trainer")
+            while not local.finished("orchestrator") or (task in trainer_tasks(plan) and not local.finished("trainer")):
                 tick()
                 time.sleep(0.1)
-            for index in range(plan["trainer_nodes"]):
-                bound_record(control / "tasks" / str(index) / "lifecycle.json")
+            for index in trainer_tasks(plan):
+                if index != task:
+                    bound_record(control / "tasks" / str(index) / "lifecycle.json")
             # Durable closure and acknowledgement, not a status response, authorize policy termination.
             owners = {
                 (row["frontend"]["host"], row["frontend"]["pid"])
@@ -1144,7 +1161,7 @@ def run_components(directory, timeout_seconds):
                 if is_service(name):
                     local.stop(name, intentional=True)
             publish_lifecycle(None)
-        elif task < plan["trainer_nodes"]:
+        elif task in trainer_tasks(plan):
             ready = bound_record(control / "ready.json")
             need(ready["launch"] == report["launch"], "Ready barrier has a different launch")
             start("trainer")
@@ -1185,7 +1202,7 @@ def run_components(directory, timeout_seconds):
                     "preflight": preflights[index]["_pin"],
                     "lifecycle": pin(path / "lifecycle.json"),
                 }
-                if index >= plan["trainer_nodes"]:
+                if index in service_tasks(plan):
                     receipt["services_ready"] = pin(path / "services-ready.json")
                     need(
                         read_record(path / "services-ready.json") == service_documents[index],

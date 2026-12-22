@@ -43,3 +43,35 @@ Positive resume steps require that existing-run path and are refused here.
 
 No combined `RLConfig` is constructed, since it can rewrite explicit NCCL
 settings. `handoff.json` is written last; a directory without it is incomplete.
+
+## Run all components on one node
+
+Use the same component configs and `--deployment` file with native single-node
+counts:
+
+```toml
+type = "single_node"
+gpus_per_node = 8
+num_train_gpus = 4
+num_infer_gpus = 2
+num_rm_gpus = 2
+```
+
+This reserves eight devices and assigns slots 0–3 to four trainer ranks, 4 and 5
+to two independent TP1/DP1 policy servers, and 6–7 to the owned judge. The
+orchestrator uses no GPU. Slots index the scheduler's assigned device list;
+they are not physical GPU ordinals. Omit `num_rm_gpus` when no judge is supplied.
+When present, it must equal the judge's TP×DP. Unused trailing slots remain idle.
+
+The preparer retains the explicit device map in `handoff.json`. Policy endpoints
+and the judge endpoint must use loopback. Policy HTTP and DP-RPC ports increment
+from the inference config's base values; those resolved values appear in each
+`inference-N.toml`. Every policy has its own replica file, including a single
+policy. The policy, judge and NCCL ports must be distinct; the launcher also
+checks the trainer rendezvous port. NCCL still uses an explicit address for the
+assigned host.
+
+Run one ordinary prepared worker on the allocated node. Its supervisor owns
+all component processes, their disjoint device selections and one complete task
+lifecycle. This changes placement only; it does not change model, data, trainer
+world size, receiver count or judge settings to make a recipe fit.

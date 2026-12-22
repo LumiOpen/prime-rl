@@ -443,6 +443,16 @@ Leave it unset for normal training. When enabled, it exports every sequence from
 
 ## Prepared schema-2 services
 
+For colocated components, author native `type = "single_node"`, `gpus_per_node`,
+`num_train_gpus` and `num_infer_gpus` in the deployment file. In this component
+subset each inference GPU owns one TP1/DP1 policy replica. Add `num_rm_gpus`
+only with `--judge`, equal to judge TP×DP. Counts must be positive integers and
+fit the reservation. Slots are contiguous: trainer, policy replicas, judge.
+Use loopback policy/judge endpoints, distinct HTTP/DP-RPC/NCCL ports and a
+different trainer rendezvous port. Replica HTTP/DP-RPC ports use base + index.
+The prepared plan records the exact slots; do not reduce ranks or replicas to
+make a recipe fit. See [component preparation](../../docs/component-preparation.md).
+
 `prepare_components` accepts an optional standalone `--judge` inference config
 for `rubric-judge-env` custom rewards. A component-specific deployment adds
 `policy_replicas_per_node`; `num_infer_replicas` remains the total independent

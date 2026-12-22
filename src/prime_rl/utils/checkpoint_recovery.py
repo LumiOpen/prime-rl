@@ -10,6 +10,7 @@ import tomllib
 from dataclasses import asdict
 from pathlib import Path
 
+from prime_rl.utils.component_services import recovery_topology, trainer_rank_tasks
 from prime_rl.utils.prepare_components import _unique_object
 from prime_rl.utils.recovery_plan import (
     artifact,
@@ -735,7 +736,7 @@ def _sealed_document(directory, step, *, _seen=()):
         value = row["payload"]
         rank = value["rank"]
         need(
-            (row["host"], row["pid"]) in trainer_tasks[rank // plan["gpus_per_node"]]
+            (row["host"], row["pid"]) in trainer_tasks[trainer_rank_tasks(plan)[rank]]
             and value["world_size"] == plan["trainer_world_size"]
             and value["checkpoint_path"] == trainer["checkpoint_path"]
             and value["metadata"] == trainer["metadata"]
@@ -798,6 +799,8 @@ def _sealed_document(directory, step, *, _seen=()):
         result["restore"]["rng"] = observe_artifact(trainer_path / "rng")
     if judge_parent is not None:
         result["restore"]["judge_parent"] = judge_parent
+    if (topology := recovery_topology(plan)) is not None:
+        result["restore"]["topology"] = topology
     validate_document(result)
     return result
 

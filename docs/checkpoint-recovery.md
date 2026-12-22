@@ -18,8 +18,8 @@ Use the explicit example in
 for a model that fits one trainer device, or
 [`configs/recovery/prelude-services`](../configs/recovery/prelude-services)
 for four trainer ranks, two isolated policy receivers and one frozen judge.
-The latter reserves four devices on each of three distinct hosts; trainer,
-policy and judge tasks cannot share a host under this launcher. It preserves
+Its `deployment.toml` reserves four devices on each of three distinct hosts,
+keeping trainer, policy and judge tasks separate. It preserves
 the Prelude services science and FP32 optimization/reduction defaults. Both
 examples have eight updates and a checkpoint interval of three. Selecting
 step three leaves five updates in the new attempt. The original total horizon
@@ -28,6 +28,22 @@ to leave the ordinary lag gate before the final-batch exemption. Startup at
 retained step N has zero optimizer updates in the new attempt and cannot count
 as trained-policy evidence. Completion still requires a real request from a
 subsequent trained transfer.
+
+For an eight-GPU single-node deployment, select
+`configs/recovery/prelude-services/deployment-single-node.toml` and the existing
+`judge-tp2-max16.toml`. This keeps four trainer ranks and two policy receivers,
+with the TP2 judge on the remaining two devices. Bind both policy URLs and the
+judge URL to loopback, and bind `TRAINER_ZERO_HOST` to the assigned node. Use
+the same prepare, run, stop, seal and recovery commands below. One supervisor
+owns every component; no nested allocation or separate recovery implementation
+is needed. Model fit, serving numerics and NCCL still require GPU qualification.
+
+Prepare a fresh source attempt under the selected deployment. Capture and restore
+must use identical topology, science, source and runtime; an existing separated
+attempt cannot be resumed as a single-node attempt. Single-node seals retain the
+exact trainer rank, component GPU-slot and service roster alongside the ordinary
+full-state checkpoint evidence. Endpoint placement may change within the allowed
+network fields. Derived DP-RPC configuration remains fixed across recovery.
 
 ## Prepare a recovery-capable source attempt
 
