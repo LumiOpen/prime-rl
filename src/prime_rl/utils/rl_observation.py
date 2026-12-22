@@ -293,7 +293,7 @@ def sample_identity(token_ids, mask, logprobs):
     selected = [float(value) for use, value in zip(mask, logprobs, strict=True) if use]
     if not all(math.isfinite(value) for value in selected):
         raise ValueError("nonfinite sampled log probability")
-    return {
+    result = {
         "tokens_mask_sha256": digest([token_ids, mask]),
         "sample_sha256": digest([token_ids, mask, [struct.pack("!f", value).hex() for value in selected]]),
         "tokens": len(token_ids),
@@ -301,6 +301,43 @@ def sample_identity(token_ids, mask, logprobs):
         "supported": any(mask),
         "unsupported_reason": None if any(mask) else "no supervised tokens",
     }
+    spans = []
+    start = None
+    for end, sampled in enumerate([*mask, False]):
+        if sampled and start is None:
+            start = end
+        elif not sampled and start is not None:
+            spans.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "sample_sha256": digest(
+                        [
+                            token_ids[:end],
+                            [False] * start + [True] * (end - start),
+                            [struct.pack("!f", float(value)).hex() for value in logprobs[start:end]],
+                        ]
+                    ),
+                }
+            )
+            start = None
+    result["sampling_spans"] = spans
+    return result
+
+
+def observe_prepared_sample(source, token_ids, mask, logprobs, seq_len):
+    def record():
+        if source.mm_kwargs is not None or source.mm_token_type_ids is not None:
+            raise ValueError("observation supports text-only sample preparation")
+        end = min(len(source.token_ids), seq_len)
+        original = sample_identity(source.token_ids, source.mask, source.logprobs)
+        prepared = sample_identity(token_ids, mask, logprobs)
+        prefix = sample_identity(source.token_ids[:end], source.mask[:end], source.logprobs[:end])
+        if prefix != prepared:
+            raise ValueError("trainer sample preparation differs from its exact configured prefix")
+        emit("training_sample_prepared", source=original, prepared=prepared, seq_len=seq_len)
+
+    audit(record)
 
 
 def observe_batch(event, buffer, path):
@@ -778,6 +815,7 @@ def verify(directory, observation_id=None):
         raise ValueError("observation launch identity is missing or does not match the requested run")
     by_receipt = {r["receipt"]: r for r in rows}
     requests, sent, received, consumed = defaultdict(list), {}, {}, defaultdict(Counter)
+    preparations = defaultdict(dict)
     run_ids, request_ids, completed_starts, exported_sequences = set(), set(), set(), set()
     broadcasts = {}
     modes = {
@@ -869,6 +907,13 @@ def verify(directory, observation_id=None):
             exported_sequences.add(identity)
             run_ids.add(payload["run_id"])
             consumed[payload["export_step"]][payload["sample"]["sample_sha256"]] += 1
+        elif event == "training_sample_prepared":
+            source, prepared, limit = payload["source"], payload["prepared"], payload["seq_len"]
+            if type(limit) is not int or limit < 1 or prepared["tokens"] != min(source["tokens"], limit):
+                raise ValueError("invalid observed trainer truncation boundary")
+            if prepared["supervised_tokens"] > source["supervised_tokens"]:
+                raise ValueError("trainer preparation added supervised tokens")
+            preparations[source["sample_sha256"]][digest(payload)] = payload
     if not sent or sent.keys() != received.keys():
         raise ValueError("sent and received batch sets differ")
     if len({p["run_directory"] for p in sent.values()}) != 1 or len(run_ids) > 1:
@@ -888,29 +933,45 @@ def verify(directory, observation_id=None):
             if not sample["supported"]:
                 raise ValueError("unsupported shipped sample: " + sample["unsupported_reason"])
             identity = sample["sample_sha256"]
-            candidates = requests[identity]
-            if not candidates or used[identity] >= len(candidates):
+            candidates = []
+            spans = sample.get("sampling_spans", [{"sample_sha256": identity}])
+            for span in spans:
+                span_identity = span["sample_sha256"]
+                matches = requests[span_identity]
+                if not matches or used[span_identity] >= len(matches):
+                    raise ValueError("shipped sample lacks completed sampler evidence")
+                versions = {digest(c["workers"]) for c in matches}
+                if consistency_summary is not None and "engines" in consistency_summary:
+                    versions = {
+                        digest(
+                            [
+                                {
+                                    "rank": w["rank"],
+                                    "generation": w["generation"],
+                                    "checkpoint": {
+                                        "directory": w["checkpoint"]["directory"],
+                                        "content_sha256": w["checkpoint"]["content_sha256"],
+                                    },
+                                }
+                                for w in c["workers"]
+                            ]
+                        )
+                        for c in matches
+                    }
+                if len(versions) != 1:
+                    raise ValueError("ambiguous physical weight generation for shipped sample")
+                candidates.extend(matches)
+                used[span_identity] += 1
+            if not candidates:
                 raise ValueError("shipped sample lacks completed sampler evidence")
-            versions = {digest(c["workers"]) for c in candidates}
-            if consistency_summary is not None and "engines" in consistency_summary:
-                versions = {
-                    digest(
-                        [
-                            {
-                                "rank": w["rank"],
-                                "generation": w["generation"],
-                                "checkpoint": {
-                                    "directory": w["checkpoint"]["directory"],
-                                    "content_sha256": w["checkpoint"]["content_sha256"],
-                                },
-                            }
-                            for w in c["workers"]
-                        ]
-                    )
-                    for c in candidates
-                }
-            if len(versions) != 1:
-                raise ValueError("ambiguous physical weight generation for shipped sample")
+            prepared = sample
+            if identity in preparations:
+                if len(preparations[identity]) != 1:
+                    raise ValueError("ambiguous observed trainer preparation for shipped sample")
+                preparation = next(iter(preparations[identity].values()))
+                if preparation["source"] != sample:
+                    raise ValueError("trainer preparation source differs from shipped sample")
+                prepared = preparation["prepared"]
             workers = list({w["receipt"]: w for c in candidates for w in c["workers"]}.values())
             changed = all(
                 w["generation"] > 0 and by_receipt[w["receipt"]]["payload"].get("sampled_change") == "observed"
@@ -924,6 +985,11 @@ def verify(directory, observation_id=None):
                 {
                     "step": payload["step"],
                     "sample_sha256": identity,
+                    "trainer_sample_sha256": prepared["sample_sha256"],
+                    "sampling_spans": sample.get("sampling_spans"),
+                    "shipped_tokens": sample["tokens"],
+                    "trainer_tokens": prepared["tokens"],
+                    "trainer_supervised_tokens": prepared["supervised_tokens"],
                     "request_ids": sorted({c["request_id"] for c in candidates}),
                     "worker_load_receipts": [w["receipt"] for w in workers],
                     "sampled_parameter_change_observed": changed,
@@ -933,11 +999,11 @@ def verify(directory, observation_id=None):
                     "trainer_broadcast_steps": sorted(
                         {source["payload"]["step"] for source in sources if source is not None}
                     ),
-                    "observed_trainer_reload": trainer_reload,
+                    "observed_trainer_reload": trainer_reload and prepared["supported"],
                 }
             )
-            expected[payload["step"]][identity] += 1
-            used[identity] += 1
+            if prepared["supported"]:
+                expected[payload["step"]][prepared["sample_sha256"]] += 1
     if dict(expected) != dict(consumed):
         raise ValueError("trainer tokens do not exactly cover shipped samples")
     updated = sum(row["observed_trainer_reload"] for row in joined)
@@ -954,7 +1020,8 @@ def verify(directory, observation_id=None):
             "Sampled parameter changes are not full tensor equality.",
             "Generation state brackets each request; it is not a numerical parity result.",
             "Request cache salts are retained; KV-cache correctness is not established by worker load generations.",
-            "Exact whole-sequence matching does not qualify truncated or multi-turn packed samples.",
+            "Sampled spans match complete sampler responses with exact prompt prefixes; trainer truncation requires explicit preparation evidence.",
+            "Adjacent responses need separating context tokens; exports with trailing context need a nonempty environment name.",
             "Journals provide consistency checks, not producer authentication.",
             "Token export follows backward, not the optimizer step; native completion needs separate evidence.",
             "Only the retained prefix is checked; missing journal tails are not detectable.",

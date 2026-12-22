@@ -208,8 +208,22 @@ requests whose worker load generations stayed unchanged. It binds changed
 worker samples to this run's observed trainer broadcast by checkpoint path and
 full source-byte identity. Missing, duplicate or ambiguous joins fail explicitly.
 All-false masks are recorded without stopping capture, but unsupported shipped
-samples fail verification. Use whole, untruncated single-sequence token matches;
-batch steps must match the run-specific token-export steps.
+samples fail verification. Each contiguous sampled span must match a complete
+sampler response, including its exact preceding prompt tokens and FP32 sampling
+logprobs. This covers renderer multi-turn branches whose earlier completions
+remain context for later turns. Missing spans, altered masks or prompt prefixes,
+and ambiguous worker generations fail. Masking an arbitrary subset of a single
+response is not supported. Adjacent responses require separating context tokens;
+otherwise their mask spans merge and fail the complete-response match. Use a
+nonempty environment name when samples end in masked context, so the exporter
+can distinguish that context from padding.
+
+The native trainer records sample preparation before packing, checking that its
+tokens, mask and sampling logprobs are the exact prefix selected by `seq_len`.
+Truncated trainer exports require this evidence; an unexplained partial export
+fails. The exporter splits packed sequences and removes only actual padding.
+Batch steps must match the run-specific token-export steps. These checks observe
+the authored truncation behavior; they do not choose a different context limit.
 
 Success means `observed_sampler_to_trainer_token_flow` for the retained prefix.
 Token export follows backward but precedes the optimizer step. The observer

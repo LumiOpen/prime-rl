@@ -70,11 +70,11 @@ def sample():
     )
 
 
-def record_batch(step, samples):
+def record_batch(step, samples, exported=None):
     wire = msgspec.msgpack.encode(TrainingBatch(examples=samples, step=step))
     obs.observe_batch("batch_sent", wire, f"run/rollouts/step_{step}/train_rollouts.bin")
     obs.observe_batch("batch_received", wire, f"run/rollouts/step_{step}/train_rollouts.bin")
-    for idx, s in enumerate(samples):
+    for idx, s in enumerate(samples if exported is None else exported):
         obs.observe_export(
             {
                 "step": step,
@@ -90,7 +90,7 @@ def record_batch(step, samples):
         )
 
 
-def record_request(worker, s, identity="r1", change_during_request=False, consistency=None):
+def record_request(worker, s, identity="r1", change_during_request=False, consistency=None, prompt_len=2):
     class Engine:
         async def collective_rpc(self, method):
             assert method == "rl_observation_state"
@@ -98,12 +98,16 @@ def record_request(worker, s, identity="r1", change_during_request=False, consis
 
     async def run():
         engine = Engine()
-        request = SimpleNamespace(stream=False, features=None, token_ids=s.token_ids[:2], cache_salt="1")
+        request = SimpleNamespace(stream=False, features=None, token_ids=s.token_ids[:prompt_len], cache_salt="1")
         context = await obs.request_started(engine, request, identity, consistency=consistency)
         if change_during_request:
             worker._prime_rl_observation = {**worker._prime_rl_observation, "generation": 999}
         result = SimpleNamespace(
-            token_ids=s.token_ids[2:], logprobs=[{s.token_ids[2]: SimpleNamespace(logprob=s.logprobs[2])}]
+            token_ids=s.token_ids[prompt_len:],
+            logprobs=[
+                {token: SimpleNamespace(logprob=value)}
+                for token, value in zip(s.token_ids[prompt_len:], s.logprobs[prompt_len:], strict=True)
+            ],
         )
         await obs.request_completed(engine, context, SimpleNamespace(outputs=[result]))
 
@@ -228,6 +232,182 @@ def test_real_serialized_batch_matches_request_and_consumed_updated_tokens(obser
     assert result["completed_run"] is False
     assert result["optimizer_steps_verified"] is False
     assert result["joined_samples"][0]["step"] == 3
+
+
+def rendered_two_turns():
+    from renderers.default import DefaultRenderer
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+    from verifiers.v1 import Trace
+    from verifiers.v1.clients.train import response_from_generate
+    from verifiers.v1.graph import prepare_turn
+    from verifiers.v1.types import UserMessage
+
+    from prime_rl.orchestrator.trajectories import trace_to_samples
+
+    vocab = {word: index for index, word in enumerate("[UNK] user assistant one answer done two again".split())}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = (
+        "{% for message in messages %}{{ message['role'] + ' ' + message['content'] + ' ' }}{% endfor %}"
+        "{% if add_generation_prompt %}assistant {% endif %}"
+    )
+    renderer = DefaultRenderer(tokenizer)
+    trace = Trace(task={"type": "Synthetic", "data": {"idx": 0, "prompt": []}})
+    messages, requests = [], []
+    for index, word in enumerate(["one", "two"]):
+        messages.append(UserMessage(content=word))
+        pending = prepare_turn(trace, messages)
+        rendered = renderer.render([m.model_dump(exclude_none=True) for m in messages], add_generation_prompt=True)
+        generated = [4, 5] if index == 0 else [7, 5]
+        response = response_from_generate(
+            {
+                "prompt_ids": rendered.token_ids,
+                "completion_ids": generated,
+                "completion_logprobs": [-0.125, -0.25],
+                "prompt_attribution": rendered,
+                "content": "answer done" if index == 0 else "again done",
+            },
+            "synthetic",
+        )
+        pending.commit(response)
+        messages.append(response.message)
+        size = len(rendered.token_ids)
+        requests.append(
+            (
+                TrainingSample(
+                    token_ids=rendered.token_ids + generated,
+                    mask=[False] * size + [True] * 2,
+                    logprobs=[0.0] * size + [-0.125, -0.25],
+                    temperatures=[1.0] * (size + 2),
+                    env_name="synthetic",
+                ),
+                size,
+            )
+        )
+    samples = trace_to_samples(trace, env_name="synthetic")
+    assert len(samples) == 1 and trace.num_turns == 2
+    samples[0].temperatures = [1.0] * len(samples[0].token_ids)
+    samples[0].advantages = [1.0] * len(samples[0].token_ids)
+    return samples[0], requests
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "whole",
+        "completion_cut",
+        "context_cut",
+        "changed_generation",
+        "bad_prompt",
+        "bad_mask",
+        "bad_logprob",
+        "missing_preparation",
+        "wrong_export",
+    ],
+)
+def test_renderer_multi_turn_training_and_explicit_truncation(observed, tmp_path, monkeypatch, case):
+    from prime_rl.trainer.batch import prepare_sample
+
+    worker, model, _ = model_worker(tmp_path)
+    reload_broadcast(worker, model, 1)
+    s, requests = rendered_two_turns()
+    for index, (request_sample, prompt_len) in enumerate(requests):
+        if case == "changed_generation" and index == 1:
+            reload_broadcast(worker, model, 2)
+        record_request(worker, request_sample, identity=f"turn-{index}", prompt_len=prompt_len)
+    if case == "bad_prompt":
+        s.token_ids[5] += 100
+    elif case == "bad_mask":
+        s.mask[5] = True
+    elif case == "bad_logprob":
+        s.logprobs[-1] += 0.125
+    limit = {"completion_cut": 9, "context_cut": 7, "missing_preparation": 9, "wrong_export": 9}.get(case, 10)
+    if case == "missing_preparation":
+        with monkeypatch.context() as disabled:
+            disabled.delenv(obs.ENV)
+            prepared = prepare_sample(s, limit)
+    else:
+        prepared = prepare_sample(s, limit)
+    wire = msgspec.msgpack.encode(TrainingBatch(examples=[s], step=3))
+    obs.observe_batch("batch_sent", wire, "run/rollouts/step_3/train_rollouts.bin")
+    obs.observe_batch("batch_received", wire, "run/rollouts/step_3/train_rollouts.bin")
+    if case == "wrong_export":
+        prepared.input_ids[-1] += 100
+    obs.observe_export(
+        {
+            "step": 3,
+            "export_step": 3,
+            "rank": 0,
+            "micro_step": 0,
+            "export_sequence_idx": 0,
+            "run_id": "test-run",
+            "token_ids": prepared.input_ids,
+            "loss_mask": prepared.loss_mask,
+            "inference_logprobs": prepared.inference_logprobs,
+        }
+    )
+    if case.startswith("bad_") or case in {"missing_preparation", "wrong_export"}:
+        with pytest.raises(ValueError, match="sampler evidence|exactly cover"):
+            obs.verify(observed)
+        return
+    result = obs.verify(observed)
+    assert result["samples_from_observed_trainer_reload"] == 1
+    joined = result["joined_samples"][0]
+    assert joined["request_ids"] == ["turn-0", "turn-1"]
+    assert len(joined["sampling_spans"]) == 2
+    assert joined["trainer_tokens"] == limit
+    assert joined["trainer_supervised_tokens"] == sum(s.mask[:limit])
+    assert joined["trainer_broadcast_steps"] == ([1, 2] if case == "changed_generation" else [1])
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_legacy_whole_sequence_journal_requires_exact_export(observed, tmp_path, monkeypatch, truncated):
+    worker, model, _ = model_worker(tmp_path)
+    reload_broadcast(worker, model, 1)
+    s = sample()
+    s.token_ids.append(4)
+    s.mask.append(True)
+    s.logprobs.append(-0.25)
+    s.temperatures.append(1.0)
+    record_request(worker, s)
+    current_identity = obs.sample_identity
+
+    def legacy_identity(*args):
+        return {key: value for key, value in current_identity(*args).items() if key != "sampling_spans"}
+
+    monkeypatch.setattr(obs, "sample_identity", legacy_identity)
+    exported = copy.deepcopy(s)
+    if truncated:
+        for name in ("token_ids", "mask", "logprobs", "temperatures"):
+            getattr(exported, name).pop()
+    record_batch(3, [s], exported=[exported])
+    if truncated:
+        with pytest.raises(ValueError, match="exactly cover"):
+            obs.verify(observed)
+    else:
+        joined = obs.verify(observed)["joined_samples"][0]
+        assert joined["observed_trainer_reload"] and joined["sampling_spans"] is None
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_preparation_receipts_collapse_only_identical_payloads(observed, tmp_path, ambiguous):
+    from prime_rl.trainer.batch import prepare_sample
+
+    worker, model, _ = model_worker(tmp_path)
+    reload_broadcast(worker, model, 1)
+    s = sample()
+    s.advantages = [1.0] * len(s.token_ids)
+    record_request(worker, s)
+    prepare_sample(s, 3)
+    prepare_sample(s, 4 if ambiguous else 3)
+    record_batch(3, [s])
+    if ambiguous:
+        with pytest.raises(ValueError, match="ambiguous observed trainer preparation"):
+            obs.verify(observed)
+    else:
+        assert obs.verify(observed)["samples_from_observed_trainer_reload"] == 1
 
 
 def test_multiple_updates_join_each_actual_wire_batch(observed, tmp_path):

@@ -269,5 +269,7 @@ Per-engine request-drain reload and terminal proofs remain mandatory. A failure
 in any service stops the attempt; services shut down intentionally only after
 trainer/orchestrator closure is verified. See
 [`configs/prelude/run3-services`](../../../configs/prelude/run3-services/README.md)
-for the bounded test and separately named proposed full mix. NCCL, resume and
-unqualified multi-turn/truncation cases are not enabled by adding services.
+for the bounded test and separately named proposed full mix. NCCL and resume
+remain unsupported. Multi-turn and truncation token-flow checks require matching per-turn sampler
+spans and explicit native trainer preparation receipts. Adding services does not
+qualify renderer behavior, numerical correctness or the historical recipe at a site.

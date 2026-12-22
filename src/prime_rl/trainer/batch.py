@@ -6,6 +6,7 @@ import numpy as np
 
 from prime_rl.trainer.utils import balanced_partition
 from prime_rl.transport.types import EncodedTensor, MicroBatch, RoutedExperts, TrainingSample
+from prime_rl.utils.rl_observation import observe_prepared_sample
 
 # Backfill value per component weight stream when a packed sample doesn't
 # carry it: absent rl means weight 1.0 on the loss mask, absent ce/ref_kl
@@ -192,6 +193,7 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
         )
     assert len(env_names) == len(input_ids), f"env_names: {len(env_names)}, input_ids: {len(input_ids)}"
 
+    observe_prepared_sample(training_example, input_ids, loss_mask, inference_logprobs, seq_len)
     return MicroBatch(
         input_ids=input_ids,
         advantages=advantages,
