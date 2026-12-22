@@ -1,0 +1,8 @@
+# Five-update NCCL services experiment; see ../README.md.
+type = "multi_node"
+num_train_nodes = 1
+gpus_per_node = 4
+num_infer_nodes = 1
+num_infer_replicas = 2
+policy_replicas_per_node = 2
+orchestrator_on_inference = true

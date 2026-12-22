@@ -459,5 +459,15 @@ and sampler profiles, an unquantized trainer/orchestrator transfer contract and
 client transport from `orchestrator.weight_broadcast`; do not add a second knob.
 Bind the same trainer-zero host and port in both components. Each TP1 engine
 sees one GPU at local device zero and owns receiver rank `replica_index + 1`.
-Start with `run3-services/nccl-policy-test` before adding the judge or scaling.
+Use `run3-services/nccl-policy-test` for a model that fits one trainer device.
+`run3-services/nccl-services-test` authors four trainer ranks, two isolated
+policy engines and a TP1/DP1 judge with five updates for the bounded Prelude9B
+candidate. It needs three distinct hosts assigned four devices each; unused
+devices on the policy/judge hosts do not become trainer devices. The present
+launcher rejects colocating trainer, policy and judge roles on the same host,
+even when explicit disjoint devices would fit. Policy replicas may share their
+policy host. These are separate qualification inputs: the services candidate
+intentionally combines four-way trainer sharding and the judge, and success on
+the small policy-only model does not qualify it. Preparation does not establish
+full-model memory fit.
 CPU preparation and stream tests do not qualify an actual GPU runtime.

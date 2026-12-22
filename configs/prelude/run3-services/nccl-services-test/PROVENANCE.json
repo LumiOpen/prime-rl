@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "purpose": "New native NCCL bounded services experiment",
+  "derived_from": "configs/prelude/run3-services/bounded-test",
+  "parent_selection": "Explicit POLICY_MODEL binding; no automatic historical ancestry or optimizer recovery",
+  "simulation": null,
+  "historical_replay": false,
+  "gpu_execution_qualified": false,
+  "numerical_qualification": "unassessed",
+  "recipe": {
+    "updates": 5,
+    "trainer_ranks": 4,
+    "policy_replicas": 2,
+    "policy_tp": 1,
+    "policy_dp": 1,
+    "judge_tp": 1,
+    "judge_dp": 1,
+    "environment_arms": [
+      "english-math",
+      "judge-eu31-think"
+    ],
+    "role_hosts": 3,
+    "assigned_gpus_per_host": 4
+  },
+  "explicit_changes": [
+    "Four assigned GPUs on each of three hosts instead of two, preserving the distinct trainer/policy/judge host layout",
+    "Four trainer ranks instead of two; matched orchestrator worker count",
+    "Five updates instead of two, retaining the original batch/group/context settings",
+    "Matching explicit unquantized NCCL transport instead of filesystem policy weights",
+    "Omit unconsumed inference launcher GPU/router/backend declarations; retain its standalone single_node server entrypoint",
+    "New experiment name and explicit trainer-zero rendezvous binding"
+  ],
+  "placement_limits": [
+    "One task per distinct physical host; trainer/policy/judge roles cannot share a host",
+    "Homogeneous four-device reservation; trainer uses four, policy host uses two, judge uses one",
+    "Ordinary AdamW has no CPU offload; actual model memory fit remains a runtime qualification"
+  ]
+}

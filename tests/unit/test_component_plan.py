@@ -194,12 +194,21 @@ def test_prepared_nccl_requires_explicit_matched_transport_and_native_profile(na
         assert effective["trainer"]["model"]["reduce_dtype"] == "float32"
 
 
-def test_actual_nccl_example_prepares_two_receivers_without_a_judge(tmp_path):
-    example = Path(__file__).parents[2] / "configs/prelude/run3-services/nccl-policy-test"
+@pytest.mark.parametrize("example_name,trainer_ranks", [("nccl-policy-test", 1), ("nccl-services-test", 4)])
+def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trainer_ranks):
+    example = Path(__file__).parents[2] / "configs/prelude/run3-services" / example_name
     bindings = json.loads((example / "bindings.example.json").read_text())
     for key in bindings:
         if key.endswith("_SHA256"):
             bindings[key] = "a" * 64
+    bindings.update(POLICY_MODEL="/models/policy", TRAINER_ZERO_HOST="trainer")
+    if trainer_ranks == 4:
+        bindings.update(
+            JUDGE_MODEL="/models/judge",
+            JUDGE_URL="http://judge:8100",
+            ROLLOUT_URL_01="http://policy:8000/v1",
+            ROLLOUT_URL_02="http://policy:8001/v1",
+        )
     paths = tmp_path / "paths.json"
     paths.write_text(json.dumps(bindings))
     output = tmp_path / "prepared"
@@ -207,11 +216,28 @@ def test_actual_nccl_example_prepares_two_receivers_without_a_judge(tmp_path):
         **{name: example / (name + ".toml") for name in ("trainer", "orchestrator", "inference", "deployment")},
         bindings=paths,
         output=output,
+        **({"judge": example / "judge.toml"} if trainer_ranks == 4 else {}),
     )
     plan = report["plan"]
     assert plan["nccl"]["inference_world_size"] == 2
-    assert plan["max_steps"] == 5 and "judge" not in plan
+    assert plan["max_steps"] == 5 and ("judge" in plan) == (trainer_ranks == 4)
+    assert plan["trainer_world_size"] == plan["gpus_per_node"] == trainer_ranks
+    assert plan["nodes"] == 3
     assert len(plan["policies"]) == 2
+    files = {name: (output / name).read_bytes() for name in report["files"]}
+    assert decode_plan(report, files, output, expected_producer=producer_context()) == plan
+    if trainer_ranks == 4:
+        assert plan["tasks"][0]["trainer_ranks"] == [0, 1, 2, 3]
+        assert [policy["task"] for policy in plan["policies"]] == [1, 1]
+        assert [policy["gpu"] for policy in plan["policies"]] == [0, 1]
+        assert [policy["port"] for policy in plan["policies"]] == [8000, 8001]
+        assert plan["judge"]["task"] == 2 and plan["judge"]["gpus"] == 1
+        effective = tomllib.loads(files["trainer.effective.toml"].decode())
+        assert effective["model"]["optimization_dtype"] == effective["model"]["reduce_dtype"] == "float32"
+        assert effective["model"]["optim_cpu_offload"] is False
+        assert effective["model"]["compute_dtype"] == "bfloat16"
+        assert effective["model"]["ac"]["freq"] == 1
+        assert effective["optim"]["type"] == "adamw"
     assert json.loads((example / "PROVENANCE.json").read_text())["simulation"] is None
 
 
