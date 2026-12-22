@@ -24,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import tomli_w
@@ -192,6 +194,8 @@ class Orchestrator:
         self.eval_source = None
         self.lora_name = None
         self.resume_step = None
+        self.recovery = None
+        self.recovery_env_info = None
         self.lag_task = None
 
     # ── lifecycle ──────────────────────────────────────────────────────────
@@ -200,6 +204,9 @@ class Orchestrator:
         """Install envs, load models/pools, resume from checkpoint, and
         construct the pipeline components."""
         config = self.config
+        from prime_rl.utils.checkpoint_recovery import context, environment_info, restore_step
+
+        self.recovery = context(config, "orchestrator")
         if self.request_drain:
             from prime_rl.utils.rl_observation import require_request_consistency_observation
 
@@ -283,6 +290,8 @@ class Orchestrator:
             )
             get_logger().success("Eval environment(s) ready")
 
+        self.recovery_env_info = await environment_info(self.recovery, self.train_envs)
+        self.resume_step = restore_step(self.recovery)
         if config.ckpt is not None and config.ckpt.resume_step is not None and self.ckpt_manager is not None:
             if config.ckpt.resume_step == -1:
                 self.resume_step = resolve_latest_ckpt_step(self.ckpt_manager.ckpt_dir)
@@ -329,11 +338,20 @@ class Orchestrator:
 
         loaded_train_source_state: dict | None = None
         if self.resume_step is not None and self.ckpt_manager is not None:
-            loaded_train_source_state = self.ckpt_manager.load(self.progress, step=self.resume_step)
+            if restore_step(self.recovery) is not None:
+                retained = self.recovery["document"]["restore"]
+                loaded_train_source_state = self.ckpt_manager.load_from_path(
+                    self.progress, Path(retained["orchestrator"]["artifact"]["pin"]["path"])
+                )
+            else:
+                loaded_train_source_state = self.ckpt_manager.load(self.progress, step=self.resume_step)
             # The checkpoint finished step ``resume_step``; resume at the next step. Derive the step
             # from ``resume_step`` (not the loaded progress.step) so it stays coordinated with the
             # trainer even when ``ckpt.skip_progress`` left the counter unrestored.
-            self.progress.step = self.resume_step + 1
+            if restore_step(self.recovery) is None:
+                self.progress.step = self.resume_step + 1
+            elif self.progress.step != self.resume_step + 1:
+                raise ValueError("Loaded recovery orchestrator Progress has a different next step")
             get_logger().info(f"Resuming orchestrator from checkpoint step {self.resume_step}")
         else:
             get_logger().info("Training from scratch")
@@ -359,7 +377,12 @@ class Orchestrator:
         exclude_tasks = load_exclude_tasks(config.exclude_tasks_path) if config.exclude_tasks_path is not None else None
         self.train_source = TrainSource(self.train_envs, seed=config.seed, exclude_tasks=exclude_tasks)
         if loaded_train_source_state is not None:
-            self.train_source.load_state_dict(loaded_train_source_state)
+            if restore_step(self.recovery) is not None:
+                from prime_rl.utils.checkpoint_recovery import orchestrator_restored
+
+                orchestrator_restored(self.recovery, self.train_source, loaded_train_source_state, self.progress)
+            else:
+                self.train_source.load_state_dict(loaded_train_source_state)
             get_logger().info("Restored TrainSource cursors and RNG state from checkpoint")
         self.eval_source: EvalSource | None = (
             EvalSource(
@@ -510,13 +533,14 @@ class Orchestrator:
             # ``progress.step`` points at the next (unshipped) step; the last finished step is
             # ``progress.step - 1``. Checkpoint it as ``step_{progress.step - 1}`` (no-op before the
             # first ship).
-            if self.ckpt_manager is not None and self.progress.step > 1:
+            if self.ckpt_manager is not None and self.progress.step > 1 and (clean_exit or self.recovery is None):
                 self.progress.step -= 1
                 get_logger().info("Writing final checkpoint")
                 self.ckpt_manager.save(
                     self.progress,
                     step=self.progress.step,
                     train_source_state=self.train_source.state_dict(),
+                    **({"recovery": self.recovery, "env_info": self.recovery_env_info} if self.recovery else {}),
                 )
             await self.stop()
             if clean_exit:
@@ -917,9 +941,10 @@ class Orchestrator:
         t = time.perf_counter()
         await asyncio.to_thread(
             self.ckpt_manager.save,
-            self.progress,
+            replace(self.progress),
             step,
             self.train_source.state_dict(),
+            **({"recovery": self.recovery, "env_info": self.recovery_env_info} if self.recovery else {}),
         )
         return time.perf_counter() - t
 

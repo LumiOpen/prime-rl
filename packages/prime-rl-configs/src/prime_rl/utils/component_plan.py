@@ -170,7 +170,7 @@ def _loopback(host):
         return False
 
 
-def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict, dict]:
+def resolve_plan(documents: dict[str, dict], run_dir: Path, *, recovery=None) -> tuple[dict, dict, dict]:
     """Resolve native configs and derive logical tasks; no files, processes or GPU discovery."""
     run_dir = _absolute(run_dir)
     classes = kinds({name + ".template.toml": b"" for name in documents}, KINDS)
@@ -456,6 +456,10 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     if judge_plan is not None:
         plan["judge"] = judge_plan
         plan["tasks"].append({"task": judge_plan["task"], "role": "judge", "trainer_ranks": []})
+    if recovery is not None:
+        from prime_rl.utils.recovery_plan import validate_recovery
+
+        plan["recovery"] = validate_recovery(recovery, configs, effective, plan)
     return submitted, effective, plan
 
 
@@ -631,12 +635,17 @@ def decode_plan(
         f"Component producer context differs: {differences}; use the selected native source and serializer runtime",
     )
     documents, used = _bind_sources(files)
-    submitted, effective, plan = resolve_plan(documents, run_dir)
+    recovery = (
+        json.loads(files["recovery.json"], object_pairs_hook=_unique_object) if "recovery.json" in files else None
+    )
+    submitted, effective, plan = resolve_plan(documents, run_dir, recovery=recovery)
     replicas = replica_configs(submitted, plan)
     names = {"bindings.json"} | {
         name + suffix for name in kinds(files, KINDS) for suffix in (".template.toml", ".toml", ".effective.toml")
     }
     names.update(replicas)
+    if recovery is not None:
+        names.add("recovery.json")
     if "parent.json" in files:
         names.add("parent.json")
         if "judge.template.toml" in files:
@@ -666,7 +675,9 @@ def decode_plan(
     return plan
 
 
-def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output, *, pin_parent=False, judge=None):
+def prepare_plan(
+    trainer, orchestrator, inference, deployment, bindings, output, *, pin_parent=False, judge=None, recovery=None
+):
     """Write a schema-2 config bundle; optional parent inventory reads only local files."""
     output = Path(os.path.abspath(output))
     if output.exists() or output.is_symlink():
@@ -679,7 +690,15 @@ def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output,
         files["judge.template.toml"] = judge.read_bytes()
     files["bindings.json"] = bindings.read_bytes()
     documents, used = _bind_sources(files)
-    submitted, effective, plan = resolve_plan(documents, output / "run")
+    recovery_document = None
+    if recovery is not None:
+        from prime_rl.utils.checkpoint_recovery import prepare_document
+
+        _need(pin_parent, "Recovery requires --pin-parent")
+        _need(output == output.resolve(), "Recovery output must use a canonical path")
+        recovery_document = prepare_document(recovery)
+        files["recovery.json"] = (json.dumps(recovery_document, sort_keys=True, indent=2) + "\n").encode()
+    submitted, effective, plan = resolve_plan(documents, output / "run", recovery=recovery_document)
     values = json.loads(files["bindings.json"], object_pairs_hook=_unique_object)
     files["bindings.json"] = (json.dumps(values, sort_keys=True, indent=2) + "\n").encode()
     for name in kinds(files, KINDS):

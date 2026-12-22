@@ -299,9 +299,12 @@ def prepare_run(directory):
 
 def join_completion(rows, observation_id, configured, runtime=None, *, rank_owners=None):
     """Join actual post-optimizer and final-save events, without inspecting tensors."""
+    from prime_rl.utils.checkpoint_recovery import first_step
+
     need(rows and all(row["observation_id"] == observation_id for row in rows), "Wrong observation identity")
     relevant = [row for row in rows if row["event"].startswith("prepared_trainer_")]
     ranks, steps = configured["trainer_ranks"], configured["max_steps"]
+    start = first_step(configured)
     need(
         ranks and ranks == list(range(len(ranks))) and type(steps) is int and steps > 0,
         "Invalid configured update horizon or ranks",
@@ -335,7 +338,7 @@ def join_completion(rows, observation_id, configured, runtime=None, *, rank_owne
         rank_rows.sort(key=lambda row: row["sequence"])
         expected = (
             ["prepared_trainer_started"]
-            + ["prepared_trainer_optimizer_step"] * steps
+            + ["prepared_trainer_optimizer_step"] * (steps - start + 1)
             + ["prepared_trainer_final_checkpoint", "prepared_trainer_final_export"]
         )
         need(
@@ -371,7 +374,7 @@ def join_completion(rows, observation_id, configured, runtime=None, *, rank_owne
             )
         step_rows = rank_rows[1:-2]
         need(
-            [row["payload"].get("step") for row in step_rows] == list(range(1, steps + 1)),
+            [row["payload"].get("step") for row in step_rows] == list(range(start, steps + 1)),
             f"Rank {rank} optimizer steps differ from the configured horizon",
         )
         for row in step_rows:
@@ -388,7 +391,10 @@ def join_completion(rows, observation_id, configured, runtime=None, *, rank_owne
         saves.append(
             {"rank": rank, "step": steps, "checkpoint_receipt": ckpt["receipt"], "export_receipt": export["receipt"]}
         )
-    return {"status": "observed_optimizer_steps", "steps": steps, "ranks": ranks, "receipts": updates}, saves
+    result = {"status": "observed_optimizer_steps", "steps": steps, "ranks": ranks, "receipts": updates}
+    if start > 1:
+        result.update(first_step=start, attempt_updates=steps - start + 1)
+    return result, saves
 
 
 def stat_snapshot(report):
@@ -427,6 +433,8 @@ class CompletionInspector:
 
 
 def collect_completion(report, lifecycle, *, rank_owners=None, observation=None):
+    from prime_rl.utils.checkpoint_recovery import first_step, join_recovery
+
     need(
         lifecycle["outcome"] == "awaiting_independent_completion_checks"
         and lifecycle["native_exit_code"] == 0
@@ -456,7 +464,8 @@ def collect_completion(report, lifecycle, *, rank_owners=None, observation=None)
     )
     report["observation"] = observation
     need(
-        {row["step"] for row in observation["joined_samples"]} == set(range(1, report["configured"]["max_steps"] + 1)),
+        {row["step"] for row in observation["joined_samples"]}
+        == set(range(first_step(report["configured"]), report["configured"]["max_steps"] + 1)),
         "Closed observation does not cover every configured training step",
     )
     report["updates"], report["final_saves"] = join_completion(
@@ -469,6 +478,9 @@ def collect_completion(report, lifecycle, *, rank_owners=None, observation=None)
     from prime_rl.utils.native_bf16_completion import join_native_completion
 
     report["native_bf16"] = join_native_completion(read_journals(report["observation_directory"]), report["configured"])
+    recovery = join_recovery(read_journals(report["observation_directory"]), report["configured"])
+    if recovery is not None:
+        report["recovery"] = recovery
     from prime_rl.utils.nccl_observation import verify_transfers
 
     transfers = verify_transfers(

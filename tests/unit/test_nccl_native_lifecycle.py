@@ -4,11 +4,13 @@ CUDA, vLLM's collective/loader hooks and numerical provider installation are
 declared CPU boundaries. This tests ownership and completion, not GPU arithmetic.
 """
 
+import ast
 import asyncio
 import copy
 import json
 import multiprocessing
 import os
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -26,7 +28,7 @@ from tests.unit.test_native_bf16 import completion_rows
 from tests.unit.test_rl_observation import record_batch, sample
 
 
-def cpu_policy(parent, root, index, options, template, wire, results):
+def cpu_policy(parent, root, index, options, template, wire, results, retained_step=0):
     """Import production worker classes with only unavailable hardware ports supplied."""
     import logging
     import sys
@@ -192,7 +194,7 @@ def cpu_policy(parent, root, index, options, template, wire, results):
         for step in (0, 1):
             transfer = await asyncio.to_thread(
                 nccl.wait_transfer_for_step,
-                root / "run/broadcasts" / f"step_{step}",
+                root / "run/broadcasts" / f"step_{step + retained_step}",
                 observation_id=os.environ[obs.ID_ENV],
                 timeout=10,
             )
@@ -201,7 +203,7 @@ def cpu_policy(parent, root, index, options, template, wire, results):
                 transfer["directory"],
                 transfer["descriptor"]["transfer_id"],
                 transfer["descriptor_sha256"],
-                step,
+                step + retained_step,
                 step,
             )
             await gate.reload(request)
@@ -253,7 +255,8 @@ def cpu_policy(parent, root, index, options, template, wire, results):
     asyncio.run(run())
 
 
-def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retained_step", [0, 3])
+def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeypatch, retained_step):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv(obs.ENV, str(tmp_path / "journals"))
     identity = str(uuid.uuid4())
@@ -279,6 +282,26 @@ def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeyp
     (parent / "config.json").write_text('{"model_type":"qwen3","num_hidden_layers":1}')
     trainer["state"].update(pid=os.getpid())
     trainer["state"]["load"].update(pid=os.getpid(), parent=obs.checkpoint_manifest(parent), observation_id=identity)
+    recovery_document = {
+        "restore": {
+            "step": retained_step,
+            "trainer": {
+                "receipt": {
+                    "receipt": "cpu-retained-checkpoint",
+                    "payload": {"evidence": {"scope": "CPU trainer control fixture"}},
+                }
+            },
+        }
+    }
+    if retained_step:
+        trainer["step"] = retained_step
+        trainer["state"]["load"].update(
+            kind="native_trainer_restored_checkpoint",
+            checkpoint_step=retained_step,
+            source_receipt="cpu-retained-checkpoint",
+            evidence={"scope": "CPU trainer control fixture"},
+            recovery_sha256=obs.digest(recovery_document),
+        )
     trainer["state"]["blas"].update(pid=os.getpid(), load=trainer["state"]["load"])
     obs.emit("prepared_trainer_started", rank=0, world_size=1, parent=str(parent))
     emit_native("native_bf16_trainer_loaded", **trainer)
@@ -286,7 +309,8 @@ def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeyp
     wires, results = [context.Queue() for _ in range(2)], [context.Queue() for _ in range(2)]
     processes = [
         context.Process(
-            target=cpu_policy, args=(parent, tmp_path, index, options, sampler_template, wires[index], results[index])
+            target=cpu_policy,
+            args=(parent, tmp_path, index, options, sampler_template, wires[index], results[index], retained_step),
         )
         for index in range(2)
     ]
@@ -302,48 +326,60 @@ def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeyp
             for wire in wires:
                 wire.put(array.copy())
 
+    sender_path = Path(__file__).parents[2] / "src/prime_rl/trainer/rl/broadcast/nccl.py"
+    method = next(
+        node
+        for node in ast.walk(ast.parse(sender_path.read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "_native_broadcast"
+    )
+    scope = {
+        "time": time,
+        "create_transfer": nccl.create_transfer,
+        "sender_go": nccl.sender_go,
+        "sender_completed": nccl.sender_completed,
+        "NCCLStreamDigest": NCCLStreamDigest,
+        "torch": NS(cuda=NS(synchronize=lambda device: None)),
+    }
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(sender_path), "exec"), scope)
+
+    def broadcast_weights(model, absolute_step, hasher):
+        broadcast_integer(2, Sender())
+        for name, tensor in weights.items():
+            broadcast_state_dict({name: tensor + absolute_step - retained_step + 1}, Sender(), hasher)
+
+    sender = NS(
+        world=NS(is_master=True, world_size=1),
+        native_schema=nccl.parent_schema(parent),
+        config=NS(inference_world_size=2, timeout=10),
+        multi_run_manager=NS(used_idxs=[0], ready_to_update={0: True}, idx_2_id={0: "test-run"}),
+        nccl_broadcast_sender=NS(communicator=Sender(), broadcast_weights=broadcast_weights),
+    )
     # Supply the BF16 buffer interpretation at the receiver's transport boundary.
     transfers = []
     try:
         for step in (0, 1):
-            directory = tmp_path / "run/broadcasts" / f"step_{step}"
-            transfer = nccl.create_transfer(
-                directory,
-                step=step,
-                optimizer_steps_completed=step,
-                receiver_count=2,
-                frame_count=2,
-                schema=nccl.parent_schema(parent),
+            directory = tmp_path / "run/broadcasts" / f"step_{step + retained_step}"
+            scope["_native_broadcast"](
+                sender, NS(config=NS(num_hidden_layers=1)), step + retained_step, [(0, directory)], step
             )
+            transfer = nccl.transfer_for_step(directory, observation_id=identity)
             transfers.append(transfer)
-            (directory / "STABLE").touch()
-            ready = nccl.sender_go(transfer, 10)
-            hasher = NCCLStreamDigest(transfer["descriptor"]["transfer_id"], 2, nccl.parent_schema(parent))
-            broadcast_integer(2, Sender())
-            for name, tensor in weights.items():
-                broadcast_state_dict({name: tensor + step + 1}, Sender(), hasher)
-            completion, receipt = nccl.sender_completed(transfer, hasher.finish(), ready, 0.1)
-            obs.emit(
-                "trainer_transfer",
-                transfer=transfer,
-                completion=completion,
-                sender_receipt=receipt,
-                run_id="test-run",
-                run_directory=str(tmp_path / "run"),
-                step=step,
-            )
             batch = []
             for result in results:
                 kind, generation, sampled = result.get(timeout=10)
                 assert kind == "sample" and generation == step + 1
                 batch.append(sampled)
-            record_batch(step + 1, batch)
+            record_batch(step + retained_step + 1, batch)
             for event in ("forward_start", "forward_end", "optimizer_start", "optimizer_complete"):
                 emit_native(
                     "native_bf16_trainer_" + event,
-                    **{**trainer, "step": step + 1, "micro_step": 0 if event.startswith("forward") else None},
+                    **{
+                        **trainer,
+                        "step": step + retained_step + 1,
+                        "micro_step": 0 if event.startswith("forward") else None,
+                    },
                 )
-            obs.emit("prepared_trainer_optimizer_step", rank=0, world_size=1, step=step + 1)
+            obs.emit("prepared_trainer_optimizer_step", rank=0, world_size=1, step=step + retained_step + 1)
         for result in results:
             kind, payload = result.get(timeout=10)
             assert kind == "closed"
@@ -366,8 +402,8 @@ def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeyp
     save_file(weights, export / "model.safetensors")
     (export / "config.json").write_text("{}")
     for kind, path in (("checkpoint", checkpoint), ("export", export)):
-        obs.emit("prepared_trainer_final_" + kind, rank=0, world_size=1, step=2, path=str(path))
-    emit_native("native_bf16_trainer_closed", **{**trainer, "step": 2})
+        obs.emit("prepared_trainer_final_" + kind, rank=0, world_size=1, step=retained_step + 2, path=str(path))
+    emit_native("native_bf16_trainer_closed", **{**trainer, "step": retained_step + 2})
     handoff = tmp_path / "handoff.json"
     handoff.write_text('{"scope":"CPU lifecycle fixture, no GPU or training execution"}')
     report = {
@@ -382,7 +418,7 @@ def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeyp
         "observation_directory": str(tmp_path / "journals"),
         "runtime": None,
         "configured": {
-            "max_steps": 2,
+            "max_steps": retained_step + 2,
             "trainer_ranks": [0],
             "parent_directory": str(parent),
             "checkpoint_path": str(checkpoint),
@@ -392,6 +428,29 @@ def test_two_real_worker_processes_join_native_nccl_completion(tmp_path, monkeyp
         },
     }
     monkeypatch.delenv(obs.ID_ENV)
+    if retained_step:
+        # A partial two-update CPU trace exercises the unchanged real transfer
+        # path. The prepared recovery scope still requires >=3 remaining steps.
+        from prime_rl.utils.native_bf16_completion import join_native_completion
+
+        configured = report["configured"]
+        configured["recovery"] = recovery_document
+        rows = obs.read_journals(report["observation_directory"])
+        verified = obs.verify(report["observation_directory"], identity)
+        updates, _ = prepared.join_completion(rows, identity, configured)
+        native = join_native_completion(rows, configured)
+        joined = nccl.verify_transfers(rows, observation_id=identity)
+        assert updates["first_step"] == retained_step + 1 and updates["attempt_updates"] == 2
+        assert {sample["step"] for sample in verified["joined_samples"]} == {retained_step + 1, retained_step + 2}
+        descriptors = sorted(
+            (row["payload"]["transfer"]["descriptor"] for row in joined.values()), key=lambda value: value["step"]
+        )
+        assert [(value["step"], value["optimizer_steps_completed"], value["update_kind"]) for value in descriptors] == [
+            (retained_step, 0, "startup"),
+            (retained_step + 1, 1, "optimizer_update"),
+        ]
+        assert all(value["requested_generations"] == [1, 2] for value in native["replicas"].values())
+        return
     prepared.collect_completion(
         report,
         {

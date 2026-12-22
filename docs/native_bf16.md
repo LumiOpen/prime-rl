@@ -1,7 +1,7 @@
 # Native BF16 runtime
 
 `trainer.native_bf16` and `inference.native_bf16` are an experimental opt-in for
-ordinary filesystem RL. Both blocks must match; omission preserves the ordinary
+ordinary RL. Both blocks must match; omission preserves the ordinary
 default. The option uses the existing FA2 paged-KV gather adapter, process-lifetime
 `cublas` preference and explicit sampler torch-linear selection. It does not
 change optimizer, learning rate, loss, rewards, sampling, parent checkpoint,
@@ -11,7 +11,9 @@ The supported scope is dense HF Qwen3 on a pinned ROCm gfx90a or gfx942 runtime,
 sampler TP/DP/PP1, preserved HF operations, the existing sampler FP32 head,
 BF16 cache and no prefix caching, chunked prefill, quantization, LoRA or KV
 offload/transfer. The trainer uses HF FA2 without compilation, CP1, ordinary
-sampled data and token exports. Fresh single-run training is required.
+sampled data and token exports. Each prepared attempt uses a fresh output; the
+bounded [checkpoint recovery](checkpoint-recovery.md) route can explicitly load
+retained single-rank state into a new attempt.
 Select `weight_update_consistency = "request_drain"` explicitly. An authored
 async schedule is rejected; it is never converted silently.
 
@@ -62,8 +64,11 @@ only its first assigned GPU. Its CPU coordinator uses the local loopback `/v1`
 endpoint. This placement has no inter-host trainer collectives. Multiple trainer
 nodes require separate distributed runtime and numerical acceptance. The combined
 `RLConfig` BF16 path still requires a single-node deployment. Schema-2 refuses
-judge/teacher services, NCCL weight transport, inference replicas/TP/DP greater
-than one, CP/EP greater than one, multiple FSDP shard groups and resume.
+teacher services, policy TP/DP greater than one, CP/EP greater than one and
+multiple FSDP shard groups. Schema-2 services support fixed independent policy
+replicas, a frozen rubric judge and explicit native NCCL transport; see the
+[authored service recipes](../configs/prelude/run3-services/README.md).
+Recovery has its own narrower one-rank, no-judge boundary.
 
 The standalone inference entrypoint applies native skinny disable before importing
 the vLLM server, retaining the inherited value in the runtime-owned marker.

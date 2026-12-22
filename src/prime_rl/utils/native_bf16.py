@@ -209,7 +209,7 @@ class NativeBF16Process:
 
 
 class NativeBF16Trainer:
-    def __init__(self, config, model, world):
+    def __init__(self, config, model, world, *, restored=None):
         from flash_attn import flash_attn_func, flash_attn_varlen_func
         from transformers.modeling_flash_attention_utils import lazy_import_flash_attention
 
@@ -234,8 +234,10 @@ class NativeBF16Trainer:
             "parent": checkpoint_manifest(config.model.name),
             "observation_id": os.environ["PRIME_RL_OBSERVATION_ID"],
         }
+        if restored is not None:
+            self.load.update(restored)
         self.closed = False
-        self.observe("loaded", step=0)
+        self.observe("loaded", step=0 if restored is None else restored["checkpoint_step"])
 
     def observe(self, event, *, step, micro_step=None):
         require(
@@ -261,8 +263,8 @@ class NativeBF16Trainer:
         self.closed = True
 
 
-def trainer_runtime(config, model, world):
-    return NativeBF16Trainer(config, model, world) if config.native_bf16 is not None else None
+def trainer_runtime(config, model, world, *, restored=None):
+    return NativeBF16Trainer(config, model, world, restored=restored) if config.native_bf16 is not None else None
 
 
 def observe_trainer(runtime, event, *, step, micro_step=None):

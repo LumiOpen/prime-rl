@@ -49,6 +49,9 @@ def validate_functions(functions, options):
 
 
 def join_native_completion(rows, configured):
+    from prime_rl.utils.checkpoint_recovery import first_step
+    from prime_rl.utils.recovery_plan import digest
+
     options = configured.get("native_bf16")
     if options is None:
         require(not any(row["event"].startswith("native_bf16_") for row in rows), "Unauthored native BF16 receipts")
@@ -66,6 +69,7 @@ def join_native_completion(rows, configured):
             replicas[engine] = join_sampler_completion(group, configured, first["trainer_receipts"])
         return {"qualification": "unassessed", "replicas": replicas}
     steps, ranks = configured["max_steps"], configured["trainer_ranks"]
+    start = first_step(configured)
     trainer = [row for row in rows if row["event"].startswith("native_bf16_trainer_")]
     require({row["payload"]["rank"] for row in trainer} == set(ranks), "Native BF16 trainer ranks are incomplete")
     trainer_receipts, owners = [], set()
@@ -78,16 +82,26 @@ def join_native_completion(rows, configured):
         owners.update(identities)
         first = events[0]["payload"]
         require(
-            events[0]["event"] == "native_bf16_trainer_loaded" and first["step"] == 0,
+            events[0]["event"] == "native_bf16_trainer_loaded" and first["step"] == start - 1,
             "Native BF16 trainer was not installed before work",
         )
         load = first["state"]["load"]
         require(
-            load["kind"] == "native_trainer_initial_parent"
+            load["kind"] == ("native_trainer_initial_parent" if start == 1 else "native_trainer_restored_checkpoint")
             and load["parent"]["directory"] == configured["parent_directory"]
             and load["observation_id"] == events[0]["observation_id"],
             "Native BF16 trainer initial parent differs",
         )
+        if start > 1:
+            document = configured["recovery"]
+            saved = document["restore"]["trainer"]["receipt"]
+            require(
+                load["checkpoint_step"] == start - 1
+                and load["recovery_sha256"] == digest(document)
+                and load["source_receipt"] == saved["receipt"]
+                and load["evidence"] == saved["payload"]["evidence"],
+                "Native BF16 restored checkpoint identity differs",
+            )
         for row in events:
             payload = row["payload"]
             require(
@@ -101,7 +115,7 @@ def join_native_completion(rows, configured):
             validate_provider(payload["provider"], options)
             validate_functions(payload["functions"], options)
         index = 1
-        for step in range(1, steps + 1):
+        for step in range(start, steps + 1):
             micro = 0
             while index < len(events) and events[index]["event"] == "native_bf16_trainer_forward_start":
                 pair = events[index : index + 2]
@@ -160,6 +174,8 @@ def join_native_completion(rows, configured):
 
 def join_sampler_completion(rows, configured, trainer_receipts):
     """Join one physical sampler lifetime without repeating the shared trainer audit."""
+    from prime_rl.utils.checkpoint_recovery import first_step
+
     options = configured["native_bf16"]
     sampler = sorted(
         (row for row in rows if row["event"].startswith("native_bf16_sampler_")), key=lambda row: row["sequence"]
@@ -323,6 +339,7 @@ def join_sampler_completion(rows, configured, trainer_receipts):
             1 in requested
             and requested <= descriptors.keys()
             and descriptors[1]["update_kind"] == "startup"
+            and descriptors[1]["step"] == first_step(configured) - 1
             and descriptors[1]["optimizer_steps_completed"] == 0
             and any(
                 descriptors[generation]["update_kind"] == "optimizer_update"

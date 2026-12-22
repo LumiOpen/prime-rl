@@ -191,10 +191,13 @@ class CheckpointManager:
         scheduler: LRScheduler,
         progress: Progress,
         dataloader: StatefulDataLoader | None = None,
+        recovery=None,
     ):
         """Save the trainer checkpoint to a given path."""
         self.logger.debug(f"Saving training checkpoint to {path}")
         start_time = time.perf_counter()
+        if recovery is not None and Path(path).exists():
+            raise FileExistsError(f"Recovery checkpoint already exists: {path}")
 
         # Create checkpoint state
         state_dict = {"app": AppState(model, optimizers, scheduler, progress)}
@@ -210,8 +213,22 @@ class CheckpointManager:
             torch.distributed.barrier()
             torch.save(dataloader.state_dict(), dataloader_dir / f"rank_{self.world.rank}.pt")
 
+        rng = None
+        if recovery is not None:
+            from prime_rl.utils.checkpoint_recovery import capture_rng, optimizer_evidence
+
+            if len(optimizers) != 1 or self.world.world_size != 1:
+                raise ValueError("Recovery checkpoint requires one trainer and optimizer")
+            optimizer_evidence(optimizers[0], scheduler, progress, progress.step)
+            rng = capture_rng(next(model.parameters()).device)
         # Save sharded state
         dcp_save(state_dict, checkpoint_id=path)
+        if recovery is not None:
+            from prime_rl.utils.checkpoint_recovery import trainer_checkpoint_saved
+
+            trainer_checkpoint_saved(
+                recovery, path, optimizers[0], scheduler, progress, rng, next(model.parameters()).device
+            )
 
         self.logger.debug(f"Training checkpoint saved in {time.perf_counter() - start_time:.2f} seconds")
 
@@ -272,6 +289,7 @@ class CheckpointManager:
         scheduler: LRScheduler,
         progress: Progress,
         dataloader: StatefulDataLoader | None = None,
+        recovery=None,
     ) -> None:
         """Save the full checkpoint state for a specified step."""
         ckpt_path = self.get_ckpt_path(step)
@@ -281,7 +299,7 @@ class CheckpointManager:
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
         torch.distributed.barrier()
 
-        self.save_to_path(ckpt_path, model, optimizers, scheduler, progress, dataloader)
+        self.save_to_path(ckpt_path, model, optimizers, scheduler, progress, dataloader, recovery=recovery)
         bisect.insort(self.ckpt_steps, step)
 
     def maybe_clean(self) -> None:

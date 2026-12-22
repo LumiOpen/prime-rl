@@ -684,12 +684,14 @@ def test_tail_task_exception_fails_drain_and_retains_error_rollout():
 @pytest.mark.parametrize(
     "fault", [None, "no_final_batch", "tail_failure", "missing_ack", "watcher_timeout", "close_timeout"]
 )
-def test_orchestrator_terminal_path_requires_join_and_durable_ack(monkeypatch, fault):
+@pytest.mark.parametrize("recovery_mode", [False, True])
+def test_orchestrator_terminal_path_requires_join_and_durable_ack(monkeypatch, fault, recovery_mode):
     import sys
     import time
 
     async def scenario():
         events, tasks, errors = [], [], []
+        checkpoint_saves = []
 
         async def noop():
             pass
@@ -747,7 +749,10 @@ def test_orchestrator_terminal_path_requires_join_and_durable_ack(monkeypatch, f
             progress=NS(step=8),
             main_loop=main_loop,
             monitor=NS(save_final_summary=lambda: None),
-            ckpt_manager=None,
+            ckpt_manager=NS(save=lambda *args, **kwargs: checkpoint_saves.append(kwargs)),
+            train_source=NS(state_dict=lambda: {"scope": "terminal checkpoint fixture"}),
+            recovery={"mode": "fixture"} if recovery_mode else None,
+            recovery_env_info=None,
             stop=stop,
             terminal_deadline=None,
             terminal_closed=False,
@@ -775,6 +780,7 @@ def test_orchestrator_terminal_path_requires_join_and_durable_ack(monkeypatch, f
             if fault in {"no_final_batch", "tail_failure", "watcher_timeout"}:
                 assert "closed" not in events
             assert "acknowledged" not in events
+        assert len(checkpoint_saves) == int(fault is None or not recovery_mode)
 
     asyncio.run(scenario())
 

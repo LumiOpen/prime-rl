@@ -471,3 +471,16 @@ intentionally combines four-way trainer sharding and the judge, and success on
 the small policy-only model does not qualify it. Preparation does not establish
 full-model memory fit.
 CPU preparation and stream tests do not qualify an actual GPU runtime.
+
+Prepared checkpoint recovery uses `--recovery` with `--pin-parent`; see
+[`checkpoint recovery`](../../docs/checkpoint-recovery.md). Keep both authored
+`resume_step` values `None`; the pinned native control selects retained paths.
+This route supports one trainer rank, ordinary AdamW without offload, native BF16
+NCCL, finite owned environments and no judge/evaluation. Use the small-model
+recovery example, not Prelude9B on one trainer device. Match checkpoint intervals,
+disable both retention policies and retain explicit environment source/data byte
+inventories with caller coverage declarations. Recovery holds science, topology
+and total horizon fixed and needs at least three remaining updates; five is
+recommended for the lag gate. It discards in-flight work and does not reconstruct
+missing optimizer history. A sealed failed source requires every stopped-task
+lifecycle and successful cleanup before a fresh preparation is allowed.

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "purpose": "New small-model single-rank recovery architecture input",
+  "simulation": null,
+  "historical_replay": false,
+  "gpu_execution_qualified": false,
+  "numerical_qualification": "unassessed",
+  "parent_selection": "Explicit small dense HF Qwen3 BF16 model that fits one trainer device; not a Prelude9B ordinary AdamW deployment",
+  "recipe": {
+    "updates": 8,
+    "checkpoint_interval": 3,
+    "retention": null,
+    "trainer_ranks": 1,
+    "policy_replicas": 2,
+    "judge": null
+  },
+  "recovery": {
+    "selected_step_example": 3,
+    "remaining_updates": 5,
+    "in_flight_work": "discarded",
+    "bitwise_replay": false,
+    "historical_optimizer_reconstruction": false
+  }
+}

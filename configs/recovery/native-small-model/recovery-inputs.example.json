@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "environments": {
+    "transport-test": {
+      "source_roots": [
+        "/absolute/runtime/environment-source"
+      ],
+      "data_roots": [],
+      "data_identity": "caller_attested",
+      "attestation": "Replace with the actual environment code/input coverage statement. Generated task identity and determinism are caller attested; no local data bytes are claimed."
+    }
+  }
+}

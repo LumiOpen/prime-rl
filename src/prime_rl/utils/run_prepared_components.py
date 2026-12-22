@@ -86,7 +86,7 @@ def prepare_component_run(directory):
     handoff = read_record(directory / "handoff.json")
     # Confine the adapter's reads before invoking the decoder's exact-file-set check.
     classes = kinds(handoff["files"], KINDS)
-    names = {"bindings.json", "parent.json", "judge-parent.json"} | {
+    names = {"bindings.json", "parent.json", "judge-parent.json", "recovery.json"} | {
         name + suffix for name in classes for suffix in (".template.toml", ".toml", ".effective.toml")
     }
     names.update(name for name in handoff["files"] if re.fullmatch(r"inference-[0-9]+(?:\.effective)?\.toml", name))
@@ -190,6 +190,17 @@ def prepare_component_run(directory):
         "launch": None,
         "task_receipts": None,
     }
+    if "recovery" in plan:
+        from prime_rl.utils.checkpoint_recovery import verify_document
+
+        recovery = verify_document(json.loads(files["recovery.json"]))
+        if recovery["restore"] is not None:
+            previous = recovery["restore"]["source"]
+            need(
+                previous["native_source_sha256"] == source["content_sha256"] and previous["runtime"] == runtime,
+                "Recovery native source or runtime changed",
+            )
+        report["configured"]["recovery"] = recovery
     return report, configs
 
 
@@ -830,6 +841,10 @@ def run_components(directory, timeout_seconds):
                     {"task": task, "step": bootstrap["step"], "observation_id": report["observation_id"]}
                 ),
             }
+            if "recovery" in plan and component in {"trainer", "orchestrator"}:
+                from prime_rl.utils.checkpoint_recovery import ENV as RECOVERY_ENV
+
+                environment[RECOVERY_ENV] = json.dumps(pin(directory / "recovery.json"))
             if component in {"inference", "orchestrator", "judge"}:
                 environment.update(NO_PROXY="*", no_proxy="*")
             if name == "judge":

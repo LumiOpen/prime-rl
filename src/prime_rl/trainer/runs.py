@@ -291,6 +291,12 @@ class MultiRunManager:
         else:
             self.progress[new_id].step = config.ckpt.resume_step + 1
 
+        from prime_rl.utils.checkpoint_recovery import context, restore_step
+
+        retained_step = restore_step(context(config, "orchestrator"))
+        if retained_step is not None:
+            self.progress[new_id].step = retained_step + 1
+
         # Store the parsed config
         self.config[new_id] = config
 

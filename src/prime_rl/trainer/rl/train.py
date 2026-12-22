@@ -138,8 +138,11 @@ def train(config: TrainerConfig):
     # Initialize parallel dimensions
     parallel_dims = get_parallel_dims(config.model)
 
-    # For single-run, check for checkpoint to resume from
-    checkpoint_step = None
+    from prime_rl.utils.checkpoint_recovery import context, restore_step, restore_trainer_rng
+    from prime_rl.utils.checkpoint_recovery import trainer_loaded as recovery_trainer_loaded
+
+    recovery = context(config, "trainer")
+    checkpoint_step = restore_step(recovery)
     if config.max_concurrent_runs == 1:
         # Set up checkpoint manager for single-run
         logger.info(f"Initializing checkpoint managers ({config.ckpt})")
@@ -256,15 +259,23 @@ def train(config: TrainerConfig):
 
     # Optionally, resume training from a checkpoint
     progress = Progress()
+    restored_load = None
     if checkpoint_step is not None:
-        ckpt_manager.load(checkpoint_step, model, [optimizer], scheduler, progress)
+        if restore_step(recovery) is not None:
+            retained = recovery["document"]["restore"]
+            ckpt_manager.load_from_path(
+                Path(retained["trainer"]["artifact"]["inventory"]["directory"]), model, [optimizer], scheduler, progress
+            )
+            restored_load = recovery_trainer_loaded(recovery, optimizer, scheduler, progress)
+        else:
+            ckpt_manager.load(checkpoint_step, model, [optimizer], scheduler, progress)
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
         logger.info(f"Resuming training from checkpoint step {checkpoint_step}")
 
     from prime_rl.utils.native_bf16 import observe_trainer, trainer_runtime
 
-    native_bf16 = trainer_runtime(config, model, world)
+    native_bf16 = trainer_runtime(config, model, world, restored=restored_load)
     optimizer_steps_completed = 0
     logger.info(
         f"Starting from step {progress.step} (total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
@@ -296,6 +307,7 @@ def train(config: TrainerConfig):
         logger.info(f"Tracing to {config.trace_path}")
         prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True).__enter__()
         maybe_record_function = record_function
+    restore_trainer_rng(recovery, next(model.parameters()).device)
     start_step = progress.step
     while True:
         # Reset peak memory stats
@@ -643,6 +655,11 @@ def train(config: TrainerConfig):
         # Update learning rate scheduler
         scheduler.step()
 
+        num_local_tokens = seq_len * batch_size
+        num_tokens = parallel_dims.get_mesh("dp").size() * num_local_tokens
+        progress.total_tokens += num_tokens
+        progress.total_samples += batch_size
+
         if config.max_concurrent_runs == 1:
             current_lr = optimizer.param_groups[0]["lr"]
         else:
@@ -705,7 +722,7 @@ def train(config: TrainerConfig):
                 # Single-run: Save full checkpoint
                 logger.info(f"Saving checkpoint at step {progress.step}")
                 save_ckpt_start_time = time.perf_counter()
-                ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress)
+                ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress, recovery=recovery)
                 save_ckpt_time += time.perf_counter() - save_ckpt_start_time
 
             ckpt_manager.maybe_clean()
@@ -728,10 +745,6 @@ def train(config: TrainerConfig):
         tensor_stats = tensors.compute_stats()
 
         # Compute step metrics
-        num_local_tokens = seq_len * batch_size
-        num_tokens = parallel_dims.get_mesh("dp").size() * num_local_tokens
-        progress.total_tokens += num_tokens
-        progress.total_samples += batch_size
         perf_counter = get_perf_counter(model, seq_len)
         throughput = perf_counter.get_step_tokens_per_second(num_tokens, forward_backward_time)
         mfu = perf_counter.get_step_mfu(num_tokens, forward_backward_time)
@@ -860,7 +873,7 @@ def train(config: TrainerConfig):
     if config.max_concurrent_runs == 1 and ckpt_manager is not None:
         if not (config.ckpt and config.ckpt.weights_only):
             logger.info("Writing final checkpoint")
-            ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress)
+            ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress, recovery=recovery)
             audit(
                 lambda: emit(
                     "prepared_trainer_final_checkpoint",

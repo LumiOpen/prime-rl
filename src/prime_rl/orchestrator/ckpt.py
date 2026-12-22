@@ -32,6 +32,9 @@ class CheckpointManager:
         progress: Progress,
         step: int,
         train_source_state: dict[str, Any] | None = None,
+        *,
+        recovery=None,
+        env_info=None,
     ) -> None:
         ckpt_path = self.get_ckpt_path(step)
         ckpt_path.mkdir(parents=True, exist_ok=True)
@@ -39,6 +42,13 @@ class CheckpointManager:
         payload: dict[str, Any] = {"progress": progress}
         if train_source_state is not None:
             payload["train_source"] = train_source_state
+        if recovery is not None:
+            from prime_rl.utils.checkpoint_recovery import orchestrator_saved, save_exclusive
+
+            state_file = ckpt_path / "progress.pt"
+            save_exclusive(state_file, payload)
+            orchestrator_saved(recovery, state_file, step, progress, train_source_state, env_info)
+            return
         # Save to a temporary file and do an atomic rename, to avoid corrupting the last
         # file if the process gets killed while writing
         fd, tmp_name = tempfile.mkstemp(dir=ckpt_path, prefix="progress.pt.", suffix=".tmp")
@@ -57,6 +67,9 @@ class CheckpointManager:
     def load(self, progress: Progress, step: int) -> dict[str, Any] | None:
         ckpt_path = self.get_ckpt_path(step)
         state_file = ckpt_path / "progress.pt"
+        return self.load_from_path(progress, state_file)
+
+    def load_from_path(self, progress: Progress, state_file: Path) -> dict[str, Any] | None:
         if not state_file.exists():
             raise FileNotFoundError(f"Orchestrator checkpoint not found at {state_file}")
         get_logger().debug(f"Loading checkpoint from {state_file}")
