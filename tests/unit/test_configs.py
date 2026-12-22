@@ -24,6 +24,18 @@ CONFIG_CLASSES = [
 ]
 
 
+@pytest.mark.parametrize("value", [0, -1, 1.5, "invalid"])
+def test_inference_max_num_seqs_requires_positive_integer(value):
+    with pytest.raises(ValidationError, match="max_num_seqs"):
+        InferenceConfig(max_num_seqs=value)
+
+
+def test_inference_max_num_seqs_cli_and_default():
+    assert not hasattr(InferenceConfig().to_vllm(), "max_num_seqs")
+    config = cli(InferenceConfig, args=["--max-num-seqs", "16"])
+    assert config.max_num_seqs == config.to_vllm().max_num_seqs == 16
+
+
 def get_config_files() -> list[Path]:
     """Any TOML file inside `configs/` or `examples/`."""
     config_files = list(Path("configs").rglob("*.toml"))

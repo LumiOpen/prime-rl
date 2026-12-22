@@ -374,6 +374,9 @@ class InferenceConfig(BaseConfig):
     gpu_memory_utilization: float = 0.9
     """GPU memory utilization. Forwarded as ``--gpu-memory-utilization``."""
 
+    max_num_seqs: int | None = Field(None, gt=0)
+    """Maximum sequences scheduled per engine iteration. Forwarded as ``--max-num-seqs`` when set; otherwise vLLM chooses its default."""
+
     quantization: Literal["mxfp8", "fp8_per_block"] | None = None
     """Online inference quantization method. Forwarded as ``--quantization``."""
 
@@ -735,6 +738,9 @@ class InferenceConfig(BaseConfig):
         for config_key, vllm_key in to_vllm.items():
             value = rgetattr(self, config_key.replace("-", "_"))
             rsetattr(namespace, vllm_key, value)
+
+        if self.max_num_seqs is not None:
+            namespace.max_num_seqs = self.max_num_seqs
 
         # Set `logprobs_mode` to `processed_logprobs` by default
         rsetattr(namespace, "logprobs_mode", "processed_logprobs")

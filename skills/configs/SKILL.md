@@ -450,6 +450,15 @@ TP1/DP1 policy count. This extension is confined to component preparation and
 does not change the combined `RLConfig` deployment contract. Use one explicit
 orchestrator base URL per replica; colocated replicas use consecutive ports and
 one assigned GPU each. Judge model/URL bindings must match all judge consumers.
+For a bounded serving-concurrency experiment, author native
+`max_num_seqs = 16` at the top level of the standalone judge TOML and pass it
+with the existing `--judge` option. The field must be a positive integer; omission
+preserves the vLLM default. `run3-services/nccl-services-test/judge-max16.toml`
+provides this explicit TP1 profile with the original BF16, model/context and
+reward settings. This bounds sequences per engine iteration, not dataset rows or
+total requests. Judge `vllm_extra` overrides remain unsupported. Prepare a fresh
+attempt and check effective engine arguments, startup, real responses and cleanup;
+configuration validation does not prove memory fit or numerical equivalence.
 Full authoring and remaining supported-scope restrictions are in
 [`run3-services`](../../configs/prelude/run3-services/README.md).
 

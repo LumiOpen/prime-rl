@@ -195,9 +195,15 @@ def test_prepared_nccl_requires_explicit_matched_transport_and_native_profile(na
 
 
 @pytest.mark.parametrize(
-    "example_name,trainer_ranks", [("nccl-policy-test", 1), ("nccl-services-test", 4), ("recovery/prelude-services", 4)]
+    "example_name,trainer_ranks,judge_file",
+    [
+        ("nccl-policy-test", 1, None),
+        ("nccl-services-test", 4, "judge.toml"),
+        ("nccl-services-test", 4, "judge-max16.toml"),
+        ("recovery/prelude-services", 4, "judge.toml"),
+    ],
 )
-def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trainer_ranks):
+def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trainer_ranks, judge_file):
     recovery = example_name.startswith("recovery/")
     example = Path(__file__).parents[2] / ("configs" if recovery else "configs/prelude/run3-services") / example_name
     bindings = json.loads((example / "bindings.example.json").read_text())
@@ -235,7 +241,7 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
         **{name: example / (name + ".toml") for name in ("trainer", "orchestrator", "inference", "deployment")},
         bindings=paths,
         output=output,
-        **({"judge": example / "judge.toml"} if trainer_ranks == 4 else {}),
+        **({"judge": example / judge_file} if judge_file else {}),
         **recovery_args,
     )
     plan = report["plan"]
@@ -262,6 +268,20 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
             assert plan["recovery"]["resume_step"] is None
             assert effective["ckpt"]["interval"] == 3
             assert effective["ckpt"]["keep_last"] == effective["ckpt"]["keep_interval"] == "None"
+        judge = tomllib.loads(files["judge.effective.toml"].decode())
+        original = tomllib.loads((example / "judge.toml").read_text())
+        selected = tomllib.loads((example / judge_file).read_text())
+        if judge_file == "judge-max16.toml":
+            assert selected.pop("max_num_seqs") == judge["max_num_seqs"] == 16
+        else:
+            assert "max_num_seqs" not in judge
+        assert selected == original
+        from prime_rl.configs.inference import InferenceConfig
+
+        config = InferenceConfig.model_validate(judge)
+        assert getattr(config.to_vllm(), "max_num_seqs", None) == (16 if judge_file == "judge-max16.toml" else None)
+        assert judge["model"]["dtype"] == "bfloat16" and judge["model"]["max_model_len"] == 4096
+        assert judge["parallel"] == {"tp": 1, "dp": 1}
     assert json.loads((example / "PROVENANCE.json").read_text())["simulation"] is None
 
 

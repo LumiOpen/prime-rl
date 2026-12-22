@@ -71,6 +71,25 @@ uv run --no-project --offline --python "$RUNTIME_PYTHON" \
   --bindings paths.json --pin-parent --output /absolute/shared/NEW_PREP
 ```
 
+For the explicit TP1 judge serving-concurrency experiment, replace
+`--judge judge.toml` with `--judge judge-max16.toml` while preparing
+`nccl-services-test`. The alternate standalone profile sets `max_num_seqs = 16`,
+which bounds sequences scheduled per vLLM engine iteration. It retains the same
+judge model binding, BF16 dtype, 4096-token context, TP1/DP1, memory utilization,
+and reward consumers. The trainer and policy configs are unchanged. This is a
+serving deployment experiment; it may change batching, timing and generated
+outputs, and does not establish numerical equivalence. It does not limit dataset
+rows, total requests or generated tokens. Extra requests remain subject to the
+server's queue and normal request limits.
+
+Inspect `judge.effective.toml` and the actual engine arguments, then validate
+startup, a real judge response and owned-process cleanup in the selected runtime
+before training. The setting may reduce graph-profiling and cache demand; it
+does not guarantee memory fit or throughput. Choose a fresh preparation and
+attempt, retaining earlier failed attempts. TP2 is a separate parallelism
+experiment, not an automatic fallback. Omitting `max_num_seqs` leaves the
+runtime's vLLM default in effect.
+
 The native worker command, once per node inside the owned step, is:
 
 ```bash
