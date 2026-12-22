@@ -1,0 +1,17 @@
+# Explicit TP2 judge serving experiment; see docs/checkpoint-recovery.md.
+api_server_count = 1
+max_num_seqs = 16
+gpu_memory_utilization = 0.85
+
+[model]
+dtype = "bfloat16"
+name = "${JUDGE_MODEL}"
+max_model_len = 4096
+
+[server]
+host = "0.0.0.0"
+port = 8100
+
+[parallel]
+tp = 2
+dp = 1

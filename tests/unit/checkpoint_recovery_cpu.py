@@ -162,19 +162,20 @@ def main():
     suffix = "" if world_size == 1 else f"-rank-{rank}"
     try:
         configured = recovery.context(config, "trainer")
+        checkpoint_step = config.ckpt.interval
         manager = manager_class()(config.output_dir, CheckpointConfig(resume_step=None))
         model, optimizer, scheduler, progress = init(14 if stage == "save" else 99, config)
         if stage == "save":
-            for step in (1, 2):
+            for step in range(1, checkpoint_step + 1):
                 update(model, optimizer, scheduler, progress, step)
-            manager.save(2, model, [optimizer], scheduler, progress, recovery=configured)
+            manager.save(checkpoint_step, model, [optimizer], scheduler, progress, recovery=configured)
             try:
-                manager.save(2, model, [optimizer], scheduler, progress, recovery=configured)
+                manager.save(checkpoint_step, model, [optimizer], scheduler, progress, recovery=configured)
             except FileExistsError:
                 pass
             else:
                 raise AssertionError("Recovery trainer save replaced an existing checkpoint")
-            for step in range(3, config.max_steps + 1):
+            for step in range(checkpoint_step + 1, config.max_steps + 1):
                 update(model, optimizer, scheduler, progress, step)
             torch.save(state(model, optimizer, scheduler, progress), directory / f"control-state{suffix}.pt")
         else:
@@ -189,17 +190,17 @@ def main():
             runs.id_2_idx, runs.idx_2_id, runs.progress, runs.config = {}, {}, {}, {}
             runs.unused_idxs = {0}
             runs._create_run_data("run_default", 0, orchestrator)
-            assert runs.progress[0].step == 3
+            assert runs.progress[0].step == checkpoint_step + 1
             retained = configured["document"]["restore"]
             manager.load_from_path(
                 Path(retained["trainer"]["artifact"]["inventory"]["directory"]), model, [optimizer], scheduler, progress
             )
             load = recovery.trainer_loaded(configured, optimizer, scheduler, progress)
-            assert load["kind"] == "native_trainer_restored_checkpoint" and load["checkpoint_step"] == 2
-            assert progress.step == scheduler.last_epoch == 2
+            assert load["kind"] == "native_trainer_restored_checkpoint" and load["checkpoint_step"] == checkpoint_step
+            assert progress.step == scheduler.last_epoch == checkpoint_step
             random.random(), np.random.random(), torch.rand(9)
             recovery.restore_trainer_rng(configured, "cpu")
-            for step in range(3, config.max_steps + 1):
+            for step in range(checkpoint_step + 1, config.max_steps + 1):
                 update(model, optimizer, scheduler, progress, step)
                 observation.emit("prepared_trainer_optimizer_step", rank=rank, world_size=world_size, step=step)
             torch.save(state(model, optimizer, scheduler, progress), directory / f"restored-state{suffix}.pt")

@@ -59,6 +59,24 @@ uv run python -m prime_rl.utils.prepare_components \
 
 Preparation writes pinned `recovery.json` and `plan.recovery` into the handoff.
 For the services example also pass `--judge judge.toml` to both preparations.
+For the separate recovery TP2/max16 experiment, select
+`configs/recovery/prelude-services/judge-tp2-max16.toml` with `--judge` before
+capturing the source attempt, and pass that same judge file on restore. The
+recipe still authors eight updates and interval three; seal step three for five
+remaining updates. Step six leaves only two and is ineligible. This optional
+profile changes judge TP from one to two and sets `max_num_seqs = 16`; DP stays
+one. The judge uses two of its four reserved devices. Model dtype remains BF16
+with the native enabled FP32 head/router paths. Batching and parallelism may
+change timing and outputs; CPU preparation does not qualify GPU fit or parity.
+
+Freeze the combined native source and runtime before the fresh source attempt.
+Capture and restore must use the same source, runtime, judge configuration,
+parents and science. A checkpoint captured with another source or TP1 judge
+cannot be used to introduce TP2 during recovery. Keep the five-update services
+qualification input separate. Retain actual judge worker identity, response and
+cleanup evidence for each GPU attempt using the
+[services workflow](../configs/prelude/run3-services/README.md).
+
 Normal prepared execution owns the reserved `PRIME_RL_PREPARED_RECOVERY` control;
 do not author or inherit it. Each interval emits launch-bound trainer and
 orchestrator checkpoint receipts only after their save succeeds. Trainer capture

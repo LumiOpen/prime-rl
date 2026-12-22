@@ -201,6 +201,7 @@ def test_prepared_nccl_requires_explicit_matched_transport_and_native_profile(na
         ("nccl-services-test", 4, "judge.toml"),
         ("nccl-services-test", 4, "judge-max16.toml"),
         ("recovery/prelude-services", 4, "judge.toml"),
+        ("recovery/prelude-services", 4, "judge-tp2-max16.toml"),
         ("nccl-services-test", 4, "judge-tp2-max16.toml"),
     ],
 )

@@ -92,13 +92,19 @@ def main():
         source = TrainSource(envs, seed=config.seed)
         manager = CheckpointManager(config.output_dir, config.ckpt)
         if configured["document"]["restore"] is None:
-            manager.save(Progress(step=3), 2, source.state_dict(), recovery=configured, env_info=env_info)
+            manager.save(
+                Progress(step=config.ckpt.interval + 1),
+                config.ckpt.interval,
+                source.state_dict(),
+                recovery=configured,
+                env_info=env_info,
+            )
         else:
             progress = Progress()
             path = configured["document"]["restore"]["orchestrator"]["artifact"]["pin"]["path"]
             state = manager.load_from_path(progress, Path(path))
             recovery.orchestrator_restored(configured, source, state, progress)
-            observation.emit("batch_sent", step=3)
+            observation.emit("batch_sent", step=config.ckpt.interval + 1)
         (directory / "orchestrator-checkpoint-ready").touch()
         while True:
             time.sleep(0.1)

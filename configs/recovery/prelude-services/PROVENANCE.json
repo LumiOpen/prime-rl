@@ -43,5 +43,18 @@
     "in_flight_work": "discarded",
     "bitwise_replay": false,
     "gpu_qualification": false
+  },
+  "optional_judge_profiles": {
+    "judge-tp2-max16.toml": {
+      "judge_tp": 2,
+      "judge_dp": 1,
+      "max_num_seqs": 16,
+      "selection": "Explicit --judge judge-tp2-max16.toml before capture and unchanged on restore",
+      "changes_from_default": [
+        "parallel.tp = 2",
+        "max_num_seqs = 16"
+      ],
+      "gpu_execution_qualified": false
+    }
   }
 }

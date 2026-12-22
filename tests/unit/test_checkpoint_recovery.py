@@ -377,9 +377,11 @@ def managed_recovery_worker(directory, task):
 
 @pytest.mark.parametrize("trainer_ranks", [1, 4])
 def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
-    recovery_inputs, tmp_path, monkeypatch, trainer_ranks
+    recovery_inputs, tmp_path, monkeypatch, trainer_ranks, judge_tp=1, checkpoint_interval=2
 ):
     docs, declaration = recovery_inputs
+    for role in ("trainer", "orchestrator"):
+        docs[role]["ckpt"]["interval"] = checkpoint_interval
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -403,7 +405,8 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
         docs["judge"] = {
             "api_server_count": 1,
             "model": {"name": str(judge), "max_model_len": 128, "dtype": "bfloat16"},
-            "parallel": {"tp": 1, "dp": 1},
+            "parallel": {"tp": judge_tp, "dp": 1},
+            **({"max_num_seqs": 16} if judge_tp == 2 else {}),
             "server": {"port": judge_port},
         }
         docs["orchestrator"]["train"]["env"].append(
@@ -457,7 +460,12 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     run_attempt(directory)
     report = json.loads((directory / "run-completion.json").read_text())
     assert report["status"] == "failed" and report["launch"] and report["bootstrap"]
-    sealed = recovery.seal(directory, 2, tmp_path / "managed-seal.json")
+    if trainer_ranks == 4:
+        assert report["plan"]["judge"]["gpus"] == judge_tp
+        assert report["configured"]["judge"]["parallel"]["tp"] == judge_tp
+        if judge_tp == 2:
+            assert report["configured"]["judge"]["max_num_seqs"] == 16
+    sealed = recovery.seal(directory, checkpoint_interval, tmp_path / "managed-seal.json")
     trainer = sealed["restore"]["trainer"]["receipt"]
     lifecycle = json.loads((directory / "component-execution/tasks/0/lifecycle.json").read_text())
     assert str(trainer["pid"]) in lifecycle["components"]["trainer"]["owned_processes"]
@@ -470,19 +478,30 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     ranks = recovery.trainer_receipts(retained)
     assert [row["payload"]["rank"] for row in ranks] == list(range(4))
     assert len({row["payload"]["rng_state_sha256"] for row in ranks}) == 4
-    assert [row["payload"]["evidence"]["progress"]["total_tokens"] for row in ranks] == [12, 14, 16, 18]
-    assert [row["payload"]["evidence"]["progress"]["total_samples"] for row in ranks] == [4, 6, 8, 10]
+    assert [row["payload"]["evidence"]["progress"]["total_tokens"] for row in ranks] == [
+        checkpoint_interval * (6 + rank) for rank in range(4)
+    ]
+    assert [row["payload"]["evidence"]["progress"]["total_samples"] for row in ranks] == [
+        checkpoint_interval * (2 + rank) for rank in range(4)
+    ]
     assert retained["judge_parent"]["inventory"]["directory"] == str(judge)
     placed = copy.deepcopy(docs)
     placed["judge"]["server"]["port"] += 1
     placed["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://new-judge:{judge_port + 1}"
-    assert resolve_plan(placed, tmp_path / "relocated/run", recovery=sealed)[2]["recovery"]["resume_step"] == 2
-    for fault in ("world", "judge", "reward", "horizon"):
+    assert (
+        resolve_plan(placed, tmp_path / "relocated/run", recovery=sealed)[2]["recovery"]["resume_step"]
+        == checkpoint_interval
+    )
+    for fault in ("world", "judge", "judge_tp", "judge_concurrency", "reward", "horizon"):
         changed = copy.deepcopy(docs)
         if fault == "world":
             changed["deployment"]["gpus_per_node"] = changed["orchestrator"]["num_train_workers"] = 2
         elif fault == "judge":
             changed["judge"]["model"]["dtype"] = "float32"
+        elif fault == "judge_tp":
+            changed["judge"]["parallel"]["tp"] = 1 if judge_tp == 2 else 2
+        elif fault == "judge_concurrency":
+            changed["judge"]["max_num_seqs"] = 17
         elif fault == "reward":
             changed["orchestrator"]["train"]["env"][-1]["args"]["language_reward_weight"] = 0.9
         else:
@@ -515,7 +534,10 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
             **{key: restored_rank_zero[key] for key in ("host", "pid")},
             "sequence": restored_rank_zero["sequence"] + 0.5,
             "event": "trainer_transfer",
-            "payload": {"step": 2, "transfer": {"descriptor": {"step": 2, "optimizer_steps_completed": 0}}},
+            "payload": {
+                "step": checkpoint_interval,
+                "transfer": {"descriptor": {"step": checkpoint_interval, "optimizer_steps_completed": 0}},
+            },
         }
     )
     assert recovery.join_recovery(rows, resumed_report["configured"])["mode"] == "restored"
@@ -530,7 +552,7 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     with pytest.raises(ValueError, match="rank roster"):
         recovery.validate_document(duplicated)
     for name in ("rng/rank_3.pt", "__3_0.distcp"):
-        path = directory / "run/checkpoints/step_2/trainer" / name
+        path = directory / f"run/checkpoints/step_{checkpoint_interval}/trainer" / name
         before = path.read_bytes()
         path.write_bytes(b"corrupt")
         with pytest.raises(ValueError):
@@ -546,6 +568,13 @@ def test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
     missing["restore"]["trainer"]["rank_receipts"].pop()
     with pytest.raises(ValueError):
         recovery.validate_document(missing)
+
+
+def test_real_four_rank_recovery_with_pinned_tp2_judge_and_step_three(recovery_inputs, tmp_path, monkeypatch):
+    """Actual CPU trainer state; TP2 judge remains a readiness-only CPU service."""
+    test_real_failed_prepared_supervisors_produce_sealable_lifecycle(
+        recovery_inputs, tmp_path, monkeypatch, trainer_ranks=4, judge_tp=2, checkpoint_interval=3
+    )
 
 
 def stopped_attempt(docs, declaration, tmp_path, monkeypatch):

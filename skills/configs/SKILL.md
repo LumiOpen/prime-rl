@@ -497,7 +497,11 @@ This route supports fixed trainer ranks/topology, ordinary AdamW without offload
 native BF16 NCCL, finite owned environments, optional owned frozen judge and no
 evaluation. Use `configs/recovery/prelude-services` for the four-rank/two-policy/
 one-judge topology, or the small-model example for a model that fits one trainer
-device. Pass `--judge` for services. Each trainer rank needs its own RNG and
+device. Pass `--judge` for services. The optional recovery
+`judge-tp2-max16.toml` explicitly selects TP2/DP1 and max16 before capture; keep
+that selection and the combined native source/runtime fixed through restore.
+The eight-update, interval-three recipe resumes step three with five updates
+remaining. Step six is ineligible. Each trainer rank needs its own RNG and
 checkpoint/restore receipts; judge bytes/config stay pinned across fresh service
 lifetimes. CPU Gloo/DTensor proof does not qualify GPU FSDP/NCCL recovery. Match checkpoint intervals,
 disable both retention policies and retain explicit environment source/data byte
