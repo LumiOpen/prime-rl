@@ -57,6 +57,16 @@ class Cohort(BaseModel):
         return self
 
 
+def with_request_budget(config, cohort):
+    """Keep the serving transport inside the authored cohort budget."""
+    result = config.model_copy(deep=True)
+    requested = result.model.client.request_timeout_s
+    result.model.client.request_timeout_s = min(
+        cohort.timeout_seconds, requested if requested is not None else cohort.timeout_seconds
+    )
+    return result
+
+
 def json_safe(value):
     if isinstance(value, float) and not math.isfinite(value):
         return {"non_finite": repr(value)}
@@ -417,6 +427,8 @@ async def stationary_status(pool, previous=None):
 
 
 async def calibrate(config, cohort, output, report):
+    config = with_request_budget(config, cohort)
+    report["policy_request_timeout_s"] = config.model.client.request_timeout_s
     if config.batch_size is None or config.token_batch_size is not None:
         raise ValueError("Fixed-cohort calibration currently requires rollout-count batching")
     if config.weight_broadcast.type != "filesystem" or config.model.client.weight_update_consistency != "request_drain":
@@ -495,6 +507,7 @@ def main():
     document, used = bind(tomllib.loads(args.orchestrator.read_text()), values)
     config = OrchestratorConfig.model_validate(document)
     cohort = Cohort.model_validate(json.loads(args.cohort.read_text(), object_pairs_hook=_unique_object))
+    config = with_request_budget(config, cohort)
     args.output.mkdir(parents=True, exist_ok=False)
     report = {
         "schema_version": 1,

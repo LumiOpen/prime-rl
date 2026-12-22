@@ -51,6 +51,12 @@ Example single-arm screen:
 ## 4. Outcomes and debugging
 
 `timeout_seconds` covers rollouts and draining admitted groups; leave extra time in your job for startup and cleanup.
+It also supplies the policy HTTP operation timeout, including environments served
+through the legacy verifier bridge. An explicitly shorter
+`model.client.request_timeout_s` remains in force. The complete cohort deadline
+still bounds all requests and retries; effective values are recorded in
+`inputs.json` and `result.json`. Ordinary training runs keep their existing client
+defaults unless a request timeout is explicitly configured.
 
 - **`passed` (exit `0`):** Targets met, admitted groups finished, zero errors or non-finite values.
 - **`rejected` (exit `2`):** Insufficient yield, native/non-finite errors, or `admission_starved` (an arm ran out of tasks while mixer caps blocked other arms).

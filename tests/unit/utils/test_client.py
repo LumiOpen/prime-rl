@@ -3,7 +3,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
-from verifiers.v1.clients.config import EvalClientConfig
+import openai
+import pytest
+from verifiers.v1.clients.config import EvalClientConfig, TrainClientConfig, resolve_client
+from verifiers.v1.legacy import LegacyEnvServer
 
 from prime_rl.configs.shared import ClientConfig
 from prime_rl.utils.client import _is_retryable_lora_error, load_lora_adapter, setup_clients
@@ -108,6 +111,92 @@ def test_setup_clients_preserves_chat_client_defaults():
             headers={},
         )
     ]
+
+
+def serving_transport(route, budget, url="http://127.0.0.1:8000/v1"):
+    """Build the actual serialized v1 config and, where used, its legacy bridge."""
+    renderer = route.endswith("train")
+    authored = ClientConfig(base_url=[url], request_timeout_s=budget)
+    config = setup_clients(authored, client_type="renderer" if renderer else "chat")[0]
+    config_type = TrainClientConfig if renderer else EvalClientConfig
+    config = config_type.model_validate_json(config.model_dump_json())
+    if route.startswith("legacy"):
+        server = object.__new__(LegacyEnvServer)
+        server._clients = {}
+        client = server._v0_client(config, "cpu-fixture")
+        assert server._v0_client(config, "cpu-fixture") is client
+        return client.client
+    client = resolve_client(config)
+    return client.openai if renderer else client.http
+
+
+@pytest.mark.parametrize("route", ["legacy-train", "legacy-eval", "direct-train", "direct-eval"])
+@pytest.mark.parametrize("budget", [None, 9600.0])
+def test_serving_transport_uses_explicit_budget_and_preserves_ordinary_defaults(route, budget):
+    async def check():
+        transport = serving_transport(route, budget)
+        try:
+            if budget is not None:
+                expected = httpx.Timeout(budget, connect=5.0)
+            elif route.startswith("legacy"):
+                expected = httpx.Timeout(3600.0, connect=5.0)
+            elif route == "direct-train":
+                expected = openai.DEFAULT_TIMEOUT
+            else:
+                expected = httpx.Timeout(None)
+            assert transport.timeout.as_dict() == expected.as_dict()
+        finally:
+            await (transport.aclose() if isinstance(transport, httpx.AsyncClient) else transport.close())
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("route", ["legacy-train", "legacy-eval", "direct-train", "direct-eval"])
+def test_explicit_serving_budget_reaches_real_slow_http_socket(route):
+    async def check():
+        received, release = asyncio.Event(), asyncio.Event()
+        handlers = []
+
+        async def slow_response(reader, writer):
+            handlers.append(asyncio.current_task())
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                received.set()
+                await release.wait()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(slow_response, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}/v1"
+            transport = serving_transport(route, 0.05, url)
+            try:
+                # Isolate the per-operation budget. Production retry defaults are unchanged.
+                if isinstance(transport, httpx.AsyncClient):
+                    request = transport.post(url + "/inference/v1/generate", json={})
+                    error = httpx.ReadTimeout
+                else:
+                    transport.max_retries = 0
+                    request = transport.post("/inference/v1/generate", body={}, cast_to=object)
+                    error = openai.APITimeoutError
+                async with asyncio.timeout(2):
+                    with pytest.raises(error):
+                        await request
+                assert received.is_set()
+            finally:
+                release.set()
+                await (transport.aclose() if isinstance(transport, httpx.AsyncClient) else transport.close())
+                await asyncio.gather(*handlers)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("budget", [0, -1, float("inf"), float("nan")])
+def test_invalid_http_budget_rejected_at_native_and_verifier_boundaries(budget):
+    for model in (ClientConfig, TrainClientConfig, EvalClientConfig):
+        with pytest.raises(ValueError):
+            model(request_timeout_s=budget)
 
 
 def test_static_replica_pool_updates_and_closes_every_engine(monkeypatch):

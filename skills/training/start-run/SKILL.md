@@ -69,6 +69,9 @@ without training. A selected-arm screen measures eligible payloads; only the
 all-arm quota phase proves complete post-filter batches. Use fresh stationary
 filesystem/request_drain servers and keep failed/no-batch attempts. Never relax
 filters or replace tasks after seeing their rewards to obtain admission.
+The cohort's declared deadline also reaches the serving HTTP client, including
+legacy environment bridges; a shorter explicit `model.client.request_timeout_s`
+still applies. Keep startup and terminal cleanup outside that rollout budget.
 
 Use native preparation to bind a recipe, local model and site settings once. Add
 `--pin-parent` when the preparation will be executed; it records the complete local

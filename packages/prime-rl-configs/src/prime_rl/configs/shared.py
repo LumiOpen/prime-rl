@@ -131,6 +131,9 @@ class ElasticConfig(BaseConfig):
 
 
 class ClientConfig(BaseConfig):
+    request_timeout_s: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Explicit serving HTTP operation timeout. None preserves the verifier client's default; a cohort check derives this from its declared deadline."""
+
     weight_update_consistency: Literal["async", "request_drain"] | None = None
     """Derived from inference.weight_update_consistency by RLConfig. Set explicitly for a separately launched request-consistent server."""
 

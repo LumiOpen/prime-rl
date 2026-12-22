@@ -238,12 +238,27 @@ def test_native_timeout_propagates_as_failure_instead_of_cohort_deadline(tmp_pat
 
 
 def test_deadline_retains_opened_groups_and_never_claims_missing_yield(tmp_path):
-    result, rows = asyncio.run(exercise(tmp_path, config(), plan(timeout=0.05), delay=60))
+    cfg = config()
+    cfg.model.client.request_timeout_s = 9600
+    cohort = plan(timeout=0.05)
+    effective = cohort_yield.with_request_budget(cfg, cohort)
+    assert effective.model.client.request_timeout_s == 0.05
+    assert cfg.model.client.request_timeout_s == 9600
+    result, rows = asyncio.run(exercise(tmp_path, effective, cohort, delay=60))
     assert result["status"] == "inconclusive" and result["failure"] == "cohort_deadline"
     assert result["rollouts_received"] == 0 and result["rollouts_expected"] == 4
     remainder = next(row for row in rows if row["kind"] == "remaining")
     assert len(remainder["opened_groups"]) == 1
     assert remainder["opened_groups"][0]["expected"] == 4
+
+
+@pytest.mark.parametrize("explicit,expected", [(None, 9600), (120, 120), (10800, 9600)])
+def test_cohort_supplies_http_budget_without_mutating_authored_config(explicit, expected):
+    cfg = config()
+    cfg.model.client.request_timeout_s = explicit
+    effective = cohort_yield.with_request_budget(cfg, plan(timeout=9600))
+    assert effective.model.client.request_timeout_s == expected
+    assert cfg.model.client.request_timeout_s == explicit
 
 
 @pytest.mark.parametrize(
@@ -298,6 +313,9 @@ def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure):
     async def fake_calibration(config, plan, directory, report):
         # This test isolates receipt publication, not rollout execution or model loading.
         assert not (directory / "result.json").exists()
+        assert config.model.client.request_timeout_s == plan.timeout_seconds
+        inputs = json.loads((directory / "inputs.json").read_text())
+        assert inputs["effective_config"]["model"]["client"]["request_timeout_s"] == plan.timeout_seconds
         report.update(status="passed", cleanup_completed=failure != "cleanup_failure")
         if failure == "parent_mutation":
             shard.write_bytes(b"changed during calibration")
