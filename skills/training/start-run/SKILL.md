@@ -46,6 +46,11 @@ For an instrumented RL checkpoint-resume diagnostic, follow
 Use fresh copied checkpoint/output paths and bind both trainer and orchestrator to
 the same pinned observation plan. Loaded-state receipts do not establish exact
 asynchronous trajectory replay or replace normal completion/export checks.
+The bounded native prepare/run owner is documented in
+[`docs/async-checkpoint-resume.md`](../../../docs/async-checkpoint-resume.md).
+Resume into independent checkpoint copies, disable copy retention cleanup, propagate
+both observer variables to every role, and require the terminal load/transfer/artifact
+evidence before accepting the diagnostic.
 
 ## `sft` — SFT training
 
