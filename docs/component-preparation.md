@@ -46,8 +46,8 @@ settings. `handoff.json` is written last; a directory without it is incomplete.
 
 ## Run all components on one node
 
-Use the same component configs and `--deployment` file with native single-node
-counts:
+Pass the same component configs plus `--inference`, `--deployment` (and `--judge`
+when used) with native single-node counts:
 
 ```toml
 type = "single_node"
@@ -64,8 +64,8 @@ they are not physical GPU ordinals. Omit `num_rm_gpus` when no judge is supplied
 When present, it must equal the judge's TP×DP. Unused trailing slots remain idle.
 
 The preparer retains the explicit device map in `handoff.json`. Policy endpoints
-and the judge endpoint must use loopback. Policy HTTP and DP-RPC ports increment
-from the inference config's base values; those resolved values appear in each
+and the judge endpoint must use loopback. Replica `i` (0-indexed) uses `base + i`
+for its HTTP and DP-RPC ports from the inference config; resolved values appear in each
 `inference-N.toml`. Every policy has its own replica file, including a single
 policy. The policy, judge and NCCL ports must be distinct; the launcher also
 checks the trainer rendezvous port. NCCL still uses an explicit address for the

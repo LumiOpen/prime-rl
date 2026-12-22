@@ -966,6 +966,7 @@ def test_single_node_components_prepare_explicit_slots_and_preserve_science(
         "nccl_port",
         "remote_judge",
         "remote_policy",
+        "remote_policy_listener",
         "mixed",
     ],
 )
@@ -999,9 +1000,15 @@ def test_single_node_rejects_invalid_resources_and_service_placement(native_docu
         docs["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = "http://remote:8100"
     elif fault == "remote_policy":
         docs["orchestrator"]["model"]["client"]["base_url"][0] = "http://remote:8000/v1"
+    elif fault == "remote_policy_listener":
+        docs["inference"]["server"]["host"] = "192.0.2.10"
     else:
         docs["deployment"]["num_train_nodes"] = 1
-    with pytest.raises(ValueError):
+    expected = {
+        "overbooked": "Total GPU count.*exceeds gpus_per_node",
+        "remote_policy_listener": "Inference must listen on loopback or a local wildcard",
+    }.get(fault)
+    with pytest.raises(ValueError, match=expected):
         resolve_plan(docs, Path("/fresh/run"))
 
 

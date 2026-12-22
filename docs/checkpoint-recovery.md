@@ -32,9 +32,12 @@ subsequent trained transfer.
 For an eight-GPU single-node deployment, select
 `configs/recovery/prelude-services/deployment-single-node.toml` and the existing
 `judge-tp2-max16.toml`. This keeps four trainer ranks and two policy receivers,
-with the TP2 judge on the remaining two devices. Bind both policy URLs and the
-judge URL to loopback, and bind `TRAINER_ZERO_HOST` to the assigned node. Use
-the same prepare, run, stop, seal and recovery commands below. One supervisor
+with the TP2 judge on the remaining two devices. Bind policy URLs to loopback on
+consecutive HTTP ports (`base`, `base + 1` matching `inference.toml`), bind the
+judge URL to a distinct loopback port, and bind `TRAINER_ZERO_HOST` to the assigned
+node (see [component preparation](component-preparation.md#run-all-components-on-one-node)
+for slot and port rules). Use the same prepare, stop, seal and recovery workflow
+below, launching one prepared worker on the allocated node. One supervisor
 owns every component; no nested allocation or separate recovery implementation
 is needed. Model fit, serving numerics and NCCL still require GPU qualification.
 
@@ -43,7 +46,8 @@ must use identical topology, science, source and runtime; an existing separated
 attempt cannot be resumed as a single-node attempt. Single-node seals retain the
 exact trainer rank, component GPU-slot and service roster alongside the ordinary
 full-state checkpoint evidence. Endpoint placement may change within the allowed
-network fields. Derived DP-RPC configuration remains fixed across recovery.
+network fields. Keep the inference DP-RPC base port unchanged on restore;
+derived DP-RPC configuration remains fixed across recovery.
 
 ## Prepare a recovery-capable source attempt
 
@@ -67,7 +71,7 @@ are captured and must match on restore.
 
 An exclusion file is one JSON object mapping environment names to lists of task
 indices. An intentional empty set is `{}`, not an empty file or JSON list.
-Separated `--pin-parent` preparation and pre-launch validation use the actual
+`--pin-parent` preparation and pre-launch validation use the actual
 orchestrator loader before model inventory or GPU launch. Keep the exclusion file
 in the recovery declaration as well; parsing alone does not pin its identity.
 
@@ -79,6 +83,10 @@ uv run python -m prime_rl.utils.prepare_components \
   --output /absolute/shared/new-source-attempt
 ```
 
+For eight-GPU single-node `prelude-services`, pass
+`--deployment deployment-single-node.toml --judge judge-tp2-max16.toml` on both
+capture and restore.
+
 Preparation writes pinned `recovery.json` and `plan.recovery` into the handoff.
 For the services example also pass `--judge judge.toml` to both preparations.
 For the separate recovery TP2/max16 experiment, select
@@ -87,7 +95,9 @@ capturing the source attempt, and pass that same judge file on restore. The
 recipe still authors eight updates and interval three; seal step three for five
 remaining updates. Step six leaves only two and is ineligible. This optional
 profile changes judge TP from one to two and sets `max_num_seqs = 16`; DP stays
-one. The judge uses two of its four reserved devices. Model dtype remains BF16
+one. In the separated three-host layout, the judge uses two of its four reserved
+devices; in `deployment-single-node.toml`, it uses both `num_rm_gpus = 2` slots.
+Model dtype remains BF16
 with the native enabled FP32 head/router paths. Batching and parallelism may
 change timing and outputs; CPU preparation does not qualify GPU fit or parity.
 
@@ -125,7 +135,8 @@ live coordinator supervisor's PID, start time and scheduler step before sending
 SIGTERM to that supervisor. Other tasks detect its failure and clean their owned
 trees. Later in-flight work may already have begun; select the explicit retained
 interval after cleanup. Interrupting the scheduler launcher itself bypasses this
-native protocol.
+native protocol. Single-node runs have one supervisor and no peer tasks; send
+SIGTERM to that sole supervisor.
 
 Once the shared launch roster exists, failed workers retain their signal handlers
 while cleanup finishes. The coordinator waits for validated lifecycle receipts
@@ -140,7 +151,9 @@ For task i with n commands, the local code budget is C_i = 27n seconds. After
 local cleanup the coordinator waits B = max(180, max(C_i) + 60) seconds; each peer
 waits B + C_coordinator + 60. The three-host services recipe has C_coordinator =
 81, B = 180 and peer wait 321 seconds. Including a 30-second failure-detection
-allowance gives a nominal 432-second envelope. Admit scheduler headroom from
+allowance gives a nominal 432-second envelope. A single-node supervisor follows
+its own command count (`C = 27n`) and coordinator finalization budget, with no
+peer wait. Admit scheduler headroom from
 measured cleanup and storage behavior; these code budgets cannot bound blocked
 kernel or filesystem operations. Retain scheduler kill-on-bad-exit as a backstop.
 
