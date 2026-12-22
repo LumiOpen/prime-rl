@@ -20,7 +20,10 @@ import atexit
 import multiprocessing as mp
 import os
 import queue
+import signal
 import sys
+import time
+import uuid
 from collections.abc import Iterator, Sequence
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -33,17 +36,29 @@ from prime_rl.configs.orchestrator import EnvConfig, EvalEnvConfig, TrainEnvConf
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.sampler import Sampler
 from prime_rl.orchestrator.types import Rollout
+from prime_rl.utils.diagnostic_supervision import OwnedProcesses
 from prime_rl.utils.logger import get_logger
 
 # Every wire trace validates into this type. WireTaskData (extra="allow") keeps the env's task
 # fields without importing the env package — the orchestrator never reads them typed (only
 # task.idx + task.model_dump).
 ROLLOUT_TYPE = Rollout[vf.WireTaskData]
+ENV_OWNER_MARKER = "PRIME_RL_ENV_OWNER_ID"
 
-# Max wait for a spawned env server to bind and report its address. The child
-# loads the taskset (possibly downloading a dataset) before reporting, so this
-# is generous.
-ENV_SERVER_SPAWN_TIMEOUT = 600.0
+
+async def _finish_cleanup(awaitable):
+    """Repeated cancellation must wait for cleanup before propagating."""
+    task = asyncio.ensure_future(awaitable)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    result = task.result()
+    if cancelled is not None:
+        raise cancelled
+    return result
 
 
 def _run_env_server(
@@ -51,6 +66,7 @@ def _run_env_server(
     log_file: str,
     log_level: str,
     json_logging: bool,
+    ownership_id: str,
     legacy: bool = False,
     **kwargs,
 ) -> None:
@@ -63,13 +79,14 @@ def _run_env_server(
     method. ``legacy`` picks the v0 bridge."""
     from functools import partial
 
+    os.environ[ENV_OWNER_MARKER] = ownership_id
+    fh = open(log_file, "w", buffering=1)
+    os.dup2(fh.fileno(), sys.stdout.fileno())
+    os.dup2(fh.fileno(), sys.stderr.fileno())
     from verifiers.v1.serve import serve_env
 
     from prime_rl.orchestrator.utils import setup_env_server_logging
 
-    fh = open(log_file, "w", buffering=1)
-    os.dup2(fh.fileno(), sys.stdout.fileno())
-    os.dup2(fh.fileno(), sys.stderr.fileno())
     serve_env(
         legacy=legacy,
         log_setup=partial(setup_env_server_logging, log_level, json_logging),
@@ -88,6 +105,9 @@ class Env:
         self.requires_group_scoring: bool = False
         self._env_client: EnvClient | None = None
         self._env_server_process: BaseProcess | None = None
+        self._death_pipe = None
+        self._log_file: Path | None = None
+        self._owned: OwnedProcesses | None = None
 
     @property
     def name(self) -> str:
@@ -101,30 +121,67 @@ class Env:
 
     async def start(self, log_dir: Path, log_level: str | None = None, json_logging: bool = False) -> None:
         """Spawn the env server (if needed), connect, and cache its ``info``."""
-        external = self.config.address is not None
-        address = self.config.address or await self._spawn(log_dir, log_level or "INFO", json_logging)
-        get_logger().debug(f"Connecting {self.name} to env server {address}")
-        self._env_client = EnvClient(address=address)
-        # A spawned server already reported its address *after* binding + loading,
-        # so it's up — the untimed ``info`` below is enough. An external server has
-        # no such handshake, so poll until it answers before we block on ``info``.
-        if external:
-            await self.env_client.wait_for_server_startup()
-        info = await self.env_client.info()
-        self.num_tasks = info.num_tasks
-        self.requires_group_scoring = info.requires_group_scoring
+        if self._env_client is not None or self._env_server_process is not None:
+            raise RuntimeError(f"Env {self.name} already started")
+        deadline = time.monotonic() + self.config.startup_timeout
+        try:
+            address = self.config.address or await self._spawn(log_dir, log_level or "INFO", json_logging, deadline)
+            get_logger().debug(f"Connecting {self.name} to env server {address}")
+            self._env_client = EnvClient(address=address)
+
+            async def readiness():
+                if self.config.address is not None:
+                    await self.env_client.wait_for_server_startup(timeout=self.config.startup_timeout)
+                return await self.env_client.info()
+
+            # Pool health is answered by the broker; info must reach an initialized worker.
+            task = asyncio.create_task(readiness())
+            try:
+                while not task.done():
+                    self._check_startup(deadline)
+                    await asyncio.wait({task}, timeout=min(0.1, max(0, deadline - time.monotonic())))
+                info = task.result()
+                self._check_startup(None)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self.num_tasks = info.num_tasks
+            self.requires_group_scoring = info.requires_group_scoring
+        except BaseException:
+            await self.close()
+            raise
         num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
         get_logger().info(f"Env {self.name} ready: num_tasks={num_tasks} group_scoring={self.requires_group_scoring}")
 
-    async def _spawn(self, log_dir: Path, log_level: str, json_logging: bool) -> str:
+    def _check_startup(self, deadline: float | None, phase: str = "waiting for an initialized worker") -> None:
+        process = self._env_server_process
+        reason = None
+        if process is not None and process.exitcode is not None:
+            reason = f"server exited with code {process.exitcode}"
+        elif deadline is not None and time.monotonic() >= deadline:
+            reason = f"startup exceeded {self.config.startup_timeout}s {phase}"
+        if reason is not None:
+            tail = ""
+            if self._log_file is not None and self._log_file.exists():
+                with self._log_file.open("rb") as stream:
+                    stream.seek(max(0, self._log_file.stat().st_size - 4096))
+                    tail = stream.read().decode(errors="replace")
+            location = f"log={self._log_file}" if self._log_file is not None else f"address={self.config.address}"
+            raise RuntimeError(f"Env {self.name}: {reason}; {location}\n{tail}")
+
+    async def _spawn(self, log_dir: Path, log_level: str, json_logging: bool, deadline: float) -> str:
         """Spawn a v1 EnvServer child process (it loads the env; we never do).
         The server binds an OS-assigned port (``:0``) and reports the concrete
         address back over a queue — no free-port guess, no TOCTOU race. Its output
         goes to ``<log_dir>/<name>.log`` (``log_dir`` is already the train/eval-split
         ``.../logs/envs/{train,eval}`` the orchestrator passes in)."""
         ctx = mp.get_context("spawn")
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            raise RuntimeError("Owned environment cleanup requires Linux pidfd support in this Python runtime")
+        ownership_id = uuid.uuid4().hex
         address_queue: mp.Queue = ctx.Queue()
         log_file = log_dir / f"{self.name}.log"
+        self._log_file = log_file
         log_file.parent.mkdir(parents=True, exist_ok=True)
         get_logger().debug(f"Spawning env server {self.name} (id={self.config.env_id}, log={log_file})")
         server_kwargs = (
@@ -137,26 +194,39 @@ class Env:
             if self.config.is_legacy
             else dict(legacy=False, config=self.config)
         )
+        parent_pipe, child_pipe = ctx.Pipe()
+        self._death_pipe = parent_pipe
         process = ctx.Process(
             target=_run_env_server,
             kwargs=dict(
                 log_file=str(log_file),
                 log_level=log_level,
                 json_logging=json_logging,
+                ownership_id=ownership_id,
                 **vf.pool_serve_kwargs(self.config.pool),
                 address="tcp://127.0.0.1:0",
                 address_queue=address_queue,
+                death_pipe=child_pipe,
                 **server_kwargs,
             ),
             daemon=False,
         )
-        process.start()
-        self._env_server_process = process
         try:
-            address = await asyncio.to_thread(address_queue.get, timeout=ENV_SERVER_SPAWN_TIMEOUT)
-        except queue.Empty:
-            raise RuntimeError(f"Env server {self.name} did not report its address within {ENV_SERVER_SPAWN_TIMEOUT}s")
+            self._owned = OwnedProcesses(None, ownership_id, marker_name=ENV_OWNER_MARKER)
+            process.start()
+            self._env_server_process = process
+            self._owned.root_pid = process.pid
+            self._owned.refresh()
+            child_pipe.close()
+            while True:
+                self._check_startup(deadline, "waiting for the server address")
+                try:
+                    address = address_queue.get_nowait()
+                    break
+                except queue.Empty:
+                    await asyncio.sleep(min(0.1, max(0, deadline - time.monotonic())))
         finally:
+            child_pipe.close()
             address_queue.close()
             address_queue.join_thread()
         get_logger().debug(f"Env server {self.name} bound at {address}")
@@ -193,11 +263,49 @@ class Env:
         )
         return [ROLLOUT_TYPE.model_construct(**dict(wire)) for wire in wires]
 
-    def shutdown(self) -> None:
-        if self._env_server_process is None:
-            return
-        self._env_server_process.terminate()
-        self._env_server_process = None
+    def _begin_shutdown(self) -> None:
+        try:
+            if self._owned is not None:
+                self._owned.refresh()
+        finally:
+            try:
+                if self._death_pipe is not None:
+                    self._death_pipe.close()
+                    self._death_pipe = None
+            finally:
+                process = self._env_server_process
+                if process is not None and process.is_alive():
+                    process.terminate()
+
+    def shutdown(self, deadline: float | None = None) -> None:
+        deadline = time.monotonic() + 20 if deadline is None else deadline
+        self._begin_shutdown()
+        process = self._env_server_process
+        if process is not None:
+            if self._owned is None:
+                raise RuntimeError(f"Env {self.name}: missing ownership record for server {process.pid}")
+            now = time.monotonic()
+            self._owned.terminate(timeout=max(0, deadline - now))
+            process.join(timeout=5)
+            if process.is_alive():
+                raise RuntimeError(f"Env {self.name}: server {process.pid} survived cleanup")
+            self._env_server_process = None
+            self._owned = None
+
+    async def close(self) -> None:
+        """Close our client and reap our server; external servers remain untouched."""
+
+        async def cleanup():
+            client, self._env_client = self._env_client, None
+            actions = [asyncio.to_thread(self.shutdown)]
+            if client is not None:
+                actions.append(client.close())
+            results = await asyncio.gather(*actions, return_exceptions=True)
+            failures = [result for result in results if isinstance(result, BaseException)]
+            if failures:
+                raise BaseExceptionGroup(f"Env {self.name} cleanup failed", failures)
+
+        await _finish_cleanup(cleanup())
 
 
 class TrainEnv(Env):
@@ -237,6 +345,11 @@ class Envs(Generic[EnvT]):
 
     _envs: dict[str, EnvT]
 
+    def __init__(self, envs: Sequence[EnvT]):
+        self._envs = {env.name: env for env in envs}
+        if len(self._envs) != len(envs):
+            raise ValueError("Environment names must be unique within a group")
+
     @property
     def names(self) -> list[str]:
         return list(self._envs.keys())
@@ -257,27 +370,42 @@ class Envs(Generic[EnvT]):
     async def start(self, log_dir: Path, log_level: str | None = None, json_logging: bool = False) -> None:
         """Spawn env servers (where needed) and connect, one at a time. Each server
         binds an OS-assigned port and reports it back, so there's no port race."""
-        for env in self:
-            await env.start(log_dir=log_dir, log_level=log_level, json_logging=json_logging)
         atexit.register(self.shutdown)
+        try:
+            for env in self:
+                await env.start(log_dir=log_dir, log_level=log_level, json_logging=json_logging)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def close(self) -> None:
+        """Close every client/server, including after partially successful startup."""
+
+        async def cleanup():
+            results = await asyncio.gather(*(env.close() for env in self), return_exceptions=True)
+            failures = [result for result in results if isinstance(result, BaseException)]
+            if failures:
+                raise BaseExceptionGroup("Environment cleanup failed", failures)
+            atexit.unregister(self.shutdown)
+
+        await _finish_cleanup(cleanup())
 
     def shutdown(self) -> None:
         """Terminate all spawned env server processes."""
-        processes = [env._env_server_process for env in self if env._env_server_process is not None]
-        if not processes:
-            return
-        logger = get_logger()
-        logger.debug(f"Shutting down {len(processes)} env server(s)")
-        for p in processes:
-            p.terminate()
-        for p in processes:
-            p.join(timeout=25)
-            if p.is_alive():
-                logger.warning(f"Env server {p.pid} did not exit after 25s, force killing")
-                p.kill()
-                p.join(timeout=5)
+        failures = []
+        deadline = time.monotonic() + 20
         for env in self:
-            env._env_server_process = None
+            try:
+                env._begin_shutdown()
+            except Exception as error:
+                failures.append(error)
+        for env in self:
+            try:
+                env.shutdown(deadline=deadline)
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup("Environment shutdown failed", failures)
 
 
 class TrainEnvs(Envs[TrainEnv]):

@@ -9,6 +9,20 @@ description: Monitor an ongoing prime-rl training run — find the output direct
 
 ### On launch
 
+Before allocating training GPUs, check the authored environment roster in the
+same runtime with `uv run python -m prime_rl.utils.preflight_envs --orchestrator
+orchestrator.toml --bindings paths.json --output env-preflight`. Add
+`--require-finite` when the experiment requires finite tasksets. The result
+retains task counts, the first-epoch effect of configured exclusions, and cleanup
+status. It does not exercise rollouts or qualify a judge/model.
+
+Each environment's `startup_timeout` bounds both address discovery and the first
+worker's `info` response. Startup errors identify the environment and its log;
+inspect that log before trying again. Broker health alone cannot establish worker
+readiness. A failed partial startup closes previously started local environments;
+external servers are never stopped. This check does not establish that every
+worker in an elastic pool can serve future requests.
+
 1. Find the output dir and read the resolved configs at `{output_dir}/configs/` (start with `rl.toml`).
 2. Confirm all processes are alive and the run is making progress.
 3. Write the initial summary into `{output_dir}/STATUS.md`.

@@ -66,9 +66,9 @@ def live_thread_group(pid, state):
 class OwnedProcesses:
     """Track PID start times so cleanup cannot signal a reused unrelated PID."""
 
-    def __init__(self, root_pid, ownership_id):
+    def __init__(self, root_pid, ownership_id, *, marker_name="PRIME_RL_SUPERVISOR_ID"):
         self.root_pid = root_pid
-        self.ownership_marker = f"PRIME_RL_SUPERVISOR_ID={ownership_id}".encode()
+        self.ownership_marker = f"{marker_name}={ownership_id}".encode()
         self.known = {}
         self.cleanup_pids = set()
         self.cleanup_events = []

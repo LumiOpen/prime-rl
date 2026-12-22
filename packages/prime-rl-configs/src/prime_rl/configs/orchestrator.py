@@ -151,6 +151,9 @@ class EvalSamplingConfig(BaseConfig):
 
 
 class EnvConfig(vf.EnvServerConfig):
+    startup_timeout: float = Field(600.0, gt=0, allow_inf_nan=False)
+    """Seconds allowed for address discovery and a worker's info response, including taskset loading."""
+
     name: str | None = None
     """Display name for this environment in logs, metrics, and buffer keys. Defaults to the taskset id. Must be unique across all envs in the same group."""
 
