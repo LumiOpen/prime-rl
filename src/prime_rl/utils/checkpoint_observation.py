@@ -350,14 +350,24 @@ def build_plan(
     need(any(name.startswith("app.optimizers.state.") for name in expected), "Checkpoint has no AdamW state")
     need(any(name.startswith("app.scheduler.") for name in expected), "Checkpoint has no scheduler state")
     need(any(name.startswith("app.progress.") for name in expected), "Checkpoint has no trainer Progress")
+    need(
+        expected.get("app.progress.step") == {"kind": "scalar", "value": scalar_value(step)},
+        "Saved trainer step differs from selected resume step",
+    )
     saved = torch.load(orchestrator_checkpoint, map_location="cpu", weights_only=False)
     need(set(saved) == {"progress"}, "Unsupported orchestrator checkpoint")
+    orchestrator_progress = asdict(saved["progress"])
+    need(
+        type(orchestrator_progress.get("step")) is int and orchestrator_progress["step"] == step + 1,
+        "Saved orchestrator next-step differs from selected interval checkpoint",
+    )
     need(
         all(file_stamp(path.stat()) == stamp for path, stamp in stamps.items()),
         "Checkpoint changed while creating plan",
     )
     plan = {
         "schema": SCHEMA,
+        "checkpoint_kind": "single-run-interval",
         "launch_id": launch_id,
         "world_size": world_size,
         "resume_step": step,
@@ -370,7 +380,7 @@ def build_plan(
         "trainer_state": expected,
         "trainer_output": str(Path(trainer_output).resolve()),
         "orchestrator_output": str(Path(orchestrator_output).resolve()),
-        "orchestrator_progress": scalar_value(asdict(saved["progress"])),
+        "orchestrator_progress": scalar_value(orchestrator_progress),
         "scope": "Instrumented post-load model/AdamW/scheduler/Progress checks before resume. No RNG, source cursor or trajectory claim.",
     }
     receipts.mkdir()

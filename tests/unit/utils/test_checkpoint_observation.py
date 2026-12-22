@@ -185,6 +185,27 @@ def test_plan_paths_must_be_fresh(prepared):
         )
 
 
+@pytest.mark.parametrize("which", ["trainer", "orchestrator"])
+def test_mislabeled_or_mismatched_checkpoint_steps_are_rejected(prepared, which):
+    *_, output, plan = prepared
+    selected_step = 3 if which == "trainer" else 2
+    if which == "orchestrator":
+        torch.save({"progress": SavedProgress(step=2)}, plan["orchestrator_checkpoint"])
+    with pytest.raises(ValueError, match=f"Saved {which} .*step differs"):
+        observation.build_plan(
+            plan["trainer_checkpoint"],
+            plan["orchestrator_checkpoint"],
+            output.parent / "other-plan.json",
+            output.parent / "other-receipts",
+            "new-launch",
+            1,
+            selected_step,
+            3,
+            output.parent,
+            output.parent,
+        )
+
+
 def test_scalar_types_and_float_values_are_not_coerced():
     assert observation.scalar_value(1) != observation.scalar_value(True)
     assert observation.scalar_value(1) != observation.scalar_value(1.0)

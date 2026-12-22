@@ -43,12 +43,14 @@ stale receipts, different sources or output paths, missing roles, and mismatched
 state fail the diagnostic. The receipt wait is bounded by `--timeout-seconds`
 (default 600). Keep the outer run supervisor's timeout and owned-process cleanup.
 
-Supported observations use unwrapped PyTorch AdamW with every model parameter in
+Supported observations use a single-run interval checkpoint and unwrapped PyTorch AdamW with every model parameter in
 the optimizer. Tensor dtype, global shape and local shard offsets must match a
 saved DCP chunk; reshaped or resharded checkpoint layouts are rejected. The union of
 rank observations must cover all saved chunks. Saved counter values are compared
 directly, including interval checkpoints whose counters precede the latest metric
-update. This does not change optimization or reduction dtypes.
+update. The saved trainer step must equal the selected resume step; the saved
+orchestrator step must be the following step, as recorded after shipping the
+interval batch. This does not change optimization or reduction dtypes.
 
 Archive the plan, all role receipts, native logs and output artifacts with the
 normal completion evidence. A matched load receipt proves restoration at that
