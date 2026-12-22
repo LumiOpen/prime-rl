@@ -258,7 +258,14 @@ def test_settings_are_observed_or_explicitly_source_derived(tmp_path, checker):
         conventions({}, cases, checker)
 
 
-def native_scored_fixture(tmp_path, checker):
+def native_scored_fixture(tmp_path, checker, monkeypatch):
+    from prime_rl.utils.native_bf16 import emit_native
+
+    identity = str(uuid.uuid4())
+    journals = tmp_path / "trainer-journals"
+    monkeypatch.setenv(obs.ENV, str(journals))
+    monkeypatch.setenv(obs.ID_ENV, identity)
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
     recipe = {
         "provider_sha256": "a" * 64,
         "interface_sha256": "b" * 64,
@@ -267,15 +274,16 @@ def native_scored_fixture(tmp_path, checker):
         "blas_preference": "cublas",
         "sampler_linear": "torch",
     }
-    template_rows, _ = completion_rows(recipe, observation_id="test")
-    rows = [copy.deepcopy(row) for row in template_rows if row["event"].startswith("native_bf16_trainer_")]
+    template_rows, _ = completion_rows(recipe, observation_id=identity)
+    template = copy.deepcopy(
+        next(row["payload"] for row in template_rows if row["event"] == "native_bf16_trainer_loaded")
+    )
     manifest = {"directory": "/parent", "files": {"config.json": {"sha256": "a" * 64, "bytes": 1}}}
-    for row in rows:
-        state = row["payload"]["state"]
-        state["load"]["parent"] = manifest
-        state["blas"]["load"] = copy.deepcopy(state["load"])
-        row["receipt"] = obs.digest(row)
-        row["sequence"] *= 10
+    state = template["state"]
+    state["pid"] = os.getpid()
+    state["load"].update(parent=manifest, pid=os.getpid())
+    state["blas"].update(pid=os.getpid(), load=copy.deepcopy(state["load"]))
+    emit_native("native_bf16_trainer_loaded", **template)
     sample = trace_sample(trace(completion=7))
     case = {
         "case_id": "case",
@@ -297,26 +305,27 @@ def native_scored_fixture(tmp_path, checker):
         "run_step": 1,
     }
     model_output = {"logprobs": torch.tensor(sample.logprobs), "entropy": torch.ones(count)}
+    for event in ("forward_start", "forward_end"):
+        emit_native("native_bf16_trainer_" + event, **{**template, "step": 1, "micro_step": 0})
     exporter.export(1, 0, batch, model_output, [count], SimpleNamespace())
     exporter.mark_stable({"run_default"})
     exporter.close()
     path = tmp_path / "run_default" / "token_exports" / "step_1" / "rank_0.jsonl"
     export = json.loads(path.read_text())
-    rows.append(
-        {
-            "event": "trainer_tokens",
-            "payload": {
-                key: export[key]
-                for key in ("step", "export_step", "rank", "micro_step", "export_sequence_idx", "run_id")
-            }
-            | {"sample": case["sample"]},
-            "host": "cpu-fixture",
-            "pid": 11,
-            "sequence": 25,
-        }
-    )
+    for event in ("optimizer_start", "optimizer_complete", "closed"):
+        emit_native("native_bf16_trainer_" + event, **{**template, "step": 1, "micro_step": None})
+    rows = obs.read_journals(journals)
+    assert [row["event"] for row in rows] == [
+        "native_bf16_trainer_loaded",
+        "native_bf16_trainer_forward_start",
+        "native_bf16_trainer_forward_end",
+        "trainer_tokens",
+        "native_bf16_trainer_optimizer_start",
+        "native_bf16_trainer_optimizer_complete",
+        "native_bf16_trainer_closed",
+    ]
     plan = {
-        "observation_id": "test",
+        "observation_id": identity,
         "checkpoint": "sha256:" + checkpoint_identity(manifest),
         "runtime": {"trainer": {"effective_config": {"distributed_layout": {"processes": 1}}}},
     }
@@ -339,10 +348,10 @@ def native_scored_fixture(tmp_path, checker):
 
 def test_native_token_export_binds_forward_and_rejects_transport_or_order_changes(tmp_path, monkeypatch, checker):
     monkeypatch.delenv(obs.ENV, raising=False)
-    args = native_scored_fixture(tmp_path, checker)
+    args = native_scored_fixture(tmp_path, checker, monkeypatch)
     records, acks = trainer_records(*args, checker)
     assert len(records) == len(acks) == 1 and records[0]["sampling_logprobs"][-1] == -1.0
-    for mutation in ("token", "probability", "mask", "optimizer_order", "missing_case"):
+    for mutation in ("token", "probability", "mask", "optimizer_order", "missing_case", "extra_rank"):
         changed = copy.deepcopy(args)
         if mutation == "token":
             changed[1][0]["token_ids"][-1] += 1
@@ -351,7 +360,9 @@ def test_native_token_export_binds_forward_and_rejects_transport_or_order_change
         elif mutation == "mask":
             changed[1][0]["loss_mask"][-1] = False
         elif mutation == "optimizer_order":
-            next(row for row in changed[0] if row["event"] == "native_bf16_trainer_optimizer_start")["sequence"] = 15
+            next(row for row in changed[0] if row["event"] == "native_bf16_trainer_optimizer_start")["sequence"] = 1
+        elif mutation == "extra_rank":
+            changed[1].append({**changed[1][0], "rank": 99})
         else:
             changed[1].clear()
         with pytest.raises(ValueError):
@@ -375,6 +386,7 @@ def test_native_configuration_preserves_arithmetic_and_context(tmp_path):
     }
     authored = configs(recipe)
     authored["trainer"]["model"].update(seq_len=32768, cp=1, ep=1)
+    authored["trainer"]["rollout_transport"] = {"type": "zmq"}
     authored["inference"]["vllm_extra"]["logprobs_mode"] = "raw_logprobs"
     request = {}
     for role, config_type in (("trainer", TrainerConfig), ("inference", InferenceConfig)):
@@ -389,11 +401,13 @@ def test_native_configuration_preserves_arithmetic_and_context(tmp_path):
     assert trained["model"] == {**before["model"], "name": str(root / "parent")}
     assert trained["optim"] == {**before["optim"], "lr": 0.0}
     assert trained["max_concurrent_runs"] == trained["max_steps"] == 1
+    assert original["rollout_transport"]["type"] == "zmq"
+    assert trained["rollout_transport"] == {"type": "filesystem"}
 
 
 def test_existing_numeric_checker_scores_raw_probabilities_and_keeps_tolerances(tmp_path, monkeypatch, checker):
     monkeypatch.delenv(obs.ENV, raising=False)
-    args = native_scored_fixture(tmp_path, checker)
+    args = native_scored_fixture(tmp_path, checker, monkeypatch)
     trained, acknowledgments = trainer_records(*args, checker)
     case = args[2][0]
     sampler = {
@@ -609,7 +623,7 @@ def test_closed_native_cohort_joins_exact_population_and_relocated_evidence(tmp_
     screen, journals, inputs = stationary_fixture(tmp_path, monkeypatch)
     retained = load_capture(screen, journals)
     assert len(retained["groups"][0]["cases"]) == 4
-    assert retained["ambiguous_request_attribution"]
+    assert retained["ambiguous_request_attribution"] == [f"case-0-{index}" for index in range(4)]
     relocated = tmp_path / "relocated"
     shutil.copytree(screen, relocated)
     assert load_capture(relocated, journals)["groups"] == retained["groups"]

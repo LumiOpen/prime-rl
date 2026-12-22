@@ -11,6 +11,9 @@ uv run python -m prime_rl.utils.captured_rollout_scoring \
 ```
 
 Add `--prepare-only` to validate and seal inputs without starting GPU processes.
+It exits `0` with `status: prepared` and writes `plan.json`; it does not write a
+numerical `result.json`. Each invocation requires a fresh `--output` directory,
+including actual scoring after a prepare-only check.
 Preparation copies the parent checkpoint and tokenizer into the new attempt, so
 allow disk space for one checkpoint. Run inside your existing ROCm allocation;
 the command owns and cleans up only its trainer process group.
@@ -35,7 +38,8 @@ the same shape as the native parity smoke request. Keep the original numerical
 limits, minimum case/token coverage, and log-probability floor; this command
 binds that policy to the retained cases and actual scoring runtime.
 
-The trainer uses the complete native single-run batch. Packing creates as many
+The diagnostic uses filesystem rollout transport and the complete native
+single-run batch. Packing creates as many
 micro-batches as needed, and every score is captured before its first optimizer
 action. LR is zero and advantages are one for this diagnostic. Context length,
 model arithmetic, optimizer/reduction dtypes and original masks are preserved.
@@ -50,7 +54,8 @@ limits passed; exit `2` means they failed. Setup, incomplete evidence and traine
 errors exit nonzero and retain the attempt for inspection. A missing report is
 never a pass.
 
-Read `qualification` and `settings_evidence` alongside `status`. Server-observed
+Read `qualification` alongside `status`. Its `sampling_settings` and
+`request_attribution` fields report independent evidence limits. Server-observed
 sampling settings support stronger interpretation than a source reconstruction.
 Identical repeated outputs retain their multiplicity; ambiguous request
 attribution is reported and limits conclusions about individual engines.
@@ -66,16 +71,18 @@ Keep them. Add `sampling_convention` to the request, pointing to a reviewed
 source-reconstruction JSON with:
 
 - `schema_version: 1`, `provenance: "derived_from_pinned_source"`, and `review_reference`.
-- `native_source_sha256` matching the cohort's `inputs.json` source inventory.
+- `native_source_sha256` matching `source.content_sha256` in the cohort's
+  `inputs.json` (a bare SHA256, without the `sha256:` prefix).
 - `sources`: source paths mapped to `{ "sha256": "…", "bytes": 123 }` pins.
 - `logprobs_mode: "raw_logprobs"` and `parameters`: the pinned server sampling
   defaults, covering the fields in `sampling_evidence.SAMPLING_FIELDS`.
 
 Review the captured server handler, dependency defaults, and retained client
 sampling fields. The scorer overlays explicit client settings on these defaults
-and checks the full-vocabulary, temperature-1 convention. It labels the result
-as numerical investigation with source-derived settings, never as observed
-server metadata. Do not rerun a useful captured population merely to add this
+and checks the full-vocabulary, temperature-1 convention. Its
+`qualification.sampling_settings` retains `derived_from_pinned_source`, including
+when request attribution is ambiguous. It never relabels this as observed server
+metadata. Do not rerun a useful captured population merely to add this
 metadata.
 
 This check covers a stationary parent and its captured outputs. It does not

@@ -51,6 +51,7 @@ def native_configs(request, root, cases, parent):
     training["optim"]["lr"] = 0.0
     training["scheduler"] = {"type": "constant"}
     training["weight_broadcast"] = {"type": "filesystem"}
+    training["rollout_transport"] = {"type": "filesystem"}
     training["tokenizer"] = {"name": str(root / "tokenizer")}
     trainer = TrainerConfig.model_validate(training)
     capture.require(
@@ -322,7 +323,11 @@ def main():
     try:
         request = read_json(args.request)
         plan = prepare(request, args.output)
-        if not args.prepare_only:
+        if args.prepare_only:
+            print(
+                json.dumps({"status": "prepared", "plan": str(args.output / "plan.json"), "numerical_check_run": False})
+            )
+        else:
             from prime_rl.utils.captured_rollout_compare import collect
 
             run(request, args.output, plan)
@@ -332,6 +337,8 @@ def main():
                     {
                         "status": result["status"],
                         "settings_evidence": result["settings_evidence"],
+                        "qualification": result["qualification"],
+                        "ambiguous_request_attribution": result["ambiguous_request_attribution"],
                         "report": str(args.output / "result.json"),
                     }
                 )

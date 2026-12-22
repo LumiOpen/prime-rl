@@ -1,10 +1,10 @@
 """Bind ordinary native token exports to retained sampler receipts and a pinned checker."""
 
 import copy
-import importlib.util
+import hashlib
 import math
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 from prime_rl.utils import parity_capture as capture
 from prime_rl.utils.captured_rollout_data import checkpoint_identity, read_json, same_file
@@ -14,12 +14,13 @@ from prime_rl.utils.rl_observation import file_identity, read_journals, sample_i
 
 def load_checker(request):
     path = Path(request["comparator"]).resolve()
+    source = path.read_bytes()
     capture.require(
-        file_identity(path)["sha256"] == request["comparator_sha256"], "Numerical comparator source changed"
+        hashlib.sha256(source).hexdigest() == request["comparator_sha256"], "Numerical comparator source changed"
     )
-    spec = importlib.util.spec_from_file_location("captured_rollout_pinned_checker", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = ModuleType("captured_rollout_pinned_checker")
+    module.__file__ = str(path)
+    exec(compile(source, str(path), "exec"), module.__dict__)
     return module
 
 
@@ -71,7 +72,7 @@ def conventions(request, cases, checker):
         if evidence is None:
             capture.require(
                 fallback is not None,
-                "Retained sampling settings are not server-observed. Supply --request sampling_convention with reviewed pinned-source defaults; keep the existing captured tokens.",
+                'Retained sampling settings are not server-observed. Add "sampling_convention" to the --request JSON with reviewed pinned-source defaults; keep the existing captured tokens.',
             )
             evidence = fallback
         else:
@@ -140,6 +141,10 @@ def trainer_records(rows, exports, cases, plan, config, semantics, checker):
     expected = {case["case_id"]: case for case in cases}
     capture.require(len(expected) == len(cases), "Duplicate retained case IDs")
     ranks = range(plan["runtime"]["trainer"]["effective_config"]["distributed_layout"]["processes"])
+    capture.require(
+        len(exports) == len(cases) and all(type(row["rank"]) is int and row["rank"] in ranks for row in exports),
+        "Token export count/rank roster differs from the complete captured population",
+    )
     native = [row for row in rows if row["event"].startswith("native_bf16_trainer_")]
     capture.require({row["payload"]["rank"] for row in native} == set(ranks), "Missing or unexpected trainer rank")
     records, acks, used, owners = [], [], set(), set()
@@ -352,7 +357,16 @@ def collect(root):
     }
     import json
 
-    exports = [json.loads(line) for path in export_paths for line in path.read_text().splitlines()]
+    exports = []
+    ranks = range(plan["runtime"]["trainer"]["effective_config"]["distributed_layout"]["processes"])
+    for path in export_paths:
+        rank = int(path.stem.removeprefix("rank_"))
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        capture.require(
+            rank in ranks and all(row["rank"] == rank for row in records),
+            "Token export filename/rank differs from the trainer roster",
+        )
+        exports.extend(records)
     train_config = read_json(root / "effective-configs.json")["trainer"]
     trained, train_ack = trainer_records(rows, exports, cases, plan, train_config, semantics, checker)
     sampled, sample_ack = sampler_records(cohort, semantics, plan["checkpoint"])
@@ -401,14 +415,12 @@ def collect(root):
     }
     result = checker.compare(pair["trainer"], pair["sampler"], probes, scoped)
     result["settings_evidence"] = sorted({item["evidence"]["provenance"] for item in semantics.values()})
-    result["qualification"] = (
-        "observed_stationary_capture"
-        if result["settings_evidence"] == ["observed_server_resolved"]
-        else "numeric_investigation_with_source_derived_settings"
-    )
+    result["qualification"] = {
+        "scope": "stationary_numeric_investigation",
+        "sampling_settings": result["settings_evidence"],
+        "request_attribution": "ambiguous" if cohort["ambiguous_request_attribution"] else "unique",
+    }
     result["ambiguous_request_attribution"] = cohort["ambiguous_request_attribution"]
-    if cohort["ambiguous_request_attribution"]:
-        result["qualification"] = "numeric_investigation_with_ambiguous_request_attribution"
     result["policy_source"] = file_identity(request["tolerance"])
     result["retained_capture"] = cohort["files"]
     result["scoring_evidence"] = pins

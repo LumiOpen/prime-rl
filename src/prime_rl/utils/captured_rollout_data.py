@@ -299,13 +299,14 @@ def load_capture(screen, observations):
             "Captured sampler source differs from the retained native inventory",
         )
     ambiguous = []
+    multiplicity = {identity: len(candidates) for identity, candidates in requests.items()}
     for group in groups:
         for case in group["cases"]:
             candidates = requests.get(case["sample"]["sample_sha256"], [])
             require(candidates, "Captured rollout does not match an actual sampler token/probability receipt")
             # Identical repetitions remain separate cases. A multiset join preserves
             # their multiplicity; ambiguous replica attribution stays explicit.
-            if len(candidates) > 1:
+            if multiplicity[case["sample"]["sample_sha256"]] > 1:
                 ambiguous.append(case["case_id"])
             request = candidates.pop(0)
             start = request["start"]["payload"]
