@@ -148,12 +148,11 @@ class StaticInferencePool:
                 client_config.is_elastic
                 or client_config.router_url
                 or client_config.dp_rank_count != 1
-                or len(client_config.base_url) != 1
-                or len(self._admin_clients) != 1
+                or len(client_config.base_url) != len(self._admin_clients)
                 or train_client_type != "renderer"
             ):
-                raise ValueError("request_drain requires one static token-generation client and one admin endpoint")
-            self._consistency = RequestConsistencyClient(self._admin_clients[0])
+                raise ValueError("request_drain requires static token-generation clients with matching admin endpoints")
+            self._consistency = [RequestConsistencyClient(client) for client in self._admin_clients]
         self._skip_model_check = client_config.skip_model_check
         self._wait_for_ready_timeout = client_config.wait_for_ready_timeout
         self._eval_cycle = cycle(self._eval_clients)
@@ -191,13 +190,16 @@ class StaticInferencePool:
         )
         await maybe_check_has_model(self._admin_clients, model_name, skip_model_check=self._skip_model_check)
         if self._consistency is not None:
-            await self._consistency.initialize()
+            await self._settle_consistency("initialize")
 
     async def update_weights(self, weight_dir: Path | None, lora_name: str | None = None, step: int = 0) -> None:
         if self._consistency is not None:
             if weight_dir is None or lora_name is not None:
                 raise ValueError("request_drain requires a complete filesystem checkpoint without LoRA")
-            await self._consistency.reload(weight_dir, step)
+            from prime_rl.utils.rl_observation import checkpoint_manifest
+
+            source = await asyncio.to_thread(checkpoint_manifest, weight_dir)
+            await self._settle_consistency("reload", weight_dir, step, source=source)
             return
         await update_weights(self._admin_clients, weight_dir, lora_name=lora_name, step=step)
 
@@ -211,10 +213,29 @@ class StaticInferencePool:
     async def stop(self) -> None:
         await self._scorer.aclose()
 
+    async def _settle_consistency(self, method, *args, **kwargs):
+        results = await asyncio.gather(
+            *(getattr(client, method)(*args, **kwargs) for client in self._consistency), return_exceptions=True
+        )
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            if len(self._consistency) == 1:
+                raise errors[0]
+            failures = [
+                f"{self._admin_clients[index].base_url}: {type(result).__name__}: {result}"
+                for index, result in enumerate(results)
+                if isinstance(result, BaseException)
+            ]
+            raise BaseExceptionGroup(
+                f"Policy replicas failed to {method}; every operation settled: " + "; ".join(failures), errors
+            )
+        return results
+
     async def close_policy_requests(self, timeout_s: float) -> dict:
         if self._consistency is None:
             raise ValueError("Terminal policy closure requires request_drain")
-        return await self._consistency.close(timeout_s)
+        closures = await self._settle_consistency("close", timeout_s)
+        return closures[0] if len(closures) == 1 else {"engines": closures}
 
 
 async def setup_inference_pool(

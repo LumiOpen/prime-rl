@@ -430,26 +430,43 @@ async def request_completed(engine, context, output):
         audit(lambda error=error: _raise(error))
 
 
-def read_journals(directory):
+def read_journals(directory, *, process_owners=None, allow_incomplete=False):
     rows = []
     seen = set()
     for path in sorted(Path(directory).glob("*.jsonl")):
+        if process_owners is not None:
+            identity = path.name.removesuffix(".jsonl").rsplit("-", 2)
+            if len(identity) != 3 or (identity[0], identity[1]) not in {
+                (host, str(pid)) for host, pid in process_owners
+            }:
+                continue
         previous, sequence, clock = None, 0, -1
-        for line in path.read_text().splitlines():
-            row = json.loads(line)
-            expected = digest({k: v for k, v in row.items() if k != "receipt"})
-            if (
-                row["receipt"] in seen
-                or row["receipt"] != expected
-                or row["previous"] != previous
-                or row["sequence"] != sequence
-                or row["monotonic_ns"] < clock
-            ):
-                raise ValueError(f"invalid observation journal: {path.name}")
+        for line in path.read_text().splitlines(keepends=True):
+            if allow_incomplete and not line.endswith("\n"):
+                break
+            try:
+                row = json.loads(line)
+                expected = digest({k: v for k, v in row.items() if k != "receipt"})
+                if (
+                    row["receipt"] in seen
+                    or row["receipt"] != expected
+                    or row["previous"] != previous
+                    or row["sequence"] != sequence
+                    or row["monotonic_ns"] < clock
+                ):
+                    raise ValueError(f"invalid observation journal: {path.name}")
+                if process_owners is not None and (row["host"], row["pid"]) not in process_owners:
+                    raise ValueError("Journal row differs from its owned filename")
+            except (ValueError, KeyError, TypeError):
+                if allow_incomplete:
+                    break
+                raise
             seen.add(row["receipt"])
             previous, clock = row["receipt"], row["monotonic_ns"]
             sequence += 1
             rows.append(row)
+    if not rows and allow_incomplete:
+        return []
     if not rows:
         raise ValueError("no observation journals")
     if len({r["observation_id"] for r in rows}) != 1:
@@ -666,6 +683,91 @@ def verify_terminal_consistency(rows, consistency=None):
     }
 
 
+def consistency_partitions(rows):
+    """Partition replicas by retained frontend and physical-worker receipt ownership."""
+    initial = [row for row in rows if row["event"] == "request_consistency_initialized"]
+    by_receipt = {row["receipt"]: row for row in rows}
+    partitions, frontends, workers = {}, {}, {}
+    for row in initial:
+        engine = row["payload"]["engine_id"]
+        frontend = row["host"], row["pid"]
+        if engine in partitions or frontend in frontends:
+            raise ValueError("Duplicate policy engine or frontend ownership")
+        partitions[engine] = []
+        frontends[frontend] = engine
+        for state in row["payload"]["observed_workers"]:
+            physical = by_receipt.get(state["receipt"])
+            if physical is None or physical["host"] != row["host"]:
+                raise ValueError("Policy worker lacks a retained local load receipt")
+            identity = physical["host"], physical["pid"]
+            if identity in workers:
+                raise ValueError("Policy replicas share a physical worker")
+            workers[identity] = engine
+    if any(identity in frontends and frontends[identity] != engine for identity, engine in workers.items()):
+        raise ValueError("Policy replicas share frontend and worker processes")
+    for row in rows:
+        event, payload = row["event"], row["payload"]
+        identity = row["host"], row["pid"]
+        engine = None
+        if event == "request_consistency_close_acknowledged":
+            engine = payload.get("engine_id")
+        elif event.startswith(("request_", "native_bf16_request_")):
+            engine = frontends.get(identity)
+        elif event.startswith(("worker_", "native_bf16_sampler_")):
+            engine = workers.get(identity)
+        else:
+            continue
+        if engine not in partitions:
+            raise ValueError("Orphan policy event outside the retained engine roster")
+        partitions[engine].append(row)
+    return partitions
+
+
+def verify_replica_checkpoints(partitions, rows):
+    """All static replicas must acknowledge the same parent and reload sequence."""
+    schedules = []
+    broadcasts = {
+        (r["payload"]["checkpoint"]["directory"], r["payload"]["checkpoint"]["content_sha256"], r["payload"]["step"])
+        for r in rows
+        if r["event"] == "trainer_broadcast"
+    }
+    for group in partitions.values():
+        initial = next(r for r in group if r["event"] == "request_consistency_initialized")
+        parent = [(w["rank"], w["weight_dir"], w["checkpoint_sha256"]) for w in initial["payload"]["workers"]]
+        reloads = sorted(
+            (r["payload"] for r in group if r["event"] == "request_consistent_reload_completed"),
+            key=lambda item: item["generation"],
+        )
+        schedule = []
+        for payload in reloads:
+            request = payload["request"]
+            source = (str(Path(request["weight_dir"]).resolve()), request["checkpoint_sha256"], request["step"])
+            if source not in broadcasts:
+                raise ValueError("Replica reload does not bind an observed trainer broadcast")
+            schedule.append((payload["generation"], *source))
+        terminal = [r["payload"]["generation"] for r in group if r["event"] == "request_consistency_closed"]
+        schedules.append((parent, schedule, terminal))
+    if not schedules or any(schedule != schedules[0] for schedule in schedules[1:]):
+        raise ValueError("Policy replicas disagree on parent, checkpoint sequence or terminal generation")
+
+
+def consistency_engines(summary):
+    if "engines" in summary:
+        return [entry["engine_id"] for entry in summary["engines"]]
+    return [summary["engine_id"]]
+
+
+def terminal_consistency_complete(summary):
+    return (
+        bool(summary)
+        and all(
+            entry.get("terminal_closure_receipt") and entry.get("terminal_acknowledgement_receipt")
+            for entry in summary.get("engines", [summary])
+        )
+        and bool(summary.get("engines", [summary]))
+    )
+
+
 def verify(directory, observation_id=None):
     """Join an observed single-run prefix; this does not establish run completion."""
     from collections import Counter, defaultdict
@@ -691,10 +793,19 @@ def verify(directory, observation_id=None):
         raise ValueError("Observation journals mix request consistency modes")
     if modes == {"request_drain"} or strict_events:
         engines = {row["payload"].get("consistency_engine_id") for row in rows if row["event"] == "request_started"}
-        if len(engines) > 1 or not all(isinstance(value, str) and value for value in engines):
+        if not all(isinstance(value, str) and value for value in engines):
             raise ValueError("Observation journals mix request consistency engine lifetimes")
-        consistency_summary = verify_consistency_chain(rows)
-        consistency_summary = verify_terminal_consistency(rows, consistency_summary)
+        initial = [row for row in rows if row["event"] == "request_consistency_initialized"]
+        if len(initial) <= 1 and len(engines) > 1:
+            raise ValueError("Observation journals mix request consistency engine lifetimes without replica bindings")
+        if len(initial) <= 1:
+            consistency_summary = verify_terminal_consistency(rows)
+        else:
+            partitions = consistency_partitions(rows)
+            if not engines <= partitions.keys():
+                raise ValueError("Request refers to an unbound policy engine")
+            consistency_summary = {"engines": [verify_terminal_consistency(group) for group in partitions.values()]}
+            verify_replica_checkpoints(partitions, rows)
     for row in rows:
         event, payload = row["event"], row["payload"]
         if event == "request_started":
@@ -781,9 +892,26 @@ def verify(directory, observation_id=None):
             if not candidates or used[identity] >= len(candidates):
                 raise ValueError("shipped sample lacks completed sampler evidence")
             versions = {digest(c["workers"]) for c in candidates}
+            if consistency_summary is not None and "engines" in consistency_summary:
+                versions = {
+                    digest(
+                        [
+                            {
+                                "rank": w["rank"],
+                                "generation": w["generation"],
+                                "checkpoint": {
+                                    "directory": w["checkpoint"]["directory"],
+                                    "content_sha256": w["checkpoint"]["content_sha256"],
+                                },
+                            }
+                            for w in c["workers"]
+                        ]
+                    )
+                    for c in candidates
+                }
             if len(versions) != 1:
                 raise ValueError("ambiguous physical weight generation for shipped sample")
-            workers = candidates[0]["workers"]
+            workers = list({w["receipt"]: w for c in candidates for w in c["workers"]}.values())
             changed = all(
                 w["generation"] > 0 and by_receipt[w["receipt"]]["payload"].get("sampled_change") == "observed"
                 for w in workers

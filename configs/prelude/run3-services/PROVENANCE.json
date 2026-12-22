@@ -1,0 +1,17 @@
+{
+  "historical_source_repository": "https://github.com/OpenEuroLLM/post-training-hub",
+  "historical_source_commit": "e3cf5e749bfa6eb2d2d90213b6dddfe3defa9842",
+  "historical_files": {
+    "train_config.toml": "83d4ceeaf51dbd9b0ff39dbcb243f6c7679bc4b7a005c1d05129c974b026beaa",
+    "orch_config.toml": "7c848dfae08362954d797f0bab50c8649a895620e1b07565f50e3eaa7143dde1"
+  },
+  "explicit_full_experiment_changes": [
+    "Fresh local HF parent binding; no optimizer resume",
+    "Filesystem request_drain replaces historical NCCL",
+    "Observed ordinary native BF16 controls and token export",
+    "Authored 8 trainer ranks; 32 TP1/DP1 policies packed 8 per host; judge on final dedicated host",
+    "Judge TP1/DP8 with one API server and 36864 context from retained mixed-v2 launcher, not recovered exact Run3d judge config",
+    "Offline tracking and new experiment name"
+  ],
+  "qualification": "unqualified; full experiment is not an exact historical replay"
+}

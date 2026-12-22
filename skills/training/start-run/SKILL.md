@@ -245,3 +245,29 @@ curl http://localhost:8000/v1/chat/completions \
 - `packages/prime-rl-configs/src/prime_rl/configs/` — all config classes
 - `configs/debug/` — minimal debug configs
 - `examples/` — full example configs (e.g. `reverse-text/`)
+
+### Managed schema-2 judge and policy replicas
+
+For the explicit extended component route, `prepare_components --judge judge.toml`
+adds one dedicated frozen rubric-judge task after the policy tasks. Every
+`rubric-judge-env` consumer must bind that model and root HTTP URL exactly.
+`--pin-parent` pins both policy and judge model inventories. The judge uses one
+API server with authored local TP/DP; set `api_server_count=1` explicitly when
+DP exceeds one. It receives no policy observation or reload controls.
+
+`deployment.num_infer_replicas` selects independent TP1/DP1 policy processes;
+`policy_replicas_per_node` packs them onto consecutive assigned GPUs, with
+consecutive ports from `inference.server.port`. `num_infer_nodes` remains one
+per replica; each process is local. The total owned step has T + ceil(R/P) + J
+nodes, where T is trainer nodes, R is policy replicas, P is replicas per host
+and J is one when a judge is selected. The first policy task is coordinator.
+Every endpoint is explicit and must match its observed assigned host. A remote
+policy needs a wildcard listen address. Reuse the normal native worker command
+once per node; no nested scheduler work is created.
+
+Per-engine request-drain reload and terminal proofs remain mandatory. A failure
+in any service stops the attempt; services shut down intentionally only after
+trainer/orchestrator closure is verified. See
+[`configs/prelude/run3-services`](../../../configs/prelude/run3-services/README.md)
+for the bounded test and separately named proposed full mix. NCCL, resume and
+unqualified multi-turn/truncation cases are not enabled by adding services.

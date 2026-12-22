@@ -184,6 +184,10 @@ def prepare_run(directory):
         and config.inference.weight_update_consistency == "request_drain",
         "Prepared completion requires filesystem request_drain observation",
     )
+    need(
+        len(config.orchestrator.model.client.base_url) == config.orchestrator.model.client.request_drain_replicas == 1,
+        "Combined prepared runs require one direct policy endpoint",
+    )
     trainer = config.trainer
     need(
         trainer.max_concurrent_runs == 1 and trainer.model.lora is None and trainer.bench is None,
@@ -441,10 +445,13 @@ def collect_completion(report, lifecycle, *, rank_owners=None, observation=None)
     need(inventory(report["parent"]["directory"]) == report["parent"], "Parent changed during execution")
     if observation is None:
         observation = verify(report["observation_directory"], report["observation_id"])
+    from prime_rl.utils.rl_observation import consistency_engines, terminal_consistency_complete
+
     need(
         observation["weight_update_consistency"] == "request_drain"
-        and observation["request_consistency"].get("terminal_closure_receipt")
-        and observation["request_consistency"].get("terminal_acknowledgement_receipt"),
+        and terminal_consistency_complete(observation["request_consistency"])
+        and len(consistency_engines(observation["request_consistency"]))
+        == report["configured"].get("policy_replicas", 1),
         "Native training observation is not closed",
     )
     report["observation"] = observation

@@ -19,8 +19,14 @@ from pydantic import BaseModel
 from prime_rl.configs.algorithm import FrozenModelConfig
 from prime_rl.configs.inference import InferenceConfig
 from prime_rl.configs.orchestrator import OrchestratorConfig
-from prime_rl.configs.rl import MultiNodeDeploymentConfig
 from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.utils.component_services import (
+    ComponentDeploymentConfig,
+    endpoint,
+    judge_references,
+    kinds,
+    replica_configs,
+)
 from prime_rl.utils.config import to_toml_dict
 from prime_rl.utils.prepare_components import _bytes, _sha, _unique_object, bind, resolve
 from prime_rl.utils.prepare_rl import _check_explicit
@@ -30,7 +36,7 @@ KINDS = {
     "trainer": TrainerConfig,
     "orchestrator": OrchestratorConfig,
     "inference": InferenceConfig,
-    "deployment": MultiNodeDeploymentConfig,
+    "deployment": ComponentDeploymentConfig,
 }
 STATUS = "native_component_plan_validated"
 KIND = "prime_rl_component_preparation"
@@ -77,6 +83,14 @@ def _authored(expected, actual, path):
 
 def _environment(component, values):
     forbidden = {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
         "PATH",
         "PYTHONPATH",
         "PYTHONHOME",
@@ -120,7 +134,14 @@ def _environment(component, values):
     _need(not bad, f"{component}: prepared workers own runtime, scheduler and observation controls; remove {bad}")
 
 
-def _external_models(value):
+def _external_models(value, judge=None):
+    if judge is not None and isinstance(value, BaseModel) and getattr(value, "id", None) == "rubric-judge-env":
+        document = value.model_dump()
+        judge_references(document, judge["model"], judge["endpoint"])
+        for key in ("custom_rm", "judge_model_path", "rm_server_url"):
+            document["args"].pop(key)
+        _external_models(document)
+        return
     _need(
         not isinstance(value, FrozenModelConfig), "Frozen teacher/sampling services need a separate lifecycle contract"
     )
@@ -129,15 +150,15 @@ def _external_models(value):
             item = getattr(value, key)
             if key == "judges":
                 _need(not item, "Judge services need a separate lifecycle contract")
-            _external_models(item)
+            _external_models(item, judge)
     elif isinstance(value, dict):
         for key, item in value.items():
             if key in {"judges", "custom_rm", "judge_model_path", "rm_server_url"}:
                 _need(not item, "Judge services need a separate lifecycle contract")
-            _external_models(item)
+            _external_models(item, judge)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _external_models(item)
+            _external_models(item, judge)
 
 
 def _loopback(host):
@@ -152,12 +173,17 @@ def _loopback(host):
 def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict, dict]:
     """Resolve native configs and derive logical tasks; no files, processes or GPU discovery."""
     run_dir = _absolute(run_dir)
-    _need(set(documents) == set(KINDS), "Expected trainer, orchestrator, inference and deployment configs")
+    classes = kinds({name + ".template.toml": b"" for name in documents}, KINDS)
+    _need(
+        set(documents) == set(classes),
+        "Expected trainer, orchestrator, inference, deployment and optional judge configs",
+    )
     documents = copy.deepcopy(documents)
     deployment = documents["deployment"]
     _need(DEPLOYMENT_FIELDS <= deployment.keys(), "Author every supported deployment field explicitly")
     _need(
-        deployment.keys() <= DEPLOYMENT_FIELDS | {"nodes_per_fsdp_group"},
+        deployment.keys()
+        <= DEPLOYMENT_FIELDS | {"nodes_per_fsdp_group", "policy_replicas_per_node", "observation_timeout_seconds"},
         "Unsupported deployment field outside the separated-component subset",
     )
     for field in ("num_train_nodes", "gpus_per_node", "num_infer_nodes", "num_infer_replicas"):
@@ -170,8 +196,8 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         "Author trainer parallelism; FSDP auto-setup is unsupported",
     )
     _need(
-        deployment["num_infer_nodes"] == deployment["num_infer_replicas"] == 1,
-        "The component plan owns one policy node and one service",
+        deployment["num_infer_nodes"] == 1,
+        "Each TP1/DP1 policy replica occupies one host",
     )
     _need(documents["inference"].get("slurm") in (None, "None"), "Inference must not submit Slurm work")
     resolve(documents["trainer"], documents["orchestrator"], run_dir)
@@ -182,7 +208,10 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         "inference": {**documents["inference"], "output_dir": str(run_dir / "inference")},
         "deployment": deployment,
     }
-    configs = {name: cls.model_validate(copy.deepcopy(submitted[name])) for name, cls in KINDS.items()}
+    if "judge" in documents:
+        _need("output_dir" not in documents["judge"], "Set judge output through the preparation directory")
+        submitted["judge"] = {**documents["judge"], "output_dir": str(run_dir / "judge")}
+    configs = {name: cls.model_validate(copy.deepcopy(submitted[name])) for name, cls in classes.items()}
     train, orch, infer, deploy = (configs[name] for name in KINDS)
     _need(
         infer.slurm is None and not infer.dry_run and infer.deployment.type == "single_node",
@@ -217,23 +246,48 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         "Policy and orchestrator request-drain timeouts must agree",
     )
     client = orch.model.client
-    endpoint_text = client.base_url[0]
+    replicas = deploy.num_infer_replicas
     _need(
-        all(32 < ord(char) < 127 for char in endpoint_text),
-        "Policy endpoint must not contain whitespace or control characters",
+        client.request_drain_replicas == replicas,
+        "Author matching client.request_drain_replicas and deployment.num_infer_replicas",
     )
-    endpoint = urlsplit(endpoint_text)
+    per_node = deploy.policy_replicas_per_node
     _need(
-        endpoint.scheme == "http"
-        and _loopback(endpoint.hostname or "")
-        and endpoint.port == infer.server.port
-        and endpoint.path == "/v1"
-        and not endpoint.query
-        and not endpoint.fragment
-        and endpoint.username is None
-        and endpoint.password is None,
-        "Policy endpoint must be a direct loopback HTTP /v1 URL at the inference port",
+        type(deployment.get("policy_replicas_per_node", 1)) is int and per_node <= deploy.gpus_per_node,
+        "policy_replicas_per_node must fit the assigned GPUs",
     )
+    _need(len(client.base_url) == replicas, "Author one endpoint for every policy replica")
+    policies = []
+    for index, url in enumerate(client.base_url):
+        gpu = index % per_node
+        port = infer.server.port + gpu
+        _need(port <= 65535, "Policy replica port exceeds 65535")
+        endpoint(url, port, loopback=replicas == 1)
+        policies.append(
+            {
+                "name": "inference" if replicas == 1 else f"inference-{index}",
+                "task": deploy.num_train_nodes + index // per_node,
+                "gpu": gpu,
+                "endpoint": url,
+                "port": port,
+            }
+        )
+    policy_nodes = (replicas + per_node - 1) // per_node
+    _need(
+        all(_loopback(urlsplit(url).hostname) for url in client.base_url)
+        or infer.server.host in (None, "0.0.0.0", "::"),
+        "Remote policy replicas require a wildcard inference listen host",
+    )
+    for task in range(deploy.num_train_nodes, deploy.num_train_nodes + policy_nodes):
+        hosts = {urlsplit(p["endpoint"]).hostname for p in policies if p["task"] == task}
+        _need(len(hosts) == 1, "Replicas on one task must use the same explicit host")
+        if task != deploy.num_train_nodes:
+            _need(
+                not any(_loopback(host) for host in hosts), "Remote policy endpoints must use assigned host addresses"
+            )
+    _need(len(set(client.base_url)) == replicas, "Policy endpoints must be unique")
+    policy_hosts = {p["task"]: urlsplit(p["endpoint"]).hostname for p in policies}
+    _need(len(set(policy_hosts.values())) == policy_nodes, "Policy hosts must differ across tasks")
     _need(
         infer.server.host in (None, "0.0.0.0", "::") or _loopback(infer.server.host),
         "Inference must listen on loopback or a local wildcard",
@@ -301,9 +355,50 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     for name, config in configs.items():
         if name != "deployment":
             _environment(name, config.env_vars)
-    _external_models(orch)
+    judge_plan = None
+    if "judge" in configs:
+        judge = configs["judge"]
+        _need(
+            judge.slurm is None
+            and not judge.dry_run
+            and judge.deployment.type == "single_node"
+            and judge.api_server_count == 1
+            and judge.native_bf16 is None
+            and judge.weight_update_consistency == "async"
+            and judge.weight_broadcast.type == "filesystem",
+            "Judge must be one local frozen async inference service without policy controls",
+        )
+        _need(judge.parallel.tp * judge.parallel.dp <= deploy.gpus_per_node, "Judge parallelism exceeds assigned GPUs")
+        _need(judge.server.host in (None, "0.0.0.0", "::"), "Judge must listen on its assigned host")
+        _need(
+            judge.vllm_extra.get("load_format") != "dummy" and not judge.vllm_extra,
+            "Judge vllm_extra overrides are unsupported; use native fields",
+        )
+        judge_model = str(_absolute(judge.model.name))
+        _need(judge_model == judge.model.name, "Author the canonical judge model name without path normalization")
+        _need(
+            type(documents["judge"].get("model", {}).get("max_model_len")) is int
+            and documents["judge"].get("model", {}).get("dtype") in ("bfloat16", "float16", "float32"),
+            "Author judge model.max_model_len and model.dtype explicitly",
+        )
+        args = [env.args for env in orch.train.env if env.id == "rubric-judge-env"]
+        _need(bool(args), "Managed judge needs a rubric-judge-env consumer")
+        judge_url = args[0].get("rm_server_url")
+        endpoint(judge_url, judge.server.port, path="")
+        _need(
+            urlsplit(judge_url).hostname not in policy_hosts.values(), "Judge and policy tasks must use different hosts"
+        )
+        _need(not _loopback(urlsplit(judge_url).hostname), "Judge endpoint must address the assigned judge host")
+        judge_plan = {
+            "task": deploy.num_train_nodes + policy_nodes,
+            "endpoint": judge_url,
+            "model": judge_model,
+            "gpus": judge.parallel.tp * judge.parallel.dp,
+        }
+        judge_references(orch.model_dump(), judge_model, judge_url)
+    _external_models(orch, judge_plan)
     effective = {name: to_toml_dict(config) for name, config in configs.items()}
-    for name, cls in KINDS.items():
+    for name, cls in classes.items():
         _authored(submitted[name], effective[name], name)
         reloaded = cls.model_validate(tomllib.loads(_bytes(effective[name]).decode()))
         _need(
@@ -313,7 +408,7 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
     plan = {
         "trainer_nodes": deploy.num_train_nodes,
         "gpus_per_node": deploy.gpus_per_node,
-        "nodes": deploy.num_train_nodes + 1,
+        "nodes": deploy.num_train_nodes + policy_nodes + int(judge_plan is not None),
         "trainer_world_size": world_size,
         "max_steps": train.max_steps,
         "parent_directory": str(parent),
@@ -328,6 +423,17 @@ def resolve_plan(documents: dict[str, dict], run_dir: Path) -> tuple[dict, dict,
         ]
         + [{"task": deploy.num_train_nodes, "role": "policy_orchestrator", "trainer_ranks": []}],
     }
+    if "observation_timeout_seconds" in deployment:
+        plan["observation_timeout_seconds"] = deploy.observation_timeout_seconds
+    if replicas > 1:
+        plan["policies"] = policies
+        plan["tasks"] += [
+            {"task": task, "role": "policy", "trainer_ranks": []}
+            for task in range(deploy.num_train_nodes + 1, deploy.num_train_nodes + policy_nodes)
+        ]
+    if judge_plan is not None:
+        plan["judge"] = judge_plan
+        plan["tasks"].append({"task": judge_plan["task"], "role": "judge", "trainer_ranks": []})
     return submitted, effective, plan
 
 
@@ -338,7 +444,7 @@ def _bind_sources(files):
         "Bindings must be JSON string values",
     )
     documents, used = {}, set()
-    for name in KINDS:
+    for name in kinds(files, KINDS):
         documents[name], names = bind(tomllib.loads(files[name + ".template.toml"].decode()), values)
         used.update(names)
     _need(used == values.keys(), "Unused bindings (check spelling or selected recipe)")
@@ -483,14 +589,11 @@ def decode_plan(
     )
     run_dir = _absolute(directory) / "run"
     _need(handoff["run_dir"] == str(run_dir), "Prepared component bundle cannot be relocated")
-    names = {"bindings.json"} | {
+    base_names = {"bindings.json"} | {
         name + suffix for name in KINDS for suffix in (".template.toml", ".toml", ".effective.toml")
     }
-    if "parent.json" in files:
-        names.add("parent.json")
-    _need(not require_parent or "parent.json" in files, "Prepare again with --pin-parent before execution")
     _need(
-        set(files) == names and isinstance(handoff["files"], dict) and set(handoff["files"]) == names,
+        isinstance(handoff["files"], dict) and set(files) == set(handoff["files"]) and base_names <= files.keys(),
         "Prepared component file set differs from the schema-2 contract",
     )
     for name, data in files.items():
@@ -507,23 +610,41 @@ def decode_plan(
     )
     documents, used = _bind_sources(files)
     submitted, effective, plan = resolve_plan(documents, run_dir)
+    replicas = replica_configs(submitted, plan)
+    names = {"bindings.json"} | {
+        name + suffix for name in kinds(files, KINDS) for suffix in (".template.toml", ".toml", ".effective.toml")
+    }
+    names.update(replicas)
+    if "parent.json" in files:
+        names.add("parent.json")
+        if "judge.template.toml" in files:
+            names.add("judge-parent.json")
+    _need(not require_parent or "parent.json" in files, "Prepare again with --pin-parent before execution")
+    _need(
+        set(files) == names and isinstance(handoff["files"], dict) and set(handoff["files"]) == names,
+        "Prepared component file set differs from the schema-2 contract",
+    )
     _need(
         handoff["bound_names"] == used
         and json.dumps(handoff["plan"], sort_keys=True, allow_nan=False) == json.dumps(plan, sort_keys=True),
         "Component plan differs from native resolution",
     )
-    for name in KINDS:
+    for name in kinds(files, KINDS):
         _need(
             files[name + ".toml"] == _bytes(submitted[name])
             and files[name + ".effective.toml"] == _bytes(effective[name]),
             f"Resolved component bytes differ: {name}",
         )
+    for name, expected in replicas.items():
+        _need(files[name] == expected, f"Resolved replica bytes differ: {name}")
     if "parent.json" in files:
         _parent(json.loads(files["parent.json"], object_pairs_hook=_unique_object), plan["parent_directory"])
+    if "judge-parent.json" in files:
+        _parent(json.loads(files["judge-parent.json"], object_pairs_hook=_unique_object), plan["judge"]["model"])
     return plan
 
 
-def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output, *, pin_parent=False):
+def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output, *, pin_parent=False, judge=None):
     """Write a schema-2 config bundle; optional parent inventory reads only local files."""
     output = Path(os.path.abspath(output))
     if output.exists() or output.is_symlink():
@@ -532,13 +653,16 @@ def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output,
         name + ".template.toml": path.read_bytes()
         for name, path in zip(KINDS, (trainer, orchestrator, inference, deployment), strict=True)
     }
+    if judge is not None:
+        files["judge.template.toml"] = judge.read_bytes()
     files["bindings.json"] = bindings.read_bytes()
     documents, used = _bind_sources(files)
     submitted, effective, plan = resolve_plan(documents, output / "run")
     values = json.loads(files["bindings.json"], object_pairs_hook=_unique_object)
     files["bindings.json"] = (json.dumps(values, sort_keys=True, indent=2) + "\n").encode()
-    for name in KINDS:
+    for name in kinds(files, KINDS):
         files[name + ".toml"], files[name + ".effective.toml"] = _bytes(submitted[name]), _bytes(effective[name])
+    files.update(replica_configs(submitted, plan))
     if pin_parent:
         from prime_rl.utils.rl_observation import checkpoint_manifest
         from prime_rl.utils.run_prepared import inventory
@@ -551,6 +675,11 @@ def prepare_plan(trainer, orchestrator, inference, deployment, bindings, output,
         checkpoint_manifest(parent_path)
         parent = inventory(parent_path)
         files["parent.json"] = (json.dumps(parent, sort_keys=True, indent=2) + "\n").encode()
+        if judge is not None:
+            judge_path = Path(plan["judge"]["model"])
+            _need(judge_path == judge_path.resolve(), "Bind the canonical judge model path")
+            checkpoint_manifest(judge_path)
+            files["judge-parent.json"] = (json.dumps(inventory(judge_path), sort_keys=True, indent=2) + "\n").encode()
     report = {
         "schema_version": 2,
         "kind": KIND,

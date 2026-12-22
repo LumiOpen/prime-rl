@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 
 from prime_rl.utils.component_plan import KINDS, decode_plan, producer_context
+from prime_rl.utils.component_services import is_service, kinds, policy_services, selected_devices, service_component
 from prime_rl.utils.device_visibility import child_gpu_environment, physical_gpu_ids
 from prime_rl.utils.diagnostic_supervision import OwnedProcesses
 from prime_rl.utils.prepare_components import _bytes, _unique_object
@@ -84,9 +85,11 @@ def prepare_component_run(directory):
     directory = Path(directory).resolve()
     handoff = read_record(directory / "handoff.json")
     # Confine the adapter's reads before invoking the decoder's exact-file-set check.
-    names = {"bindings.json", "parent.json"} | {
-        name + suffix for name in KINDS for suffix in (".template.toml", ".toml", ".effective.toml")
+    classes = kinds(handoff["files"], KINDS)
+    names = {"bindings.json", "parent.json", "judge-parent.json"} | {
+        name + suffix for name in classes for suffix in (".template.toml", ".toml", ".effective.toml")
     }
+    names.update(name for name in handoff["files"] if re.fullmatch(r"inference-[0-9]+(?:\.effective)?\.toml", name))
     need(set(handoff["files"]) <= names, "Unexpected prepared component file")
     files = {name: (directory / name).read_bytes() for name in handoff["files"]}
     plan = decode_plan(handoff, files, directory, expected_producer=producer_context(), require_parent=True)
@@ -117,13 +120,18 @@ def prepare_component_run(directory):
         )
     )
     need(not forbidden, f"Prepared workers own process/observation controls; remove {forbidden}")
-    configs = {name: cls.model_validate(tomllib.loads(files[name + ".toml"].decode())) for name, cls in KINDS.items()}
+    configs = {name: cls.model_validate(tomllib.loads(files[name + ".toml"].decode())) for name, cls in classes.items()}
     parent = inventory(plan["parent_directory"])
     need(parent == json.loads(files["parent.json"]), "Parent changed after preparation")
     checkpoint_manifest(plan["parent_directory"])
+    judge_parent = None
+    if "judge" in plan:
+        judge_parent = inventory(plan["judge"]["model"])
+        need(judge_parent == json.loads(files["judge-parent.json"]), "Judge model changed after preparation")
+        checkpoint_manifest(plan["judge"]["model"])
     source = source_inventory()
     need(
-        all(Path(inspect.getfile(cls)).resolve().is_relative_to(source["checkout"]) for cls in KINDS.values()),
+        all(Path(inspect.getfile(cls)).resolve().is_relative_to(source["checkout"]) for cls in classes.values()),
         "Native configuration modules must come from selected source",
     )
     runtime = runtime_identity(Path(source["checkout"]))
@@ -148,15 +156,17 @@ def prepare_component_run(directory):
                     "submitted_config": pin(directory / (name + ".toml")),
                     "effective_config": pin(directory / (name + ".effective.toml")),
                 }
-                for name in KINDS
+                for name in [*classes, *(p["name"] for p in plan.get("policies", []))]
             },
         },
         "source": source,
         "runtime": runtime,
         "parent": parent,
+        "judge_parent": judge_parent,
         "plan": plan,
         "configured": {
             "max_steps": steps,
+            "policy_replicas": len(policy_services(plan)),
             "trainer_ranks": list(range(plan["trainer_world_size"])),
             "checkpoint_path": str(get_step_path(get_ckpt_dir(run_dir), steps) / "trainer"),
             "export_path": str(get_step_path(get_weights_dir(run_dir), steps)),
@@ -189,6 +199,7 @@ def input_binding(report):
         "source_content_sha256": report["source"]["content_sha256"],
         "parent_content_sha256": report["parent"]["content_sha256"],
         "plan_sha256": digest(report["plan"]),
+        "judge_parent_sha256": digest(report.get("judge_parent")),
     }
 
 
@@ -212,10 +223,27 @@ def commands(directory, plan, task, python, endpoint, observation_id):
                 str(directory / "trainer.toml"),
             ]
         }
-    return {
-        name: [python, "-m", f"prime_rl.entrypoints.{name}", "@", str(directory / (name + ".toml"))]
-        for name in ("inference", "orchestrator")
-    }
+    result = {}
+    for policy in policy_services(plan):
+        if policy["task"] == task:
+            result[policy["name"]] = [
+                python,
+                "-m",
+                "prime_rl.entrypoints.inference",
+                "@",
+                str(directory / (policy["name"] + ".toml")),
+            ]
+    if task == plan["trainer_nodes"]:
+        result["orchestrator"] = [
+            python,
+            "-m",
+            "prime_rl.entrypoints.orchestrator",
+            "@",
+            str(directory / "orchestrator.toml"),
+        ]
+    if plan.get("judge", {}).get("task") == task:
+        result["judge"] = [python, "-m", "prime_rl.entrypoints.inference", "@", str(directory / "judge.toml")]
+    return result
 
 
 def validate_preflights(records, bootstrap, plan):
@@ -233,9 +261,7 @@ def validate_preflights(records, bootstrap, plan):
         need(record["role"] == plan["tasks"][task]["role"], "Worker role differs from plan")
         assigned = record["assigned_devices"]
         need(len(assigned) == plan["gpus_per_node"] and len(set(assigned)) == len(assigned), "Wrong assigned GPU count")
-        expected = (
-            {"trainer": assigned} if task < plan["trainer_nodes"] else {"inference": assigned[:1], "orchestrator": []}
-        )
+        expected = selected_devices(plan, task, assigned)
         need(record["selected_devices"] == expected, "Wrong local component GPU selection")
         need(
             record["source"] == bootstrap["source"] and record["parent"] == bootstrap["parent"],
@@ -285,7 +311,7 @@ class LocalProcesses:
                     f"{name} did not stop after requested shutdown",
                 )
                 continue
-            need(code is None or (name != "inference" and code == 0), f"{name} exited unexpectedly: {code}")
+            need(code is None or (not is_service(name) and code == 0), f"{name} exited unexpectedly: {code}")
 
     def finished(self, name):
         entry = self.children[name]
@@ -328,7 +354,7 @@ class LocalProcesses:
 def policy_ready(endpoint, report, owner):
     url = endpoint.removesuffix("/v1") + "/consistent/status"
     try:
-        with urllib.request.urlopen(url, timeout=1) as response:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=1) as response:
             status = json.load(response)
     except (OSError, urllib.error.URLError):
         return False
@@ -343,8 +369,12 @@ def policy_ready(endpoint, report, owner):
         return False
     initial = [
         row
-        for row in read_journals(report["observation_directory"])
-        if row["event"] == "request_consistency_initialized"
+        for row in read_journals(
+            report["observation_directory"],
+            process_owners={(socket.gethostname(), pid) for pid in owner.refresh()},
+            allow_incomplete=True,
+        )
+        if row["event"] == "request_consistency_initialized" and row["payload"].get("engine_id") == status["engine_id"]
     ]
     if not initial:
         return False
@@ -355,6 +385,56 @@ def policy_ready(endpoint, report, owner):
         and initial[0]["host"] == socket.gethostname()
         and initial[0]["pid"] in owner.refresh(),
         "Policy endpoint is not the owned observed frontend",
+    )
+    return {"engine_id": status["engine_id"], "frontend": {"host": initial[0]["host"], "pid": initial[0]["pid"]}}
+
+
+def validate_service_host(endpoint, scheduler, *, local=False):
+    from urllib.parse import urlsplit
+
+    from prime_rl.utils.component_plan import _loopback
+
+    host = urlsplit(endpoint).hostname
+    if local and _loopback(host):
+        return
+    addresses = lambda name: {item[4][0] for item in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)}
+    need(
+        bool(addresses(host) & addresses(scheduler["node_name"])),
+        "Service endpoint does not address its observed assigned host",
+    )
+
+
+def owns_listener(owner, port):
+    """Require a listening socket owned by this local process tree on Linux."""
+    inodes = set()
+    for name in ("tcp", "tcp6"):
+        for line in Path("/proc/net", name).read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f"socket:[{fields[9]}]")
+    for pid in owner.refresh():
+        for descriptor in Path(f"/proc/{pid}/fd").glob("*"):
+            try:
+                if os.readlink(descriptor) in inodes:
+                    return True
+            except FileNotFoundError:
+                continue
+    return False
+
+
+def judge_ready(judge, owner):
+    from urllib.parse import urlsplit
+
+    if not owns_listener(owner, urlsplit(judge["endpoint"]).port):
+        return False
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(judge["endpoint"] + "/v1/models", timeout=1) as response:
+            models = json.load(response)
+    except (OSError, urllib.error.URLError):
+        return False
+    need(
+        judge["model"] in {model["id"] for model in models["data"]}, "Owned judge does not serve the pinned judge model"
     )
     return True
 
@@ -372,15 +452,57 @@ def observe_devices(environment, plan):
     return rocm, assigned
 
 
+def terminal_service_receipts(report, services, owners, orchestrator_owners):
+    """Authorize process shutdown using durable frontend closure and acknowledgement rows."""
+    rows = read_journals(report["observation_directory"], process_owners=owners, allow_incomplete=True)
+    need(
+        all(row["observation_id"] == report["observation_id"] for row in rows),
+        "Terminal receipts belong to another run",
+    )
+    need(
+        not any(row["event"] == "request_consistency_poisoned" for row in rows), "Policy terminal lifetime is poisoned"
+    )
+    result = {}
+    for name, service in services.items():
+        if name == "judge":
+            continue
+        engine = service["engine_id"]
+        closed = [
+            row
+            for row in rows
+            if row["event"] == "request_consistency_closed" and row["payload"].get("engine_id") == engine
+        ]
+        ack = [
+            row
+            for row in rows
+            if row["event"] == "request_consistency_close_acknowledged" and row["payload"].get("engine_id") == engine
+        ]
+        if not closed or not ack:
+            return None
+        need(len(closed) == len(ack) == 1, "Policy has duplicate terminal receipts")
+        closure, acknowledgement = closed[0], ack[0]
+        expected = {key: closure["payload"][key] for key in ("engine_id", "close_id", "generation")}
+        expected["closure_receipt"] = closure["receipt"]
+        need(
+            acknowledgement["payload"] == expected
+            and (acknowledgement["host"], acknowledgement["pid"]) in orchestrator_owners
+            and {"host": closure["host"], "pid": closure["pid"]} == service["frontend"]
+            and (acknowledgement["host"], acknowledgement["pid"]) != (closure["host"], closure["pid"]),
+            "Policy closure/acknowledgement differs from its owned frontend",
+        )
+        result[engine] = {"closure": closure["receipt"], "acknowledgement": acknowledgement["receipt"]}
+    return result
+
+
 def bounded_observation(report):
     previous = signal.getsignal(signal.SIGALRM)
 
     def expired(signum, frame):
-        raise TimeoutError("Final observation exceeded its 30-second drain budget")
+        raise TimeoutError("Final observation exceeded its authored drain budget")
 
     try:
         signal.signal(signal.SIGALRM, expired)
-        signal.setitimer(signal.ITIMER_REAL, 30)
+        signal.setitimer(signal.ITIMER_REAL, report["plan"].get("observation_timeout_seconds", 30))
         return verify(report["observation_directory"], report["observation_id"])
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -410,8 +532,8 @@ def rank_ownership(preflights, lifecycles, plan, observation_id):
                 and component["cleanup_error"] is None,
                 "Component command or cleanup differs",
             )
-            need(component["intentional_shutdown"] is (name == "inference"), "Unexpected requested component shutdown")
-            if name == "inference":
+            need(component["intentional_shutdown"] is is_service(name), "Unexpected requested component shutdown")
+            if is_service(name):
                 need(component["exit_code"] in (0, -signal.SIGTERM, -signal.SIGKILL), "Policy did not stop on request")
             else:
                 need(component["exit_code"] == 0, "Component exit was unsuccessful")
@@ -561,7 +683,7 @@ def run_components(directory, timeout_seconds):
         task_dir.mkdir(mode=0o700)
         task_claimed = True
         rocm, assigned = observe_devices(os.environ, plan)
-        selected = {"trainer": assigned} if not coordinator else {"inference": assigned[:1], "orchestrator": []}
+        selected = selected_devices(plan, task, assigned)
         preflight = {
             "binding": input_binding(report),
             "observation_id": report["observation_id"],
@@ -664,6 +786,7 @@ def run_components(directory, timeout_seconds):
         local = LocalProcesses(task_dir)
 
         def start(name):
+            component = service_component(name)
             from prime_rl.utils.process import (
                 DEFAULT_COMMON_ENV_VARS,
                 DEFAULT_INFERENCE_ENV_VARS,
@@ -674,12 +797,13 @@ def run_components(directory, timeout_seconds):
                 "trainer": DEFAULT_TRAINER_ENV_VARS,
                 "inference": DEFAULT_INFERENCE_ENV_VARS,
                 "orchestrator": {},
-            }[name]
+                "judge": DEFAULT_INFERENCE_ENV_VARS,
+            }[component]
             environment = {
                 **os.environ,
                 **DEFAULT_COMMON_ENV_VARS,
                 **defaults,
-                **configs[name].env_vars,
+                **configs[component].env_vars,
                 **child_gpu_environment(selected[name], rocm=rocm),
                 "PRIME_RL_OBSERVATION_DIR": report["observation_directory"],
                 "PRIME_RL_OBSERVATION_ID": report["observation_id"],
@@ -688,13 +812,76 @@ def run_components(directory, timeout_seconds):
                     {"task": task, "step": bootstrap["step"], "observation_id": report["observation_id"]}
                 ),
             }
+            if component in {"inference", "orchestrator", "judge"}:
+                environment.update(NO_PROXY="*", no_proxy="*")
+            if name == "judge":
+                environment = {
+                    key: value
+                    for key, value in environment.items()
+                    if not key.startswith(("PRIME_RL_OBSERVATION_", "PRIME_RL_PREPARED_"))
+                }
             local.start(name, expected_commands[name], environment)
 
-        if coordinator:
-            start("inference")
-            while not policy_ready(plan["policy_endpoint"], report, local.children["inference"]["owner"]):
+        services = {}
+        for policy in policy_services(plan):
+            if policy["task"] == task:
+                validate_service_host(policy["endpoint"], scheduler, local=task == plan["trainer_nodes"])
+                start(policy["name"])
+                while True:
+                    tick()
+                    engine = policy_ready(policy["endpoint"], report, local.children[policy["name"]]["owner"])
+                    if engine:
+                        services[policy["name"]] = {**engine, "endpoint": policy["endpoint"]}
+                        break
+                    time.sleep(0.1)
+        if "judge" in selected:
+            validate_service_host(plan["judge"]["endpoint"], scheduler)
+            start("judge")
+            while not judge_ready(plan["judge"], local.children["judge"]["owner"]):
                 tick()
                 time.sleep(0.1)
+            services["judge"] = {"endpoint": plan["judge"]["endpoint"], "model": plan["judge"]["model"]}
+        if task >= plan["trainer_nodes"]:
+            write_report(
+                task_dir / "services-ready.json",
+                {
+                    "binding": input_binding(report),
+                    "observation_id": report["observation_id"],
+                    "launch": report["launch"],
+                    "services": services,
+                },
+            )
+        if coordinator:
+            service_records = {}
+            service_documents = {}
+            for index in range(plan["trainer_nodes"], plan["nodes"]):
+                service_record = bound_record(control / "tasks" / str(index) / "services-ready.json")
+                need(service_record["launch"] == report["launch"], "Services ready for a different launch")
+                expected_services = {name for name in launch["tasks"][index]["commands"] if is_service(name)}
+                need(set(service_record["services"]) == expected_services, "Service readiness roster differs")
+                expected_endpoints = {p["name"]: p["endpoint"] for p in policy_services(plan) if p["task"] == index}
+                if plan.get("judge", {}).get("task") == index:
+                    expected_endpoints["judge"] = plan["judge"]["endpoint"]
+                    need(
+                        service_record["services"]["judge"]["model"] == plan["judge"]["model"],
+                        "Judge readiness model differs",
+                    )
+                need(
+                    {name: row["endpoint"] for name, row in service_record["services"].items()} == expected_endpoints,
+                    "Service readiness endpoints differ",
+                )
+                need(
+                    all(
+                        row["frontend"]["host"] == preflights[index]["scheduler"]["hostname"]
+                        for name, row in service_record["services"].items()
+                        if name != "judge"
+                    ),
+                    "Service frontend differs from its observed task host",
+                )
+                service_documents[index] = service_record
+                service_records.update(service_record["services"])
+            engines = [row["engine_id"] for name, row in service_records.items() if name != "judge"]
+            need(len(engines) == len(set(engines)) == len(policy_services(plan)), "Policy engine roster differs")
             tick()
             start("orchestrator")
             write_report(
@@ -711,16 +898,37 @@ def run_components(directory, timeout_seconds):
             for index in range(plan["trainer_nodes"]):
                 bound_record(control / "tasks" / str(index) / "lifecycle.json")
             # Durable closure and acknowledgement, not a status response, authorize policy termination.
-            observation = bounded_observation(report)
-            need(
-                observation["request_consistency"].get("terminal_closure_receipt")
-                and observation["request_consistency"].get("terminal_acknowledgement_receipt"),
-                "Policy closure not acknowledged",
-            )
+            owners = {
+                (row["frontend"]["host"], row["frontend"]["pid"])
+                for name, row in service_records.items()
+                if name != "judge"
+            }
+            orchestrator_owners = {(socket.gethostname(), pid) for pid in local.children["orchestrator"]["owner"].known}
+            owners.update(orchestrator_owners)
+            closure_deadline = time.monotonic() + plan.get("observation_timeout_seconds", 30)
+            while True:
+                tick()
+                need(time.monotonic() < closure_deadline, "Terminal receipt visibility exceeded the observation budget")
+                proof = terminal_service_receipts(report, service_records, owners, orchestrator_owners)
+                if proof is not None:
+                    break
+                time.sleep(0.1)
             tick()
-            local.stop("inference", intentional=True)
+            write_report(
+                control / "services-closed.json",
+                {
+                    "binding": input_binding(report),
+                    "observation_id": report["observation_id"],
+                    "launch": report["launch"],
+                    "engines": engines,
+                    "terminal_receipts": proof,
+                },
+            )
+            for name in local.children:
+                if is_service(name):
+                    local.stop(name, intentional=True)
             publish_lifecycle(None)
-        else:
+        elif task < plan["trainer_nodes"]:
             ready = bound_record(control / "ready.json")
             need(ready["launch"] == report["launch"], "Ready barrier has a different launch")
             start("trainer")
@@ -728,7 +936,21 @@ def run_components(directory, timeout_seconds):
                 tick()
                 time.sleep(0.1)
             publish_lifecycle(None)
+        else:
+            closed = bound_record(control / "services-closed.json")
+            need(closed["launch"] == report["launch"], "Service shutdown belongs to a different launch")
+            need(
+                all(row["engine_id"] in closed["engines"] for name, row in services.items() if name != "judge"),
+                "Service shutdown omits a locally owned engine",
+            )
+            for name in local.children:
+                local.stop(name, intentional=True)
+            publish_lifecycle(None)
         if coordinator:
+            if report.get("judge_parent") is not None:
+                need(
+                    inventory(plan["judge"]["model"]) == report["judge_parent"], "Judge model changed during execution"
+                )
             lifecycles = {
                 index: bound_record(control / "tasks" / str(index) / "lifecycle.json") for index in range(plan["nodes"])
             }
@@ -742,9 +964,18 @@ def run_components(directory, timeout_seconds):
                     "Worker preflight changed after launch",
                 )
                 preflights[index]["commands"] = launch["tasks"][index]["commands"]
-                task_receipts.append(
-                    {"task": index, "preflight": preflights[index]["_pin"], "lifecycle": pin(path / "lifecycle.json")}
-                )
+                receipt = {
+                    "task": index,
+                    "preflight": preflights[index]["_pin"],
+                    "lifecycle": pin(path / "lifecycle.json"),
+                }
+                if index >= plan["trainer_nodes"]:
+                    receipt["services_ready"] = pin(path / "services-ready.json")
+                    need(
+                        read_record(path / "services-ready.json") == service_documents[index],
+                        "Service readiness changed during execution",
+                    )
+                task_receipts.append(receipt)
             owners = rank_ownership(preflights, lifecycles, plan, report["observation_id"])
             report["task_receipts"] = task_receipts
             lifecycle = {
@@ -767,9 +998,15 @@ def run_components(directory, timeout_seconds):
                 "Bootstrap or launch changed during execution",
             )
             for row in task_receipts:
-                for key in ("preflight", "lifecycle"):
+                for key in ("preflight", "lifecycle", *(["services_ready"] if "services_ready" in row else [])):
                     need(pin(row[key]["path"]) == row[key], "Task evidence changed during collection")
             observation = bounded_observation(report)
+            from prime_rl.utils.rl_observation import consistency_engines
+
+            need(
+                set(consistency_engines(observation["request_consistency"])) == set(engines),
+                "Final policy engine roster differs from startup",
+            )
             collect_completion(report, lifecycle, rank_owners=owners, observation=observation)
             need(not interrupted, f"Coordinator received signal {interrupted}")
             inspector.scan()

@@ -1,0 +1,311 @@
+# Authored full-fresh-filesystem experiment; see ../README.md for scope and explicit differences.
+batch_size = 1024
+group_size = 8
+max_steps = 150
+max_off_policy_steps = 1
+seq_len = 32768
+oversampling_factor = 2.0
+seed = 301
+exclude_tasks_path = "${EXCLUDE_TASKS_PATH}"
+pre_batch_filters = [
+    { type = "gibberish", enforce = false },
+    { type = "repetition", enforce = false },
+    { type = "zero_advantage", enforce = true },
+]
+num_train_workers = 8
+
+[sample_mixer]
+enabled = true
+inflight_headroom = 1.25
+batch_slack = 0.0
+
+[algo]
+type = "grpo"
+
+[algo.length_penalty]
+type = "linear"
+num_output_tokens_weight = 0.05
+num_input_tokens_weight = 0.0
+num_turns_weight = 0.0
+think_end_token_id = 17
+
+[algo.think_format_penalty]
+mode = "think"
+think_start_token_id = 18
+think_end_token_id = 17
+eos_token_ids = [
+    4,
+]
+prefill_think = false
+require_non_empty_answer = true
+zero_reward_on_violation = true
+
+[model]
+name = "${POLICY_MODEL}"
+
+[model.client]
+request_drain_replicas = 32
+dp_rank_count = 1
+base_url = [
+    "${ROLLOUT_URL_01}",
+    "${ROLLOUT_URL_02}",
+    "${ROLLOUT_URL_03}",
+    "${ROLLOUT_URL_04}",
+    "${ROLLOUT_URL_05}",
+    "${ROLLOUT_URL_06}",
+    "${ROLLOUT_URL_07}",
+    "${ROLLOUT_URL_08}",
+    "${ROLLOUT_URL_09}",
+    "${ROLLOUT_URL_10}",
+    "${ROLLOUT_URL_11}",
+    "${ROLLOUT_URL_12}",
+    "${ROLLOUT_URL_13}",
+    "${ROLLOUT_URL_14}",
+    "${ROLLOUT_URL_15}",
+    "${ROLLOUT_URL_16}",
+    "${ROLLOUT_URL_17}",
+    "${ROLLOUT_URL_18}",
+    "${ROLLOUT_URL_19}",
+    "${ROLLOUT_URL_20}",
+    "${ROLLOUT_URL_21}",
+    "${ROLLOUT_URL_22}",
+    "${ROLLOUT_URL_23}",
+    "${ROLLOUT_URL_24}",
+    "${ROLLOUT_URL_25}",
+    "${ROLLOUT_URL_26}",
+    "${ROLLOUT_URL_27}",
+    "${ROLLOUT_URL_28}",
+    "${ROLLOUT_URL_29}",
+    "${ROLLOUT_URL_30}",
+    "${ROLLOUT_URL_31}",
+    "${ROLLOUT_URL_32}",
+]
+weight_update_consistency = "request_drain"
+request_drain_timeout_s = 300.0
+
+[wandb]
+project = "prelude-9b-rl"
+name = "run3d-fresh-filesystem-services"
+offline = true
+
+[wandb.log_extras]
+samples = false
+
+[train.sampling]
+temperature = 1.0
+max_completion_tokens = 32768
+
+[[train.env]]
+id = "math-env"
+name = "english-math"
+ratio = 0.16
+
+[train.env.args]
+dataset_name = "${DATA_MATH_EN}"
+dataset_subset = "default"
+question_key = "problem"
+answer_key = "answer"
+math_verify_max_workers = 64
+math_verify_timeout = 60
+
+[[train.env]]
+id = "math-env"
+name = "finnish-math"
+ratio = 0.11
+
+[train.env.args]
+dataset_name = "${DATA_MATH_FI}"
+dataset_subset = "default"
+question_key = "translated_problem"
+answer_key = "answer"
+math_verify_max_workers = 64
+math_verify_timeout = 60
+
+[[train.env]]
+id = "dolci-ifeval-env"
+name = "ifeval-en"
+ratio = 0.1
+
+[train.env.algo]
+type = "grpo"
+
+[train.env.algo.think_format_penalty]
+mode = "think"
+think_start_token_id = 18
+think_end_token_id = 17
+eos_token_ids = [
+    4,
+]
+prefill_think = false
+require_non_empty_answer = true
+zero_reward_on_violation = true
+
+[train.env.args]
+dataset_name = "${DATA_IFEVAL_EN}"
+reasoning_model = true
+system_prompt = ""
+language_reward_weight = 0.25
+language_reward_scope = "answer"
+
+[[train.env]]
+id = "dolci-ifeval-env-fi"
+name = "ifeval-fi"
+ratio = 0.1
+
+[train.env.algo]
+type = "grpo"
+
+[train.env.algo.think_format_penalty]
+mode = "think"
+think_start_token_id = 18
+think_end_token_id = 17
+eos_token_ids = [
+    4,
+]
+prefill_think = false
+require_non_empty_answer = true
+zero_reward_on_violation = true
+
+[train.env.args]
+dataset_name = "${DATA_IFEVAL_FI}"
+reasoning_model = true
+system_prompt = ""
+language_reward_weight = 0.25
+language_reward_scope = "answer"
+
+[[train.env]]
+id = "dolci-mtifeval-env"
+name = "mtifeval-en"
+ratio = 0.09
+
+[train.env.args]
+dataset_name = "${DATA_MTIFEVAL_EN}"
+reasoning_model = true
+system_prompt = ""
+language_reward_weight = 0.25
+language_reward_scope = "answer"
+
+[[train.env]]
+id = "dolci-mtifeval-env-fi"
+name = "mtifeval-fi"
+ratio = 0.08
+
+[train.env.args]
+dataset_name = "${DATA_MTIFEVAL_FI}"
+reasoning_model = true
+system_prompt = ""
+language_reward_weight = 0.25
+language_reward_scope = "answer"
+
+[[train.env]]
+id = "rubric-judge-env"
+name = "judge-eu31-think"
+ratio = 0.18
+
+[train.env.args]
+custom_rm = true
+judge_model_path = "${JUDGE_MODEL}"
+rm_server_url = "${JUDGE_URL}"
+judge_prompt_style = "legacy"
+max_judge_tokens = 256
+dataset_path = "${DATA_EU_THINK}"
+use_finnish = false
+system_prompt = ""
+language_reward_weight = 0.3
+language_reward_scope = "answer"
+
+[[train.env]]
+id = "rubric-judge-env"
+name = "judge-eu31-nothink"
+ratio = 0.12
+
+[train.env.algo]
+type = "grpo"
+
+[train.env.algo.think_format_penalty]
+mode = "no_think"
+think_start_token_id = 18
+think_end_token_id = 17
+eos_token_ids = [
+    4,
+]
+require_non_empty_answer = true
+zero_reward_on_violation = true
+
+[train.env.sampling]
+max_completion_tokens = 2048
+
+[train.env.sampling.extra_body.chat_template_kwargs]
+enable_thinking = false
+
+[train.env.args]
+custom_rm = true
+judge_model_path = "${JUDGE_MODEL}"
+rm_server_url = "${JUDGE_URL}"
+judge_prompt_style = "legacy"
+max_judge_tokens = 256
+dataset_path = "${DATA_EU_NO_THINK}"
+use_finnish = false
+system_prompt = ""
+language_reward_weight = 0.35
+language_reward_scope = "answer"
+
+[[train.env]]
+id = "rubric-judge-env"
+name = "judge-safety-nothink"
+ratio = 0.06
+
+[train.env.algo]
+type = "grpo"
+
+[train.env.algo.think_format_penalty]
+mode = "no_think"
+think_start_token_id = 18
+think_end_token_id = 17
+eos_token_ids = [
+    4,
+]
+require_non_empty_answer = true
+zero_reward_on_violation = true
+
+[train.env.sampling]
+max_completion_tokens = 2048
+
+[train.env.sampling.extra_body.chat_template_kwargs]
+enable_thinking = false
+
+[train.env.args]
+custom_rm = true
+judge_model_path = "${JUDGE_MODEL}"
+rm_server_url = "${JUDGE_URL}"
+judge_prompt_style = "legacy"
+max_judge_tokens = 256
+dataset_path = "${DATA_SAFETY}"
+use_finnish = false
+system_prompt = ""
+language_reward_weight = 0.2
+language_reward_scope = "answer"
+
+[renderer]
+name = "default"
+reasoning_parser = "think"
+tool_parser = "qwen3"
+enable_thinking = true
+
+[ckpt]
+interval = 10
+keep_last = 3
+resume_step = "None"
+wait_for_weights_timeout = 1800
+
+[weight_broadcast]
+type = "filesystem"
+
+[env_vars]
+USE_HUB_KERNELS = "NO"
+FASTTEXT_LID_PATH = "${FASTTEXT_LID_PATH}"
+NLTK_DATA = "${NLTK_DATA}"
+NCCL_SOCKET_IFNAME = "${NCCL_SOCKET_IFNAME}"
+GLOO_SOCKET_IFNAME = "${GLOO_SOCKET_IFNAME}"
+TRITON_F32_DEFAULT = "ieee"
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"

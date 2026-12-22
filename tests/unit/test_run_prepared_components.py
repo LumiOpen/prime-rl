@@ -66,6 +66,7 @@ if role == "inference":
                                               "generation":0, "closure_receipt":receipt}))
     while True: time.sleep(.1)
 elif role == "orchestrator":
+    if fault == "slow_orchestrator": time.sleep(1.25)
     (root / "go").touch()
     while not (root / "ack.json").exists(): time.sleep(.01)
     obs.emit("request_consistency_close_acknowledged", **json.loads((root / "ack.json").read_text()))
@@ -321,3 +322,212 @@ def test_scheduler_and_static_command_contract():
     ]:
         with pytest.raises(ValueError):
             components.scheduler_identity({**environment, name: value}, plan, "node-b.cluster")
+
+
+def managed_services_worker(output, script, task, nodes, fault):
+    hostname = f"127.0.0.{task + 1}"
+    os.environ.update(
+        SLURM_PROCID=str(task),
+        SLURM_NODEID=str(task),
+        SLURM_LOCALID="0",
+        SLURM_NTASKS=str(nodes),
+        SLURM_STEP_NUM_NODES=str(nodes),
+        SLURM_JOB_ID="123",
+        SLURM_STEP_ID="4",
+        SLURMD_NODENAME=hostname,
+        PRIME_RL_TRAINER_RDZV_PORT="29531",
+    )
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        (str(Path(__file__).parent.resolve()), str(Path(__file__).resolve().parents[2]), os.environ["PYTHONPATH"])
+    )
+    socket.gethostname = lambda: hostname
+    resolve = socket.getaddrinfo
+    socket.getaddrinfo = lambda host, *args, **kwargs: resolve(
+        f"127.0.0.{nodes}" if host == "judge-fixture" else "127.0.0.3" if host == "policy-fixture" else host,
+        *args,
+        **kwargs,
+    )
+    components.observe_devices = lambda environment, plan: (False, list(range(plan["gpus_per_node"])))
+
+    def cpu_commands(directory, plan, index, python, endpoint, observation_id):
+        names = components.selected_devices(plan, index, [0, 1])
+        return {name: [python, str(script), str(directory), name, fault] for name in names}
+
+    components.commands = cpu_commands
+    result = components.run_components(output, 20)
+    (output / f"result-{task}.json").write_text(json.dumps(result))
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "remote", "judge_exit", "replica_exit", "replica_late_exit", "slow_orchestrator"]
+)
+def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path, fault):  # noqa: F811
+    documents["deployment"].update(num_train_nodes=1, gpus_per_node=2, num_infer_replicas=2, policy_replicas_per_node=2)
+    if fault == "slow_orchestrator":
+        documents["deployment"]["observation_timeout_seconds"] = 1.0
+    documents["orchestrator"]["num_train_workers"] = 2
+    documents["orchestrator"]["model"]["client"]["request_drain_replicas"] = 2
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (parent / "config.json").write_text("{}")
+    (parent / "model.safetensors").write_bytes(b"CPU service fixture")
+    for role in ("trainer", "orchestrator", "inference"):
+        documents[role]["model"]["name"] = str(parent)
+    sockets = [socket.socket() for _ in range(3)]
+    try:
+        sockets[0].bind(("127.0.0.1", 0))
+        port = sockets[0].getsockname()[1]
+        sockets[1].bind(("127.0.0.1", port + 1))
+        sockets[2].bind(("127.0.0.1", 0))
+        judge_port = sockets[2].getsockname()[1]
+    finally:
+        for item in sockets:
+            item.close()
+    documents["inference"]["server"] = {"port": port, "host": "0.0.0.0"}
+    documents["orchestrator"]["model"]["client"]["base_url"] = [f"http://127.0.0.1:{port + n}/v1" for n in range(2)]
+    if fault == "remote":
+        documents["deployment"]["policy_replicas_per_node"] = 1
+        documents["orchestrator"]["model"]["client"]["base_url"][1] = f"http://policy-fixture:{port}/v1"
+    nodes = 4 if fault == "remote" else 3
+    documents["judge"] = {
+        "api_server_count": 1,
+        "model": {"name": str(parent), "max_model_len": 128, "dtype": "bfloat16"},
+        "server": {"port": judge_port},
+    }
+    documents["orchestrator"]["train"]["env"].append(
+        {
+            "id": "rubric-judge-env",
+            "args": {
+                "custom_rm": True,
+                "judge_model_path": str(parent),
+                "rm_server_url": f"http://judge-fixture:{judge_port}",
+            },
+        }
+    )
+    output, _, _ = prepare_documents(documents, tmp_path, pin_parent=True)
+    source = SCRIPT.replace(
+        'if role == "inference":',
+        'if role.startswith("inference"):\n    policy = next(p for p in plan["policies"] if p["name"] == role)\n    if fault == "replica_exit" and role == "inference-1": sys.exit(19)',
+    )
+    source = source.replace('urlsplit(plan["policy_endpoint"]).port', 'policy["port"]')
+    source = source.replace(
+        'HTTPServer(("127.0.0.1", policy["port"])',
+        'HTTPServer(("127.0.0.3" if policy["task"] == 2 else "127.0.0.1", policy["port"])',
+    )
+    source = source.replace(
+        'for step in range(1, plan["max_steps"] + 1):',
+        'if fault == "replica_late_exit" and role == "inference-1": sys.exit(21)\n    for step in range(1, plan["max_steps"] + 1):',
+    )
+    source = source.replace('root / "fixture-model"', 'root / ("fixture-model-" + role)')
+    source = source.replace(
+        "state = obs.worker_state(worker)",
+        'worker.model_runner.model_config.model = plan["parent_directory"]\n    state = obs.worker_state(worker)',
+    )
+    source = source.replace('identity=f"request-{step}"', 'identity=f"request-{role}-{step}"')
+    source = source.replace(
+        "record_request(worker, sample(),",
+        's = sample(); s.token_ids[-1] += int(role.rsplit("-", 1)[1])\n        record_request(worker, s,',
+    )
+    source = source.replace("record_batch(step, [sample()])", 'if role == "inference-0": record_batch(step, [s])')
+    source = source.replace('root / "ack.json"', 'root / ("ack-" + role + ".json")')
+    a = source.index('elif role == "orchestrator":')
+    b = source.index("\nelse:\n    task = ", a)
+    source = (
+        source[:a]
+        + """elif role == "orchestrator":
+    if fault == "slow_orchestrator": time.sleep(1.25)
+    (root / "go").touch()
+    for policy in plan["policies"]:
+        ack = root / ("ack-" + policy["name"] + ".json")
+        while not ack.exists(): time.sleep(.01)
+        obs.emit("request_consistency_close_acknowledged", **json.loads(ack.read_text()))
+"""
+        + source[b:]
+    )
+    source = source.replace(
+        'rank = task\n    os.environ.update(LOCAL_RANK="0", LOCAL_WORLD_SIZE="1")',
+        'rank = int(os.environ["SIMULATION_RANK"])\n    os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE="2")',
+    )
+    a = source.index('if report["configured"].get("native_bf16")')
+    source = (
+        source[:a]
+        + """if role == "judge":
+    if fault == "judge_exit": sys.exit(18)
+    class Judge(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers()
+            self.wfile.write(json.dumps({"data":[{"id":plan["judge"]["model"]}]}).encode())
+        def log_message(self, *args): pass
+    from urllib.parse import urlsplit
+    HTTPServer(("0.0.0.0", urlsplit(plan["judge"]["endpoint"]).port), Judge).serve_forever()
+    sys.exit(0)
+if role == "trainer" and "SIMULATION_RANK" not in os.environ:
+    import subprocess
+    children = [subprocess.Popen([sys.executable, *sys.argv], env={**os.environ, "SIMULATION_RANK":str(rank)}) for rank in range(2)]
+    sys.exit(max(child.wait() for child in children))
+"""
+        + source[a:]
+    )
+    script = tmp_path / "services.py"
+    script.write_text(source)
+    workers = [
+        multiprocessing.get_context("fork").Process(
+            target=managed_services_worker, args=(output, script, task, nodes, fault)
+        )
+        for task in range(nodes)
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        deadline = time.monotonic() + 35
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
+            assert not worker.is_alive()
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join(2)
+    report = json.loads((output / "run-completion.json").read_text())
+    assert report["status"] == ("completed" if fault in {"none", "remote", "slow_orchestrator"} else "failed"), report[
+        "failure"
+    ]
+    assert not report["qualified"]
+    if fault in {"none", "remote", "slow_orchestrator"}:
+        assert len(report["observation"]["request_consistency"]["engines"]) == 2
+        assert report["updates"]["ranks"] == [0, 1]
+    for path in (output / "component-execution/tasks").glob("*/lifecycle.json"):
+        for component in json.loads(path.read_text())["components"].values():
+            assert component["owned_processes_stopped"] and component["cleanup_error"] is None
+
+
+def test_terminal_gate_requires_acknowledgement_from_owned_orchestrator(tmp_path, monkeypatch):
+    import uuid
+
+    from prime_rl.utils import rl_observation as obs
+
+    directory = tmp_path / "journals"
+    identity, engine, close_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    monkeypatch.setenv(obs.ENV, str(directory))
+    monkeypatch.setenv(obs.ID_ENV, identity)
+    host, frontend_pid = socket.gethostname(), os.getpid()
+    closure = obs.emit("request_consistency_closed", _durable=True, engine_id=engine, close_id=close_id, generation=0)
+    # Synthetic process-identity port; real native journal serialization and gate.
+    monkeypatch.setattr(obs.os, "getpid", lambda: frontend_pid + 1)
+    acknowledgement = obs.emit(
+        "request_consistency_close_acknowledged",
+        _durable=True,
+        engine_id=engine,
+        close_id=close_id,
+        generation=0,
+        closure_receipt=closure,
+    )
+    report = {"observation_directory": str(directory), "observation_id": identity}
+    services = {"inference": {"engine_id": engine, "frontend": {"host": host, "pid": frontend_pid}}}
+    owners = {(host, frontend_pid), (host, frontend_pid + 1)}
+    assert components.terminal_service_receipts(report, services, owners, {(host, frontend_pid + 1)}) == {
+        engine: {"closure": closure, "acknowledgement": acknowledgement}
+    }
+    with pytest.raises(ValueError, match="differs from its owned frontend"):
+        components.terminal_service_receipts(report, services, owners, {(host, frontend_pid + 2)})

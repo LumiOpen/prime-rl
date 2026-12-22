@@ -1,0 +1,10 @@
+# Authored full-fresh-filesystem experiment; see ../README.md for scope and explicit differences.
+type = "multi_node"
+num_train_nodes = 1
+gpus_per_node = 8
+num_infer_nodes = 1
+num_infer_replicas = 32
+policy_replicas_per_node = 8
+orchestrator_on_inference = true
+
+observation_timeout_seconds = 600.0

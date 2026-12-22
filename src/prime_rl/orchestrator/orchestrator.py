@@ -474,15 +474,21 @@ class Orchestrator:
                     closure = await self.policy_inference.close_policy_requests(remaining)
                     from prime_rl.utils.rl_observation import audit, emit
 
-                    receipt = audit(
-                        lambda: emit(
-                            "request_consistency_close_acknowledged",
-                            _durable=True,
-                            **{key: closure[key] for key in ("engine_id", "close_id", "generation", "closure_receipt")},
+                    for engine_closure in closure.get("engines", [closure]):
+                        receipt = audit(
+                            lambda: emit(
+                                "request_consistency_close_acknowledged",
+                                _durable=True,
+                                **{
+                                    key: engine_closure[key]
+                                    for key in ("engine_id", "close_id", "generation", "closure_receipt")
+                                },
+                            )
                         )
-                    )
-                    if not isinstance(receipt, str):
-                        raise RuntimeError("Request-consistent closure lacks its durable orchestrator acknowledgement")
+                        if not isinstance(receipt, str):
+                            raise RuntimeError(
+                                "Request-consistent closure lacks its durable orchestrator acknowledgement"
+                            )
                     self.terminal_closed = True
                     get_logger().info(f"Request-consistent policy admission closed: {closure}")
             else:

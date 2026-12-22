@@ -122,6 +122,7 @@ def prepare(
     inference: Path | None = None,
     deployment: Path | None = None,
     pin_parent: bool = False,
+    judge: Path | None = None,
 ) -> dict:
     """Write native configs; read the local parent only with --pin-parent. Never launch."""
     if (inference is None) != (deployment is None):
@@ -129,7 +130,11 @@ def prepare(
     if inference is not None:
         from prime_rl.utils.component_plan import prepare_plan
 
-        return prepare_plan(trainer, orchestrator, inference, deployment, bindings, output, pin_parent=pin_parent)
+        return prepare_plan(
+            trainer, orchestrator, inference, deployment, bindings, output, pin_parent=pin_parent, judge=judge
+        )
+    if judge is not None:
+        raise ValueError("--judge requires --inference and --deployment")
     if pin_parent:
         raise ValueError("--pin-parent requires --inference and --deployment")
     output = output.absolute()
@@ -194,6 +199,7 @@ def main() -> None:
     parser.add_argument("--trainer", type=Path, required=True)
     parser.add_argument("--orchestrator", type=Path, required=True)
     parser.add_argument("--inference", type=Path, help="Managed policy config; requires --deployment")
+    parser.add_argument("--judge", type=Path, help="Managed frozen rubric judge on one additional node")
     parser.add_argument("--deployment", type=Path, help="Native separated multi-node deployment; requires --inference")
     parser.add_argument(
         "--pin-parent", action="store_true", help="Inventory the shared local parent; no execution support"
@@ -210,6 +216,7 @@ def main() -> None:
             inference=args.inference,
             deployment=args.deployment,
             pin_parent=args.pin_parent,
+            judge=args.judge,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))

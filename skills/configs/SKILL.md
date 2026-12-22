@@ -426,3 +426,15 @@ Leave it unset for normal training. When enabled, it exports every sequence from
 - `packages/prime-rl-configs/src/prime_rl/` — config classes under `configs/`; `utils/config.py` re-exports `BaseConfig` and `cli`
 - `configs/debug/` — minimal debug configs
 - `examples/` — full example configs
+
+## Prepared schema-2 services
+
+`prepare_components` accepts an optional standalone `--judge` inference config
+for `rubric-judge-env` custom rewards. A component-specific deployment adds
+`policy_replicas_per_node`; `num_infer_replicas` remains the total independent
+TP1/DP1 policy count. This extension is confined to component preparation and
+does not change the combined `RLConfig` deployment contract. Use one explicit
+orchestrator base URL per replica; colocated replicas use consecutive ports and
+one assigned GPU each. Judge model/URL bindings must match all judge consumers.
+Full authoring and remaining supported-scope restrictions are in
+[`run3-services`](../../configs/prelude/run3-services/README.md).

@@ -691,3 +691,61 @@ def test_strict_observer_requires_closed_acknowledged_engine_chain(observed, tmp
     else:
         with pytest.raises(ValueError):
             obs.verify(observed)
+
+
+def test_live_journal_reads_ignore_only_incomplete_owned_tails(observed):
+    import os
+    import socket
+
+    receipt = obs.emit("live-fixture", value=1)
+    path = next(observed.glob("*.jsonl"))
+    owners = {(socket.gethostname(), os.getpid())}
+    with path.open("ab") as stream:
+        stream.write(b'{"unfinished":')
+    assert obs.read_journals(observed, process_owners=owners, allow_incomplete=True)[0]["receipt"] == receipt
+    assert obs.read_journals(observed, process_owners={("unowned", 123)}, allow_incomplete=True) == []
+    with path.open("ab") as stream:
+        stream.write(b"broken}\n")
+    assert obs.read_journals(observed, process_owners=owners, allow_incomplete=True)[0]["receipt"] == receipt
+    with pytest.raises(ValueError):
+        obs.read_journals(observed)
+
+
+@pytest.mark.parametrize("fault", [None, "parent", "checkpoint", "terminal", "foreign"])
+def test_static_replicas_require_common_observed_checkpoint_schedule(fault):
+    def group():
+        return [
+            {
+                "event": "request_consistency_initialized",
+                "payload": {"workers": [{"rank": 0, "weight_dir": "/parent", "checkpoint_sha256": "parent"}]},
+            },
+            {
+                "event": "request_consistent_reload_completed",
+                "payload": {
+                    "generation": 1,
+                    "request": {"weight_dir": "/run/broadcasts/step_1", "checkpoint_sha256": "updated", "step": 1},
+                },
+            },
+            {"event": "request_consistency_closed", "payload": {"generation": 1}},
+        ]
+
+    groups = {"a": group(), "b": group()}
+    broadcasts = [
+        {
+            "event": "trainer_broadcast",
+            "payload": {"step": 1, "checkpoint": {"directory": "/run/broadcasts/step_1", "content_sha256": "updated"}},
+        }
+    ]
+    if fault == "parent":
+        groups["b"][0]["payload"]["workers"][0]["checkpoint_sha256"] = "foreign"
+    elif fault == "checkpoint":
+        groups["b"][1]["payload"]["request"]["checkpoint_sha256"] = "foreign"
+    elif fault == "terminal":
+        groups["b"][2]["payload"]["generation"] = 0
+    elif fault == "foreign":
+        broadcasts = []
+    if fault:
+        with pytest.raises(ValueError, match="replicas disagree|observed trainer broadcast"):
+            obs.verify_replica_checkpoints(groups, broadcasts)
+    else:
+        obs.verify_replica_checkpoints(groups, broadcasts)

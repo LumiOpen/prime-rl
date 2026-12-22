@@ -1,0 +1,64 @@
+# Authored full-fresh-filesystem experiment; see ../README.md for scope and explicit differences.
+max_steps = 150
+matmul_precision = "highest"
+enable_token_export = true
+
+[model]
+name = "${POLICY_MODEL}"
+seq_len = 32768
+optim_cpu_offload = false
+compile = "None"
+impl = "hf"
+attn = "flash_attention_2"
+ep = 1
+
+[model.ac]
+freq = 1
+
+[wandb]
+project = "prelude-9b-rl"
+name = "run3d-fresh-filesystem-services"
+offline = true
+
+[ckpt]
+interval = 10
+keep_last = 3
+keep_interval = 50
+weights_only = false
+resume_step = "None"
+
+[loss]
+type = "default"
+kl_tau = 0.003
+dppo_mask_low = 0.2
+dppo_mask_high = 0.2
+adv_tau = 1.0
+
+[optim]
+lr = 4e-07
+max_norm = 0.5
+
+[scheduler]
+type = "cosine"
+warmup_steps = 10
+min_lr = 1.5e-07
+
+[weight_broadcast]
+type = "filesystem"
+
+[native_bf16]
+provider_sha256 = "${NATIVE_PROVIDER_SHA256}"
+interface_sha256 = "${NATIVE_INTERFACE_SHA256}"
+trainer_runtime_sha256 = "${NATIVE_TRAINER_RUNTIME_SHA256}"
+sampler_runtime_sha256 = "${NATIVE_SAMPLER_RUNTIME_SHA256}"
+blas_preference = "cublas"
+sampler_linear = "torch"
+
+[env_vars]
+USE_HUB_KERNELS = "NO"
+FASTTEXT_LID_PATH = "${FASTTEXT_LID_PATH}"
+NLTK_DATA = "${NLTK_DATA}"
+NCCL_SOCKET_IFNAME = "${NCCL_SOCKET_IFNAME}"
+GLOO_SOCKET_IFNAME = "${GLOO_SOCKET_IFNAME}"
+TRITON_F32_DEFAULT = "ieee"
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"

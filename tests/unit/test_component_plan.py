@@ -379,11 +379,15 @@ def test_native_vllm_extra_owns_raw_logprobs_choice(documents):
 @pytest.mark.parametrize(
     "key,value,message",
     [
-        ("base_url", ["http://127.0.0.1:8000/v1", "http://remote.invalid:8000/v1"], "one direct static"),
-        ("base_url", [], "one direct static"),
+        (
+            "base_url",
+            ["http://127.0.0.1:8000/v1", "http://remote.invalid:8000/v1"],
+            "distinct direct static",
+        ),
+        ("base_url", [], "distinct direct static"),
         ("admin_base_url", ["http://remote.invalid:8000/v1"], "same direct endpoint"),
-        ("router_url", "http://remote.invalid", "one direct static"),
-        ("elastic", {"hostname": "remote.invalid"}, "one direct static"),
+        ("router_url", "http://remote.invalid", "distinct direct static"),
+        ("elastic", {"hostname": "remote.invalid"}, "distinct direct static"),
     ],
 )
 def test_native_request_drain_rejects_unmanaged_client_routes(documents, key, value, message):
@@ -681,3 +685,89 @@ def test_cli_schema2_and_complete_string_bindings(documents, tmp_path, monkeypat
     assert report["schema_version"] == 2 and report["bound_names"] == ["PARENT"]
     effective = tomllib.loads((tmp_path / "prepared/trainer.effective.toml").read_text())
     assert effective["model"]["name"] == "/models/a 'quote' $(literal)"
+
+
+def test_managed_judge_and_replicas_pin_exact_layout_and_models(documents, tmp_path):
+    from prime_rl.utils.component_services import selected_devices
+
+    documents["deployment"].update(num_train_nodes=1, gpus_per_node=2, num_infer_replicas=3, policy_replicas_per_node=2)
+    documents["orchestrator"]["num_train_workers"] = 2
+    urls = ["http://policy-a:8000/v1", "http://policy-a:8001/v1", "http://policy-b:8000/v1"]
+    documents["orchestrator"]["model"]["client"].update(base_url=urls, request_drain_replicas=3)
+    for label in ("parent", "judge-model"):
+        model = tmp_path / label
+        model.mkdir()
+        (model / "config.json").write_text("{}")
+        (model / "model.safetensors").write_bytes(label.encode())
+    for name in ("trainer", "orchestrator", "inference"):
+        documents[name]["model"]["name"] = str(tmp_path / "parent")
+    documents["judge"] = {
+        "api_server_count": 1,
+        "model": {"name": str(tmp_path / "judge-model"), "max_model_len": 128, "dtype": "bfloat16"},
+        "parallel": {"tp": 1, "dp": 2},
+        "server": {"port": 8100},
+    }
+    documents["orchestrator"]["train"]["env"].append(
+        {
+            "id": "rubric-judge-env",
+            "name": "judge-think",
+            "args": {
+                "custom_rm": True,
+                "judge_model_path": str(tmp_path / "judge-model"),
+                "rm_server_url": "http://judge-host:8100",
+            },
+        }
+    )
+    output, handoff, files = prepare_documents(documents, tmp_path, pin_parent=True)
+    plan = decode_plan(handoff, files, output, expected_producer=producer_context(), require_parent=True)
+    assert plan["nodes"] == 4 and plan["judge"]["task"] == 3
+    assert [p["task"] for p in plan["policies"]] == [1, 1, 2]
+    assert selected_devices(plan, 1, [4, 7]) == {"inference-0": [4], "inference-1": [7], "orchestrator": []}
+    assert selected_devices(plan, 3, [4, 7]) == {"judge": [4, 7]}
+    report = prepare_run(output)
+    assert report["judge_parent"]["directory"] == str(tmp_path / "judge-model")
+    assert report["configured"]["policy_replicas"] == 3 and not report["qualified"]
+    (tmp_path / "judge-model/model.safetensors").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Judge model changed"):
+        prepare_run(output)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "url", "model", "teacher", "judge_parallel", "judge_controls", "port", "gpu", "nccl", "resume"]
+)
+def test_services_refuse_mismatched_or_unsupported_contract(documents, tmp_path, fault):
+    documents["deployment"].update(num_infer_replicas=2, policy_replicas_per_node=2)
+    documents["orchestrator"]["model"]["client"]["request_drain_replicas"] = 2
+    documents["orchestrator"]["model"]["client"]["base_url"] = ["http://policy:8000/v1", "http://policy:8001/v1"]
+    documents["judge"] = {
+        "api_server_count": 1,
+        "model": {"name": "/models/judge", "max_model_len": 128, "dtype": "bfloat16"},
+        "server": {"port": 8100},
+    }
+    args = {"custom_rm": True, "judge_model_path": "/models/judge", "rm_server_url": "http://judge:8100"}
+    documents["orchestrator"]["train"]["env"].append({"id": "rubric-judge-env", "args": args})
+    if fault is None:
+        _, report, _ = prepare_documents(documents, tmp_path)
+        assert len(report["plan"]["policies"]) == 2 and report["plan"]["judge"]
+        return
+    if fault == "url":
+        args["rm_server_url"] = "http://judge:8101"
+    elif fault == "model":
+        args["judge_model_path"] = "/models/other"
+    elif fault == "teacher":
+        documents["orchestrator"]["train"]["env"].append({"id": "other", "args": dict(args)})
+    elif fault == "judge_parallel":
+        documents["judge"]["parallel"] = {"dp": 16}
+    elif fault == "judge_controls":
+        documents["judge"]["vllm_extra"] = {"load_format": "dummy"}
+    elif fault == "port":
+        documents["orchestrator"]["model"]["client"]["base_url"][1] = "http://policy:8000/v1"
+    elif fault == "gpu":
+        documents["deployment"]["policy_replicas_per_node"] = 9
+    elif fault == "nccl":
+        documents["trainer"]["weight_broadcast"]["type"] = "nccl"
+    elif fault == "resume":
+        documents["trainer"]["ckpt"]["resume_step"] = -1
+    with pytest.raises(ValueError):
+        prepare_documents(documents, tmp_path)
+    assert not (tmp_path / "prepared").exists()

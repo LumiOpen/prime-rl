@@ -38,10 +38,12 @@ class RequestConsistencyClient:
         self.engine_id = state["engine_id"]
         self.generation = 0
 
-    async def reload(self, weight_dir, step):
+    async def reload(self, weight_dir, step, *, source=None):
         if self.engine_id is None:
             raise RuntimeError("Request-consistent server readiness was not checked")
-        source = await asyncio.to_thread(checkpoint_manifest, weight_dir)
+        source = source if source is not None else await asyncio.to_thread(checkpoint_manifest, weight_dir)
+        if Path(source["directory"]) != Path(weight_dir).resolve():
+            raise ValueError("Shared checkpoint manifest addresses a different directory")
         request = ReloadRequest(
             uuid.uuid4().hex, str(Path(weight_dir).resolve()), source["content_sha256"], step, self.generation
         )

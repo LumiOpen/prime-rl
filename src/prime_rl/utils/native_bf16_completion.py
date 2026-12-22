@@ -53,6 +53,18 @@ def join_native_completion(rows, configured):
     if options is None:
         require(not any(row["event"].startswith("native_bf16_") for row in rows), "Unauthored native BF16 receipts")
         return None
+    if configured.get("policy_replicas", 1) > 1:
+        from prime_rl.utils.rl_observation import consistency_partitions
+
+        groups = consistency_partitions(rows)
+        require(len(groups) == configured["policy_replicas"], "Native BF16 policy replica roster differs")
+        common = [row for row in rows if row["event"].startswith(("native_bf16_trainer_", "prepared_trainer_"))]
+        first_engine, first_group = next(iter(groups.items()))
+        first = join_native_completion(common + first_group, {**configured, "policy_replicas": 1})
+        replicas = {first_engine: first}
+        for engine, group in list(groups.items())[1:]:
+            replicas[engine] = join_sampler_completion(group, configured, first["trainer_receipts"])
+        return {"qualification": "unassessed", "replicas": replicas}
     steps, ranks = configured["max_steps"], configured["trainer_ranks"]
     trainer = [row for row in rows if row["event"].startswith("native_bf16_trainer_")]
     require({row["payload"]["rank"] for row in trainer} == set(ranks), "Native BF16 trainer ranks are incomplete")
@@ -143,6 +155,12 @@ def join_native_completion(rows, configured):
         )
         trainer_receipts.extend(row["receipt"] for row in events)
 
+    return join_sampler_completion(rows, configured, trainer_receipts)
+
+
+def join_sampler_completion(rows, configured, trainer_receipts):
+    """Join one physical sampler lifetime without repeating the shared trainer audit."""
+    options = configured["native_bf16"]
     sampler = sorted(
         (row for row in rows if row["event"].startswith("native_bf16_sampler_")), key=lambda row: row["sequence"]
     )

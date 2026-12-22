@@ -673,3 +673,52 @@ def test_native_completion_rejects_incomplete_or_drifting_receipts(completion, m
             state["load"]["owner" if mutation == "wrong_owner" else "generation"] = "wrong"
     with pytest.raises((ValueError, KeyError)):
         join_native_completion(rows, configured)
+
+
+@pytest.mark.parametrize("fault", [None, "missing_replica", "bad_provider", "orphan_worker"])
+def test_native_bf16_completion_checks_each_policy_replica(recipe, fault):
+    rows, configured = completion_rows(recipe)
+    common = [row for row in rows if row["event"].startswith(("native_bf16_trainer_", "prepared_trainer_"))]
+    sampler = [row for row in rows if row not in common]
+
+    def replica(index):
+        def rewrite(value):
+            if isinstance(value, dict):
+                return {key: rewrite(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [rewrite(item) for item in value]
+            if isinstance(value, str):
+                if value == "engine":
+                    return f"engine-{index}"
+                if value == "cpu-fixture":
+                    return f"replica-{index}"
+                if value in {row["receipt"] for row in sampler} or value.startswith("weights"):
+                    return f"r{index}-{value}"
+            return value
+
+        selected = rewrite(sampler)
+        selected.append(
+            {
+                "host": f"replica-{index}",
+                "pid": 22,
+                "receipt": f"r{index}-weights0",
+                "event": "worker_initial_state",
+                "payload": {},
+            }
+        )
+        return selected
+
+    replicas = [replica(0), replica(1)]
+    if fault == "missing_replica":
+        replicas.pop()
+    if fault == "bad_provider":
+        replicas[1][0]["payload"]["state"]["attention"]["provider"]["compiled_provider"]["sha256"] = "f" * 64
+    if fault == "orphan_worker":
+        replicas[1][-1]["pid"] = 999
+    if fault:
+        with pytest.raises((ValueError, KeyError)):
+            join_native_completion(common + sum(replicas, []), {**configured, "policy_replicas": 2})
+    else:
+        result = join_native_completion(common + sum(replicas, []), {**configured, "policy_replicas": 2})
+        assert set(result["replicas"]) == {"engine-0", "engine-1"}
+        assert all(item["requested_generations"] == [0, 1] for item in result["replicas"].values())

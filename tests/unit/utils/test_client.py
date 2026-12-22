@@ -108,3 +108,91 @@ def test_setup_clients_preserves_chat_client_defaults():
             headers={},
         )
     ]
+
+
+def test_static_replica_pool_updates_and_closes_every_engine(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from prime_rl.configs.shared import ClientConfig
+    from prime_rl.utils import request_consistency_client
+    from prime_rl.utils.client import StaticInferencePool
+
+    calls = []
+
+    def client(admin):
+        url = str(admin.base_url)
+
+        async def initialize():
+            calls.append(("initialize", url))
+
+        async def reload(directory, step, *, source):
+            calls.append(("reload", url, str(directory), step))
+
+        async def close(timeout):
+            calls.append(("close", url, timeout))
+            return {"engine_id": url, "closure_receipt": url + "closed"}
+
+        return SimpleNamespace(initialize=initialize, reload=reload, close=close)
+
+    monkeypatch.setattr(request_consistency_client, "RequestConsistencyClient", client)
+    config = ClientConfig(
+        base_url=["http://policy-a:8000/v1", "http://policy-b:8000/v1"],
+        weight_update_consistency="request_drain",
+        request_drain_replicas=2,
+    )
+    from prime_rl.utils import rl_observation
+
+    monkeypatch.setattr(
+        rl_observation, "checkpoint_manifest", lambda path: {"directory": str(path), "content_sha256": "a" * 64}
+    )
+    pool = StaticInferencePool(config, "/parent", train_client_type="renderer")
+
+    async def exercise():
+        await asyncio.gather(*(item.initialize() for item in pool._consistency))
+        await pool.update_weights(Path("/weights/step1"), step=1)
+        result = await pool.close_policy_requests(10)
+        assert len(result["engines"]) == 2
+        for admin in pool.admin_clients:
+            await admin.aclose()
+        await pool.stop()
+
+    asyncio.run(exercise())
+    assert [call[0] for call in calls].count("reload") == 2
+    assert [call[0] for call in calls].count("close") == 2
+    settled = []
+
+    async def failed():
+        raise ValueError("first replica failed")
+
+    async def slow():
+        await asyncio.sleep(0.01)
+        settled.append(True)
+
+    pool._consistency = [SimpleNamespace(close=failed), SimpleNamespace(close=slow)]
+    try:
+        asyncio.run(pool._settle_consistency("close"))
+    except ExceptionGroup as error:
+        assert len(error.exceptions) == 1 and settled == [True]
+    else:
+        raise AssertionError("Replica failure must fail the whole operation")
+
+
+def test_single_consistency_failure_preserves_original_exception_type():
+    from types import SimpleNamespace
+
+    from prime_rl.utils.client import StaticInferencePool
+
+    error = TimeoutError("original timeout detail")
+
+    async def fail():
+        raise error
+
+    pool = object.__new__(StaticInferencePool)
+    pool._consistency = [SimpleNamespace(close=fail)]
+    try:
+        asyncio.run(pool._settle_consistency("close"))
+    except TimeoutError as actual:
+        assert actual is error
+    else:
+        raise AssertionError("Single-client exception must not be wrapped")

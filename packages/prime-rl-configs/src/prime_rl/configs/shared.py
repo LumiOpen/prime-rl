@@ -137,6 +137,9 @@ class ClientConfig(BaseConfig):
     request_drain_timeout_s: float | None = Field(None, gt=0, allow_inf_nan=False)
     """Terminal lifecycle budget, derived from managed inference; defaults to 300 seconds for a standalone strict client."""
 
+    request_drain_replicas: int = Field(1, ge=1)
+    """Explicit static request-drain replica count; standalone component execution only."""
+
     wait_for_ready_timeout: int = 1800
     """Seconds to wait at startup for the inference pool to become ready. Applies to both the static health check and elastic DNS-based discovery."""
 
@@ -184,13 +187,14 @@ class ClientConfig(BaseConfig):
             self.is_elastic
             or self.router_url
             or self.dp_rank_count != 1
-            or len(self.base_url) != 1
-            or (self.admin_base_url is not None and len(self.admin_base_url) != 1)
+            or len(self.base_url) != self.request_drain_replicas
+            or len(set(self.base_url)) != len(self.base_url)
+            or (self.admin_base_url is not None and len(self.admin_base_url) != len(self.base_url))
         ):
-            raise ValueError("request_drain requires one direct static inference endpoint")
+            raise ValueError("request_drain requires distinct direct static inference endpoints")
         if self.admin_base_url is not None:
             normalize = lambda url: url.rstrip("/").removesuffix("/v1")
-            if normalize(self.admin_base_url[0]) != normalize(self.base_url[0]):
+            if [normalize(url) for url in self.admin_base_url] != [normalize(url) for url in self.base_url]:
                 raise ValueError("request_drain generation and admin URLs must address the same direct endpoint")
 
 
