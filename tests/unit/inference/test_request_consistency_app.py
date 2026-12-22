@@ -1,6 +1,7 @@
 """Native app composition against real FastAPI with a finalized middleware stack."""
 
 import ast
+import asyncio
 import importlib
 import inspect
 from argparse import Namespace
@@ -8,11 +9,54 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from prime_rl.inference.request_consistency import RequestConsistencyRoutes
+
+
+@pytest.mark.parametrize("outcome", ["observed", "invalid_nonce", "timeout"])
+def test_worker_identity_endpoint_runs_bounded_native_rpc(outcome):
+    source = Path(__file__).resolve().parents[3] / "src/prime_rl/inference/vllm/server.py"
+    node = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "worker_identity"
+    )
+    router = APIRouter()
+    calls = []
+
+    class Engine:
+        async def collective_rpc(self, method, args):
+            calls.append((method, args))
+            if outcome == "timeout":
+                await asyncio.sleep(1)
+            return [{"nonce": args[0], "rank": 0}]
+
+    namespace = {
+        "router": router,
+        "Request": Request,
+        "asyncio": asyncio,
+        "HTTPException": HTTPException,
+        "JSONResponse": JSONResponse,
+        "engine_client": lambda request: Engine(),
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
+    app = FastAPI()
+    app.state.liveness_timeout_seconds = 0.01
+    app.include_router(router)
+    nonce = "bad" if outcome == "invalid_nonce" else "a" * 32
+    with TestClient(app) as client:
+        response = client.get("/worker_identity", params={"nonce": nonce})
+    assert response.status_code == {"observed": 200, "invalid_nonce": 422, "timeout": 503}[outcome]
+    if outcome == "invalid_nonce":
+        assert calls == []
+    else:
+        assert calls == [("runtime_identity", (nonce,))]
+    if outcome == "observed":
+        assert response.json() == {"schema_version": 1, "nonce": nonce, "workers": [{"nonce": nonce, "rank": 0}]}
 
 
 class ExistingMiddleware:

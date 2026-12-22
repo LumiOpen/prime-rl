@@ -201,6 +201,7 @@ def test_prepared_nccl_requires_explicit_matched_transport_and_native_profile(na
         ("nccl-services-test", 4, "judge.toml"),
         ("nccl-services-test", 4, "judge-max16.toml"),
         ("recovery/prelude-services", 4, "judge.toml"),
+        ("nccl-services-test", 4, "judge-tp2-max16.toml"),
     ],
 )
 def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trainer_ranks, judge_file):
@@ -257,7 +258,8 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
         assert [policy["task"] for policy in plan["policies"]] == [1, 1]
         assert [policy["gpu"] for policy in plan["policies"]] == [0, 1]
         assert [policy["port"] for policy in plan["policies"]] == [8000, 8001]
-        assert plan["judge"]["task"] == 2 and plan["judge"]["gpus"] == 1
+        judge_tp = 2 if judge_file == "judge-tp2-max16.toml" else 1
+        assert plan["judge"]["task"] == 2 and plan["judge"]["gpus"] == judge_tp
         effective = tomllib.loads(files["trainer.effective.toml"].decode())
         assert effective["model"]["optimization_dtype"] == effective["model"]["reduce_dtype"] == "float32"
         assert effective["model"]["optim_cpu_offload"] is False
@@ -271,17 +273,21 @@ def test_actual_nccl_example_prepares_two_receivers(tmp_path, example_name, trai
         judge = tomllib.loads(files["judge.effective.toml"].decode())
         original = tomllib.loads((example / "judge.toml").read_text())
         selected = tomllib.loads((example / judge_file).read_text())
-        if judge_file == "judge-max16.toml":
+        if judge_file in {"judge-max16.toml", "judge-tp2-max16.toml"}:
             assert selected.pop("max_num_seqs") == judge["max_num_seqs"] == 16
         else:
             assert "max_num_seqs" not in judge
+        if judge_tp == 2:
+            assert selected["parallel"]["tp"] == 2
+            selected["parallel"]["tp"] = 1
         assert selected == original
         from prime_rl.configs.inference import InferenceConfig
 
         config = InferenceConfig.model_validate(judge)
-        assert getattr(config.to_vllm(), "max_num_seqs", None) == (16 if judge_file == "judge-max16.toml" else None)
+        assert getattr(config.to_vllm(), "max_num_seqs", None) == (16 if judge_file != "judge.toml" else None)
         assert judge["model"]["dtype"] == "bfloat16" and judge["model"]["max_model_len"] == 4096
-        assert judge["parallel"] == {"tp": 1, "dp": 1}
+        assert judge["parallel"] == {"tp": judge_tp, "dp": 1}
+        assert judge["enable_fp32_lm_head"] is judge["enable_fp32_router_logits"] is True
     assert json.loads((example / "PROVENANCE.json").read_text())["simulation"] is None
 
 

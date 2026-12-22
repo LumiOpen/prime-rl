@@ -459,6 +459,15 @@ reward settings. This bounds sequences per engine iteration, not dataset rows or
 total requests. Judge `vllm_extra` overrides remain unsupported. Prepare a fresh
 attempt and check effective engine arguments, startup, real responses and cleanup;
 configuration validation does not prove memory fit or numerical equivalence.
+For explicit two-device tensor parallelism, select the separate
+`judge-tp2-max16.toml`. Only native `parallel.tp` changes from the max16 profile;
+DP stays one. Reserve at least two GPUs for the judge and retain actual worker
+rank/device observations. BF16 model dtype retains the enabled native FP32
+output-head/router-logit defaults. This is a fresh parallelism experiment.
+The read-only native `/worker_identity?nonce=HEX` route collects actual worker
+rank/device facts using a fresh 32-hex nonce. Join these to owned process lifetimes
+and the scheduler's assigned selectors; physical ordinal mappings are derived,
+while unavailable GPU UUIDs remain null. No resident-weight proof is implied.
 Full authoring and remaining supported-scope restrictions are in
 [`run3-services`](../../configs/prelude/run3-services/README.md).
 

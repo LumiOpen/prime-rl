@@ -226,6 +226,11 @@ def reload_nccl_worker(worker, request, owner):
 class RequestConsistencyWorker:
     weight_transport = "filesystem"
 
+    def runtime_identity(self, nonce):
+        from prime_rl.inference.worker_identity import observe_worker
+
+        return observe_worker(self, nonce)
+
     def request_consistency_state(self):
         return worker_consistency_state(self)
 

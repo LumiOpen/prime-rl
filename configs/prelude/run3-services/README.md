@@ -86,9 +86,31 @@ Inspect `judge.effective.toml` and the actual engine arguments, then validate
 startup, a real judge response and owned-process cleanup in the selected runtime
 before training. The setting may reduce graph-profiling and cache demand; it
 does not guarantee memory fit or throughput. Choose a fresh preparation and
-attempt, retaining earlier failed attempts. TP2 is a separate parallelism
-experiment, not an automatic fallback. Omitting `max_num_seqs` leaves the
+attempt, retaining earlier failed attempts. Omitting `max_num_seqs` leaves the
 runtime's vLLM default in effect.
+
+Select `--judge judge-tp2-max16.toml` for the separate TP2/DP1 experiment.
+Compared with `judge-max16.toml`, only `parallel.tp` changes to two. The native
+deployment reserves four devices per host and assigns the judge the first two;
+the trainer, policies, judge context, memory fraction and reward inputs retain
+their authored settings. BF16 model dtype includes the native enabled FP32
+output-head and router-logit paths; it does not mean uniform BF16 arithmetic.
+Retain actual worker rank/device observations, engine arguments, a response and
+complete cleanup for the new attempt. TP2 may change numerical results and
+timing; neither configuration nor startup establishes parity or workload capacity.
+
+The native read-only `/worker_identity?nonce=HEX` endpoint executes an identity
+RPC in each initialized serving worker. Use a fresh 32-character lowercase hex
+nonce and retain the response with owned PID/start-time evidence. Native
+`prime_rl.inference.worker_identity.validate_workers` joins a local DP1/PP1 TP
+group to exact process owners and assigned numeric visibility selectors. The
+response records actual distributed ranks, current logical devices, device
+properties and available UUIDs. Physical ordinal mappings derive from selectors;
+missing UUIDs remain unobserved. This endpoint does not verify resident weights,
+numerics or scheduler admission and does not alter serving or reload state.
+The liveness timeout bounds the HTTP response wait; it does not cancel an
+identity RPC already running in a worker. The process owner still handles
+engine shutdown and confirms complete cleanup.
 
 The native worker command, once per node inside the owned step, is:
 

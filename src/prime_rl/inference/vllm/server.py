@@ -237,6 +237,25 @@ async def liveness(raw_request: Request):
     return {"status": "ok"}
 
 
+@router.get("/worker_identity")
+async def worker_identity(raw_request: Request, nonce: str):
+    """Collect fresh read-only facts from every initialized serving worker."""
+    from prime_rl.inference.worker_identity import validate_nonce
+
+    try:
+        validate_nonce(nonce)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    try:
+        rows = await asyncio.wait_for(
+            engine_client(raw_request).collective_rpc("runtime_identity", args=(nonce,)),
+            timeout=raw_request.app.state.liveness_timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        return JSONResponse({"status": "engine_unresponsive"}, status_code=503)
+    return {"schema_version": 1, "nonce": nonce, "workers": rows}
+
+
 @router.post("/init_broadcaster")
 async def init_broadcaster(request: Request):
     data = await request.json()
