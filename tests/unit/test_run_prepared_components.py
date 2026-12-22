@@ -403,12 +403,16 @@ def managed_services_worker(output, script, task, nodes, fault):
         ],
     ],
 )
-def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path, fault, colocated):  # noqa: F811
-    documents["deployment"].update(num_train_nodes=1, gpus_per_node=2, num_infer_replicas=2, policy_replicas_per_node=2)
+def test_managed_services_real_process_readiness_and_cleanup(
+    documents, tmp_path, fault, colocated, policy_count=2, managed_judge=True  # noqa: F811
+):
+    documents["deployment"].update(
+        num_train_nodes=1, gpus_per_node=2, num_infer_replicas=policy_count, policy_replicas_per_node=2
+    )
     if fault == "slow_orchestrator":
         documents["deployment"]["observation_timeout_seconds"] = 1.0
     documents["orchestrator"]["num_train_workers"] = 2
-    documents["orchestrator"]["model"]["client"]["request_drain_replicas"] = 2
+    documents["orchestrator"]["model"]["client"]["request_drain_replicas"] = policy_count
     parent = tmp_path / "parent"
     parent.mkdir()
     (parent / "config.json").write_text("{}")
@@ -426,7 +430,9 @@ def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path
         for item in sockets:
             item.close()
     documents["inference"]["server"] = {"port": port, "host": "0.0.0.0"}
-    documents["orchestrator"]["model"]["client"]["base_url"] = [f"http://127.0.0.1:{port + n}/v1" for n in range(2)]
+    documents["orchestrator"]["model"]["client"]["base_url"] = [
+        f"http://127.0.0.1:{port + n}/v1" for n in range(policy_count)
+    ]
     if fault == "remote":
         documents["deployment"]["policy_replicas_per_node"] = 1
         documents["orchestrator"]["model"]["client"]["base_url"][1] = f"http://policy-fixture:{port}/v1"
@@ -449,12 +455,16 @@ def test_managed_services_real_process_readiness_and_cleanup(documents, tmp_path
     if colocated:
         nodes = 1
         documents["deployment"] = dict(
-            type="single_node", gpus_per_node=8, num_train_gpus=4, num_infer_gpus=2, num_rm_gpus=2
+            type="single_node", gpus_per_node=8, num_train_gpus=4, num_infer_gpus=policy_count, num_rm_gpus=2
         )
         documents["orchestrator"]["num_train_workers"] = 4
         documents["judge"]["parallel"] = {"tp": 2, "dp": 1}
         documents["judge"]["data_parallel_rpc_port"] = 13347
         documents["orchestrator"]["train"]["env"][-1]["args"]["rm_server_url"] = f"http://127.0.0.1:{judge_port}"
+    if not managed_judge:
+        documents.pop("judge")
+        documents["orchestrator"]["train"]["env"].pop()
+        documents["deployment"].pop("num_rm_gpus")
     output, _, _ = prepare_documents(documents, tmp_path, pin_parent=True)
     source = SCRIPT.replace(
         'if role == "inference":',
@@ -550,20 +560,28 @@ if role == "trainer" and "SIMULATION_RANK" not in os.environ:
     ]
     assert not report["qualified"]
     if fault in {"none", "remote", "slow_orchestrator"}:
-        assert len(report["observation"]["request_consistency"]["engines"]) == 2
+        consistency = report["observation"]["request_consistency"]
+        if policy_count > 1:
+            assert len(consistency["engines"]) == policy_count
+        else:
+            assert "engines" not in consistency and consistency["engine_id"]
         assert report["updates"]["ranks"] == list(range(4 if colocated else 2))
     if colocated and fault == "none":
         assert len(report["task_receipts"]) == 1
-        assert set(json.loads((output / "production-commands.json").read_text())) == {
-            "trainer",
-            "inference-0",
-            "inference-1",
-            "judge",
-            "orchestrator",
-        }
+        assert set(json.loads((output / "production-commands.json").read_text())) == (
+            {"trainer", "orchestrator"}
+            | {f"inference-{index}" for index in range(policy_count)}
+            | ({"judge"} if managed_judge else set())
+        )
     for path in (output / "component-execution/tasks").glob("*/lifecycle.json"):
         for component in json.loads(path.read_text())["components"].values():
             assert component["owned_processes_stopped"] and component["cleanup_error"] is None
+
+
+def test_single_node_single_policy_without_judge_completes(documents, tmp_path):  # noqa: F811
+    test_managed_services_real_process_readiness_and_cleanup(
+        documents, tmp_path, "none", True, policy_count=1, managed_judge=False
+    )
 
 
 def test_terminal_gate_requires_acknowledgement_from_owned_orchestrator(tmp_path, monkeypatch):
