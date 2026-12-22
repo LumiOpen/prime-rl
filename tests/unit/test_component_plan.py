@@ -947,8 +947,10 @@ def test_prepared_exclusions_use_native_loader_before_publication(documents, tmp
     if content not in ("{}\n", '{"toy": [0, 2, "3"]}'):
         with pytest.raises((OSError, ValueError)):
             load_exclude_tasks(exclusions)
-        with pytest.raises((OSError, ValueError)):
+        with pytest.raises(ValueError, match="JSON object.*use {} for no exclusions") as failure:
             prepare_documents(documents, tmp_path, pin_parent=True)
+        assert str(exclusions) in str(failure.value)
+        assert isinstance(failure.value.__cause__, (OSError, ValueError))
         assert not (tmp_path / "prepared").exists()
         # Configuration-only preparation remains independent of runtime file access.
         output, _, _ = prepare_documents(documents, tmp_path, pin_parent=False)
@@ -959,6 +961,8 @@ def test_prepared_exclusions_use_native_loader_before_publication(documents, tmp
     output, _, _ = prepare_documents(documents, tmp_path, pin_parent=True)
     prepare_component_run(output)
     exclusions.write_text("")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="JSON object.*use {} for no exclusions") as failure:
         prepare_component_run(output)
+    assert str(exclusions) in str(failure.value)
+    assert isinstance(failure.value.__cause__, json.JSONDecodeError)
     assert not (output / "component-execution").exists()

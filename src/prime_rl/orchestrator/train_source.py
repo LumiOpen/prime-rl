@@ -41,6 +41,17 @@ def load_exclude_tasks(path: Path) -> dict[str, set[int]]:
     return out
 
 
+def validate_exclude_tasks(path: Path) -> dict[str, set[int]]:
+    """Validate a bound input with actionable preparation/preflight context."""
+    try:
+        return load_exclude_tasks(path)
+    except (OSError, ValueError, TypeError) as error:
+        raise ValueError(
+            f"Invalid exclude_tasks_path {path}: expected one JSON object mapping environment names "
+            f"to lists of task indices; use {{}} for no exclusions. {type(error).__name__}: {error}"
+        ) from error
+
+
 def extract_seen_tasks_from_traces(
     rollout_dirs: list[Path],
     *,

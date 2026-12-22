@@ -705,13 +705,13 @@ def prepare_plan(
         files[name + ".toml"], files[name + ".effective.toml"] = _bytes(submitted[name]), _bytes(effective[name])
     files.update(replica_configs(submitted, plan))
     if pin_parent:
-        from prime_rl.orchestrator.train_source import load_exclude_tasks
+        from prime_rl.orchestrator.train_source import validate_exclude_tasks
         from prime_rl.utils.rl_observation import checkpoint_manifest
         from prime_rl.utils.run_prepared import inventory
 
         exclude_tasks = effective["orchestrator"].get("exclude_tasks_path")
         if exclude_tasks not in (None, "None"):
-            load_exclude_tasks(Path(exclude_tasks))
+            validate_exclude_tasks(Path(exclude_tasks))
         parent_path = Path(plan["parent_directory"])
         _need(
             parent_path == parent_path.resolve(),
