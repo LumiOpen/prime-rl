@@ -475,6 +475,7 @@ async def calibrate(config, cohort, output, report):
         async def cleanup():
             errors = []
             if pool is not None:
+                report["policy_closure_timeout_s"] = config.model.client.request_drain_timeout_s
                 try:
                     report["policy_closure"] = await pool.close_policy_requests(
                         config.model.client.request_drain_timeout_s
@@ -559,8 +560,9 @@ def main():
             raise ValueError("Authored calibration input changed during calibration")
     except BaseException:
         report["status"] = "failed"
+        report["command_failure"] = traceback.format_exc()
         if not report.get("failure"):
-            report["failure"] = traceback.format_exc()
+            report["failure"] = report["command_failure"]
         raise
     finally:
         with (args.output / "result.json").open("x") as stream:

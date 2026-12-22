@@ -1,12 +1,14 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import openai
 import pytest
+from renderers.client import generate
 from verifiers.v1.clients.config import EvalClientConfig, TrainClientConfig, resolve_client
-from verifiers.v1.legacy import LegacyEnvServer
+from verifiers.v1.legacy import LegacyEnvServer, _eval_client
 
 from prime_rl.configs.shared import ClientConfig
 from prime_rl.utils.client import _is_retryable_lora_error, load_lora_adapter, setup_clients
@@ -120,6 +122,8 @@ def serving_transport(route, budget, url="http://127.0.0.1:8000/v1"):
     config = setup_clients(authored, client_type="renderer" if renderer else "chat")[0]
     config_type = TrainClientConfig if renderer else EvalClientConfig
     config = config_type.model_validate_json(config.model_dump_json())
+    if route == "legacy-eval-cli":
+        return _eval_client(config, "cpu-fixture").client
     if route.startswith("legacy"):
         server = object.__new__(LegacyEnvServer)
         server._clients = {}
@@ -130,7 +134,7 @@ def serving_transport(route, budget, url="http://127.0.0.1:8000/v1"):
     return client.openai if renderer else client.http
 
 
-@pytest.mark.parametrize("route", ["legacy-train", "legacy-eval", "direct-train", "direct-eval"])
+@pytest.mark.parametrize("route", ["legacy-train", "legacy-eval", "legacy-eval-cli", "direct-train", "direct-eval"])
 @pytest.mark.parametrize("budget", [None, 9600.0])
 def test_serving_transport_uses_explicit_budget_and_preserves_ordinary_defaults(route, budget):
     async def check():
@@ -151,7 +155,7 @@ def test_serving_transport_uses_explicit_budget_and_preserves_ordinary_defaults(
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("route", ["legacy-train", "legacy-eval", "direct-train", "direct-eval"])
+@pytest.mark.parametrize("route", ["legacy-train", "legacy-eval", "legacy-eval-cli", "direct-train", "direct-eval"])
 def test_explicit_serving_budget_reaches_real_slow_http_socket(route):
     async def check():
         received, release = asyncio.Event(), asyncio.Event()
@@ -178,7 +182,18 @@ def test_explicit_serving_budget_reaches_real_slow_http_socket(route):
                     error = httpx.ReadTimeout
                 else:
                     transport.max_retries = 0
-                    request = transport.post("/inference/v1/generate", body={}, cast_to=object)
+                    request = (
+                        generate(
+                            client=transport,
+                            renderer=SimpleNamespace(get_stop_token_ids=lambda: [4]),
+                            messages=[],
+                            model="cpu-fixture",
+                            prompt_ids=[1, 2],
+                            max_prompt_len=16,
+                        )
+                        if route.endswith("train")
+                        else transport.post("/chat/completions", body={}, cast_to=object)
+                    )
                     error = openai.APITimeoutError
                 async with asyncio.timeout(2):
                     with pytest.raises(error):

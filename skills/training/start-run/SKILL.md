@@ -71,7 +71,10 @@ filesystem/request_drain servers and keep failed/no-batch attempts. Never relax
 filters or replace tasks after seeing their rewards to obtain admission.
 The cohort's declared deadline also reaches the serving HTTP client, including
 legacy environment bridges; a shorter explicit `model.client.request_timeout_s`
-still applies. Keep startup and terminal cleanup outside that rollout budget.
+still applies and can poison the engine when a submitted request expires.
+Keep startup and terminal cleanup outside the orchestrator's rollout budget.
+After a deadline, remote environment requests can remain active: bounded closure
+may fail before environment shutdown. Preserve that failure and use fresh engines.
 Keep policy servers alive until the screen records terminal closure for every
 replica. Captured scoring requires these durable native journal closures;
 terminating the servers alone does not supply them.

@@ -298,7 +298,8 @@ def test_invalid_admission_is_rejected_before_native_work(change):
 
 
 @pytest.mark.parametrize("failure", [None, "parent_mutation", "cleanup_failure"])
-def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("rollout_failure", [None, "cohort_deadline", "admission_starved"])
+def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure, rollout_failure):
     parent = tmp_path / "parent"
     parent.mkdir()
     shard = parent / "model.safetensors"
@@ -310,6 +311,9 @@ def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure):
     cohort = tmp_path / "cohort.json"
     cohort.write_text(plan().model_dump_json())
     output = tmp_path / "result"
+    rollout_status = {None: "passed", "cohort_deadline": "inconclusive", "admission_starved": "rejected"}[
+        rollout_failure
+    ]
 
     async def fake_calibration(config, plan, directory, report):
         # This test isolates receipt publication, not rollout execution or model loading.
@@ -317,7 +321,7 @@ def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure):
         assert config.model.client.request_timeout_s == plan.timeout_seconds
         inputs = json.loads((directory / "inputs.json").read_text())
         assert inputs["effective_config"]["model"]["client"]["request_timeout_s"] == plan.timeout_seconds
-        report.update(status="passed", failure=None, cleanup_completed=failure != "cleanup_failure")
+        report.update(status=rollout_status, failure=rollout_failure, cleanup_completed=failure != "cleanup_failure")
         if failure == "parent_mutation":
             shard.write_bytes(b"changed during calibration")
         if failure == "cleanup_failure":
@@ -335,19 +339,21 @@ def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure):
     else:
         with pytest.raises(SystemExit) as stopped:
             cohort_yield.main()
-        assert stopped.value.code == 0
+        assert stopped.value.code == (2 if rollout_failure else 0)
     report = json.loads((output / "result.json").read_text())
-    assert report["status"] == ("failed" if failure else "passed")
+    assert report["status"] == ("failed" if failure else rollout_status)
     assert report["cleanup_completed"] == (failure != "cleanup_failure")
     if failure:
-        assert report["failure"] and "Traceback" in report["failure"]
+        assert "Traceback" in report["command_failure"]
+        assert report["failure"] == (rollout_failure or report["command_failure"])
 
 
-@pytest.mark.parametrize("mode", ["success", "deadline", "cancelled", "poisoned", "close_timeout"])
+@pytest.mark.parametrize("mode", ["success", "deadline", "remote_deadline", "cancelled", "poisoned", "close_timeout"])
 def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(tmp_path, monkeypatch, mode):
     from prime_rl.utils import client as client_module
 
     events, active, counts = [], set(), Counter()
+    remote_tasks = []
     started = asyncio.Event()
     identities = {host: str(uuid.uuid4()) for host in ("policy-a", "policy-b")}
     raw = config().model_dump(mode="json")
@@ -359,7 +365,7 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
         request_drain_timeout_s=0.05,
     )
     cfg = OrchestratorConfig.model_validate(raw)
-    cohort = plan(timeout=0.05 if mode == "deadline" else 5)
+    cohort = plan(timeout=0.05 if mode in {"deadline", "remote_deadline"} else 5)
 
     class AdminTransport(httpx.MockTransport):
         async def aclose(self):
@@ -384,6 +390,9 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
         assert request.url.path == "/consistent/close"
         assert not active, "Policy closed while rollout tasks were still active"
         events.append("close:" + host)
+        if mode == "remote_deadline":
+            assert any(not task.done() for task in remote_tasks)
+            await asyncio.sleep(60)
         if poisoned:
             return httpx.Response(503, json={"error": "deliberately poisoned engine"})
         if mode == "close_timeout" and host == "policy-a":
@@ -421,6 +430,11 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
                 index = counts[task_idx]
                 counts[task_idx] += 1
                 try:
+                    if mode == "remote_deadline":
+                        # Models env-server work surviving cancellation of its caller.
+                        remote = asyncio.create_task(asyncio.sleep(60))
+                        remote_tasks.append(remote)
+                        await asyncio.shield(remote)
                     await asyncio.sleep(60 if mode in {"deadline", "cancelled"} else 0)
                     return Rollout[vf.TaskData](
                         task=vf.TraceTask(type="Task", data=vf.TaskData(idx=task_idx, prompt="CPU fixture")),
@@ -450,6 +464,9 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
 
     async def close(envs):
         events.append("envs_closed")
+        for task in remote_tasks:
+            task.cancel()
+        await asyncio.gather(*remote_tasks, return_exceptions=True)
         await close_envs(envs)
 
     monkeypatch.setattr(client_module, "setup_admin_clients", admin_clients)
@@ -464,7 +481,7 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
         if mode == "cancelled":
             await started.wait()
             task.cancel()
-        if mode in {"cancelled", "poisoned", "close_timeout"}:
+        if mode in {"cancelled", "poisoned", "close_timeout", "remote_deadline"}:
             with pytest.raises((asyncio.CancelledError, BaseExceptionGroup)):
                 await task
         else:
@@ -478,11 +495,15 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
     assert max(close_indices) < min(i for i, event in enumerate(events) if event.endswith("closed"))
     assert events.count("admin_closed") == 2 and "envs_closed" in events
     assert report["policy_request_timeout_s"] == cohort.timeout_seconds
-    if mode in {"poisoned", "close_timeout"}:
+    assert report["policy_closure_timeout_s"] == 0.05
+    assert all(task.done() for task in remote_tasks)
+    if mode in {"poisoned", "close_timeout", "remote_deadline"}:
         assert report["status"] == "failed" and not report["cleanup_completed"]
         assert "policy_closure_failure" in report and "policy_closure" not in report
         if mode == "poisoned":
             assert "Calibration needs fresh generation-zero" in report["failure"]
+        if mode == "remote_deadline":
+            assert report["failure"] == "cohort_deadline"
     else:
         assert report["cleanup_completed"]
         assert len(report["policy_closure"]["engines"]) == 2
