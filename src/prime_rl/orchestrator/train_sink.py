@@ -293,8 +293,9 @@ class TrainSink:
             if r.is_filtered:
                 self.pre_filter_dropped += 1
                 num_filtered += 1
-                for name, hit in r.filter_results.items():
-                    if hit:
+                for filt in self.pre_filters:
+                    if filt.enforce and r.filter_results.get(filt.name):
+                        name = filt.name
                         self.pre_filter_dropped_by_name[name] = self.pre_filter_dropped_by_name.get(name, 0) + 1
                         filtered_by_name[name] = filtered_by_name.get(name, 0) + 1
                 continue

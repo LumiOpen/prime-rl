@@ -21,6 +21,12 @@ Resolution order: CLI > config files (left-to-right) > class defaults. Merging i
 
 Naming: CLI uses kebab-case (`--model.max-model-len`); TOML uses snake_case (`max_model_len`).
 
+In `pre_batch_filters` and `post_batch_filters`, monitoring (`enforce=false`)
+never blocks a later enforcing filter. The first enforcing hit drops the rollout
+and stops further checks. Drop counts name the enforcing filter, never a monitor.
+Detection flags are local to each pass: kept rollouts' pre-filter flags are reset
+before the post-filter pass.
+
 ## Inspect & validate
 
 ```bash

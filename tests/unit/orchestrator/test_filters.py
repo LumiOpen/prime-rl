@@ -1,12 +1,14 @@
 import math
 import uuid
 
+import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.orchestrator import GibberishFilterConfig, RepetitionFilterConfig
+from prime_rl.configs.orchestrator import GibberishFilterConfig, RepetitionFilterConfig, ZeroAdvantageFilterConfig
 from prime_rl.orchestrator.filters import (
     GibberishFilter,
     RepetitionFilter,
+    ZeroAdvantageFilter,
     apply_filters,
     setup_filter,
     setup_filters,
@@ -286,9 +288,10 @@ def test_apply_filters_preserves_clean_rollouts():
     assert rollout.is_filtered is False
 
 
-def test_apply_filters_first_filter_wins():
+@pytest.mark.parametrize("second_enforce", [True, False])
+def test_apply_filters_first_filter_wins(second_enforce):
     gibberish_filter = _make_gibberish_filter(enforce=True)
-    repetition_filter = _make_repetition_filter(window=2, enforce=True)
+    repetition_filter = _make_repetition_filter(window=2, enforce=second_enforce)
 
     rollout = _make_rollout(
         completion_ids=[120_000, 1, 2],
@@ -402,3 +405,72 @@ def test_apply_filters_monitor_only_mixed_batch():
     assert dirty.reward == 1.0
     assert clean.is_filtered is False
     assert dirty.is_filtered is False
+
+
+def test_apply_filters_monitor_hits_do_not_bypass_enforcement():
+    filters = setup_filters(
+        [
+            GibberishFilterConfig(enforce=False),
+            RepetitionFilterConfig(window=2, enforce=False),
+            ZeroAdvantageFilterConfig(enforce=True),
+        ],
+        vocab_size=256_000,
+        kind="pre-batch",
+    )
+    assert [(f.name, f.enforce) for f in filters] == [
+        ("gibberish", False),
+        ("repetition", False),
+        ("zero_advantage", True),
+    ]
+    rollout = _make_rollout([120_000, 1, 2], [-20.0, -0.001, -0.001])
+    rollout.advantages = [0.0, 0.0, 0.0]
+    original_nodes = [node.model_dump() for node in rollout.nodes]
+
+    apply_filters(filters, [rollout])
+
+    assert rollout.filter_results == {"gibberish": True, "repetition": True, "zero_advantage": True}
+    assert rollout.is_filtered is True
+    assert rollout.reward == 1.0
+    assert rollout.advantages == [0.0, 0.0, 0.0]
+    assert [node.model_dump() for node in rollout.nodes] == original_nodes
+
+
+def test_apply_filters_multiple_monitors_record_detections_without_dropping():
+    rollout = _make_rollout([120_000, 1, 2], [-20.0, -0.001, -0.001])
+
+    apply_filters([_make_gibberish_filter(), _make_repetition_filter(window=2)], [rollout])
+
+    assert rollout.filter_results == {"gibberish": True, "repetition": True}
+    assert rollout.is_filtered is False
+
+
+def test_apply_filters_first_enforcing_hit_stops_after_monitor_hit():
+    rollout = _make_rollout([120_000, 1, 2], [-20.0, -0.001, -0.001])
+    rollout.advantages = [0.0, 0.0, 0.0]
+
+    apply_filters(
+        [
+            _make_gibberish_filter(),
+            _make_repetition_filter(window=2, enforce=True),
+            ZeroAdvantageFilter("zero_advantage"),
+        ],
+        [rollout],
+    )
+
+    assert rollout.filter_results == {"gibberish": True, "repetition": True, "zero_advantage": False}
+    assert rollout.is_filtered is True
+
+
+def test_apply_filters_no_hits_clears_previous_pass_annotations():
+    rollout = _make_rollout([10, 20, 30], [-1.0, -1.0, -1.0])
+    rollout.advantages = [1.0, 1.0, 1.0]
+    rollout.is_filtered = True
+    rollout.filter_results = {"old_reason": True}
+
+    apply_filters(
+        [_make_gibberish_filter(), _make_repetition_filter(window=2), ZeroAdvantageFilter("zero_advantage")],
+        [rollout],
+    )
+
+    assert rollout.filter_results == {"gibberish": False, "repetition": False, "zero_advantage": False}
+    assert rollout.is_filtered is False

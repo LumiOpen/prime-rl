@@ -8,6 +8,7 @@ import pytest
 
 from prime_rl.configs.orchestrator import OrchestratorConfig, SampleMixerConfig
 from prime_rl.orchestrator.dispatcher import RolloutDispatcher
+from prime_rl.orchestrator.filters import GibberishFilter, RepetitionFilter, ZeroAdvantageFilter
 from prime_rl.orchestrator.train_sink import TrainSink, allocate_env_quotas, compute_env_max_quotas
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import GroupState, InflightRollout, Policy
@@ -79,6 +80,46 @@ def _make_sink(
         pre_filters=[],
         post_filters=[],
     )
+
+
+@pytest.mark.parametrize("stage", ["pre", "post", "both", "handoff"])
+def test_train_sink_monitor_hits_do_not_bypass_enforcement(stage):
+    sink = _make_sink([_make_env("test")], batch_size=4)
+    filters = [
+        GibberishFilter("gibberish", token_id_threshold=100_000, logprob_threshold=-15.0),
+        RepetitionFilter("repetition", window=2, logprob_threshold=-0.01),
+        ZeroAdvantageFilter("zero_advantage"),
+    ]
+    if stage in {"pre", "both"}:
+        sink.pre_filters = filters
+    elif stage == "handoff":
+        sink.pre_filters = filters[:-1]
+    if stage in {"post", "both", "handoff"}:
+        sink.post_filters = filters
+    group_id = uuid.uuid4()
+    group = [_make_rollout("test", 0, n_tokens=3, group_id=group_id) for _ in range(4)]
+    for i, rollout in enumerate(group):
+        rollout.branches = [
+            SimpleNamespace(token_ids=[120_000, 1, 2], logprobs=[-20.0, -0.001, -0.001], sampled_mask=[True] * 3)
+        ]
+        rollout.advantages = [float(i % 2)] * 3
+    sink.pending_groups[group_id] = group
+
+    asyncio.run(sink.process_group(group_id))
+    if stage == "handoff":
+        assert len(sink.pending_batch) == 4
+        assert all(r.filter_results == {} for r in group)
+    batch = sink.process_batch()
+
+    assert len(batch.samples) == 2
+    assert batch.samples[0] is group[1].samples[0]
+    assert batch.samples[1] is group[3].samples[0]
+    assert group[0].is_filtered and group[2].is_filtered
+    assert not group[1].is_filtered and not group[3].is_filtered
+    assert group[0].filter_results == {"gibberish": True, "repetition": True, "zero_advantage": True}
+    assert sink.pre_filter_seen == 4
+    assert sink.pre_filter_dropped == (2 if stage in {"pre", "both"} else 0)
+    assert sink.pre_filter_dropped_by_name == ({"zero_advantage": 2} if stage in {"pre", "both"} else {})
 
 
 def test_allocate_env_quotas_exact_sum_and_proportions():

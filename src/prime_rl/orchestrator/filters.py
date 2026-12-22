@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from prime_rl.configs.orchestrator import FilterConfig, LengthFilterConfig
+from prime_rl.configs.orchestrator import FilterConfig
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -172,10 +172,10 @@ def apply_filters(filters: list[RolloutFilter], rollouts: list[Rollout]) -> None
     """Flag ``Rollout``\\ s in place with per-filter detection + drop decision.
 
     Each rollout's ``filter_results`` dict records per-filter detection bools;
-    ``is_filtered`` is True iff an enforcing filter detected it. First matching
-    filter wins per rollout (no double-counting). Reward and trajectory tokens
-    are left untouched so the rollout can still contribute to baseline
-    calculations and metric aggregation.
+    ``is_filtered`` is True iff an enforcing filter detected it. Monitoring
+    detections do not stop subsequent checks; the first matching enforcing
+    filter stops the pass and owns the drop reason. Reward and trajectory
+    tokens are left untouched for baseline calculations and metric aggregation.
     """
     for rollout in rollouts:
         rollout.filter_results = {f.name: False for f in filters}
@@ -191,4 +191,4 @@ def apply_filters(filters: list[RolloutFilter], rollouts: list[Rollout]) -> None
                 rollout.filter_results[filt.name] = True
                 if filt.enforce:
                     rollout.is_filtered = True
-                break
+                    break
