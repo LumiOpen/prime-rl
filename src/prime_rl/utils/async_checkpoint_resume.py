@@ -638,9 +638,7 @@ def role_environments(request, prepared):
 
 def _run_verified(prepared, *, runtime_verifier, execution_receipt=None):
     prepared = Path(prepared).resolve()
-    request, plan, runtime_packages = _verified_inputs(
-        prepared, pristine=True, runtime_verifier=runtime_verifier
-    )
+    request, plan, runtime_packages = _verified_inputs(prepared, pristine=True, runtime_verifier=runtime_verifier)
     namespace = validate_request(request)
     output = namespace / "output/operator"
     need(not output.exists(), "Fresh resume supervisor output is required")

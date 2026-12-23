@@ -48,9 +48,12 @@ def runtime_attempt(bindings, tmp_path, monkeypatch):  # noqa: F811
     search = tmp_path / "search"
     search.mkdir(mode=0o555)
     runtime = {
-        "python": str(python), "python_file": resume.pin(python), "pythonpath": [str(search)],
+        "python": str(python),
+        "python_file": resume.pin(python),
+        "pythonpath": [str(search)],
         "uv": {"path": str(uv), "pin": resume.pin(uv)},
-        "files": {str(path): resume.pin(path) for path in paths}, "packages": dict(versions),
+        "files": {str(path): resume.pin(path) for path in paths},
+        "packages": dict(versions),
     }
     assets = {}
     for name in bindings["paths"].values():
@@ -76,17 +79,26 @@ def runtime_attempt(bindings, tmp_path, monkeypatch):  # noqa: F811
         resume.write_config(path, config)
         baseline_configs[role] = {"path": str(path), "pin": resume.pin(path)}
     request = {
-        "schema": resume.SCHEMA, "source_label": "instrumented-stock-499", "source_revision": "fixture",
-        "observer_revision": "fixture", "launch_id": "fresh", "namespace": str(namespace),
-        "runtime": runtime, "parent_model": bindings["paths"]["POLICY_MODEL"], "assets": assets,
-        "baseline_configs": baseline_configs, "timeout_seconds": 30, "observation_timeout_seconds": 10,
+        "schema": resume.SCHEMA,
+        "source_label": "instrumented-stock-499",
+        "source_revision": "fixture",
+        "observer_revision": "fixture",
+        "launch_id": "fresh",
+        "namespace": str(namespace),
+        "runtime": runtime,
+        "parent_model": bindings["paths"]["POLICY_MODEL"],
+        "assets": assets,
+        "baseline_configs": baseline_configs,
+        "timeout_seconds": 30,
+        "observation_timeout_seconds": 10,
         "role_environment": {
-            role: ({key: "-1" for key in inputs.DEVICE_KEYS} if role == "orchestrator" else {})
-            for role in resume.ROLES
+            role: ({key: "-1" for key in inputs.DEVICE_KEYS} if role == "orchestrator" else {}) for role in resume.ROLES
         },
         "original_checkpoint": {
-            "trainer": str(original), "trainer_files": {"checkpoint.distcp": resume.pin(original / "checkpoint.distcp")},
-            "orchestrator": str(progress), "orchestrator_pin": resume.pin(progress),
+            "trainer": str(original),
+            "trainer_files": {"checkpoint.distcp": resume.pin(original / "checkpoint.distcp")},
+            "orchestrator": str(progress),
+            "orchestrator_pin": resume.pin(progress),
         },
     }
     _, derived = resume.derive_configs(request)
@@ -98,7 +110,8 @@ def runtime_attempt(bindings, tmp_path, monkeypatch):  # noqa: F811
     write_json(identity, {"python_file": runtime["python_file"]})
     plan = {
         "files": {path.name: resume.pin(path) for path in prepared.iterdir() if path.is_file()},
-        "runtime_receipt": resume.pin(identity), "original": resume.verify_original(request),
+        "runtime_receipt": resume.pin(identity),
+        "original": resume.verify_original(request),
     }
     write_json(prepared / "plan.json", plan)
     counted = []
