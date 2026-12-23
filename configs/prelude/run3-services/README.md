@@ -10,6 +10,7 @@ nodes, download data or qualify a new model/runtime/layout.
 | `bounded-test/` | Service/runtime test, not a learning result | 3 hosts with 2 assigned GPUs each: 2 trainer ranks, 2 policies on one host, one TP1/DP1 judge. Two updates, context 2048, batch 16/group 4; English math and thinking judge arms only. |
 | `nccl-policy-test/` | NCCL transport qualification input | 3 hosts with one assigned GPU each: one trainer rank and two TP1/DP1 policies. Five updates, context 2048, batch 16/group 4, reverse-text environment; no judge. |
 | `nccl-services-test/` | NCCL services/runtime qualification input | 3 hosts with 4 assigned GPUs each: 4 trainer ranks, 2 policies on one host, one TP1/DP1 judge. Five updates, context 2048, batch 16/group 4; English math and thinking judge arms. |
+| [`bounded-32k/`](bounded-32k/README.md) | Full-mix qualification input | One host with 8 GPUs: 4 trainer ranks, 2 policies, one TP2/DP1 judge with 49152 context. Eight updates, policy context 32768, batch 16/group 4 and all nine arms. |
 | `full-fresh-filesystem/` | Proposed full reward-mix experiment, not a historical replay | 6 hosts with 8 assigned GPUs each: 8 trainer ranks, 32 policies on 4 hosts, one TP1/DP8 judge. Run 3d's 150 updates, context 32768, batch 1024/group 8 and nine reward arms. |
 
 The full example explicitly replaces historical NCCL with filesystem
@@ -40,16 +41,15 @@ intended sharding layout, while actual model memory fit, transfer and arithmetic
 still require the selected GPU/runtime qualification. `PROVENANCE.json` beside
 the new recipe records its exact changes from `bounded-test`.
 
-The current prepared deployment requires distinct physical trainer, policy and
+The multi-node examples use distinct physical trainer, policy and
 judge hosts, with one Slurm task per host and the same assigned device count.
 For `nccl-services-test`, the trainer uses four devices, the policy host uses two
 isolated one-device engines, and the judge uses one device. Its three hosts
 therefore reserve twelve devices and use seven for GPU roles. A larger allocation
 can provide a step selecting exactly three of its allocated hosts and assigning
-four devices on each. The current launcher cannot put trainer
-and policy roles on one eight-device host through disjoint GPU bindings; a
-trainer/policy layout needs at least two hosts, and adding the judge needs three.
-This is the present launcher capability, not an NCCL or hardware restriction.
+four devices on each. The `single_node` component deployment instead assigns
+disjoint role slots on one host, as shown in `bounded-32k`. Both layouts require
+their own runtime, memory-fit and numerical qualification.
 
 The five-update NCCL horizon leaves the ordinary dispatch gate closed after
 batch two until policy v1 arrives; the final-batch exception does not apply yet.

@@ -2,6 +2,30 @@
 
 Run a fixed task cohort to verify a recipe produces usable GRPO groups before launching a trainer.
 
+For a pinned **single-node component preparation**, the native owner starts and
+stops the policy replicas and optional judge for you:
+
+```bash
+uv run python -m prime_rl.utils.run_cohort prepared \
+  --cohort groups.json --output cohort-01 --timeout-seconds 18000
+```
+
+Run inside the selected environment/allocation with its explicit GPU visibility.
+The command uses the prepared role slots, starts no trainer, and records separate
+stationary filesystem configs under `cohort-01`; the original training transport,
+sampling, rewards and files remain intact. Choose a new output outside `prepared`.
+`lifecycle.json` records input/source/model identities, service ownership,
+readiness, terminal cleanup and the screen result. A pass establishes rollout
+yield, not numerical agreement or GPU training. The timeout covers service
+startup and screen lifetime; initial input/model/source verification, final
+integrity checks and owned-process cleanup are outside that budget. Allow time
+for those phases in the enclosing job and retain the scheduler's timeout backstop.
+
+See the [bounded Prelude 32K recipe](../configs/prelude/run3-services/bounded-32k/README.md)
+for a full nine-arm configuration. Multi-node cohort service ownership is not yet
+supported by this command. The lower-level interface below is available when
+you explicitly manage the serving processes yourself.
+
 ## 1. Prerequisites
 
 Start fresh generation-zero policy servers serving the pinned local parent (and a judge if needed). This command connects to them; you own launching and stopping them.

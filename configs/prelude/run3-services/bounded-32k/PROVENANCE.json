@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "classification": "bounded_run3d_derivative_not_historical_replay",
+  "historical_source": {
+    "repository": "https://github.com/OpenEuroLLM/post-training-hub",
+    "revision": "34f57176b7bb82cb1e7292ae066870ab6a6e8a4e",
+    "trainer": "configs/rl/executed/run3d_j67615/train_config.toml",
+    "orchestrator": "configs/rl/executed/run3d_j67615/orch_config.toml"
+  },
+  "preserved": [
+    "32768 policy context and global completion budget; explicit 2048 cap for two no-think judge arms",
+    "Nine arm ratios, rewards, filters, renderer and EOS4",
+    "Learning rate 4e-7, cosine warmup10, minimum1.5e-7; no optimizer/reduction dtype override"
+  ],
+  "bounded_derivative": [
+    "Eight updates, checkpoint interval3, batch16/group4, four trainer ranks and two TP1 policy replicas",
+    "Frozen TP2/DP1 judge with 49152 context and max_num_seqs16",
+    "Native request_drain and explicit native BF16 role/provider bindings",
+    "15600-second policy HTTP deadline, independently from 300-second closure",
+    "Fresh explicitly chosen parent; not historical Run2 step300 optimizer restoration"
+  ],
+  "qualification": "Configuration example only; source/runtime/model/data/layout need their own execution and numerical evidence."
+}

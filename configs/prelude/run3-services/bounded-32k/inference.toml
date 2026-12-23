@@ -1,0 +1,83 @@
+# Bounded Run 3d derivative; see README.md and PROVENANCE.json.
+enable_lora = false
+max_loras = 8
+max_cpu_loras = 100
+enable_prefix_caching = false
+gpu_memory_utilization = 0.8
+api_server_count = 1
+data_parallel_rpc_port = 13361
+seed = 0
+enable_expert_parallel = false
+all2all_backend = "allgather_reducescatter"
+enable_eplb = false
+enable_dbo = false
+use_deep_gemm = false
+weight_update_consistency = "request_drain"
+request_drain_timeout_s = 300.0
+use_pd_kv_transfer = false
+enable_return_routed_experts = false
+enable_fp32_lm_head = true
+enable_fp32_router_logits = true
+enable_hf_qwen3_rms_norm = false
+preserve_hf_qwen3_ops = true
+dry_run = false
+
+[server]
+host = "0.0.0.0"
+port = 8000
+liveness_timeout_seconds = 30.0
+
+[model]
+name = "${POLICY_MODEL}"
+trust_remote_code = false
+dtype = "bfloat16"
+max_model_len = 32768
+enforce_eager = true
+tool_call_parser = "None"
+reasoning_parser = "None"
+
+[parallel]
+tp = 1
+dp = 1
+
+[log]
+level = "debug"
+vf_level = "info"
+json_logging = false
+log_data = false
+interval = 10.0
+
+[env_vars]
+USE_HUB_KERNELS = "NO"
+FASTTEXT_LID_PATH = "${FASTTEXT_LID_PATH}"
+NLTK_DATA = "${NLTK_DATA}"
+NCCL_SOCKET_IFNAME = "${NCCL_SOCKET_IFNAME}"
+GLOO_SOCKET_IFNAME = "${GLOO_SOCKET_IFNAME}"
+TRITON_F32_DEFAULT = "ieee"
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"
+
+[weight_broadcast]
+type = "nccl"
+
+[native_bf16]
+provider_sha256 = "${NATIVE_PROVIDER_SHA256}"
+interface_sha256 = "${NATIVE_INTERFACE_SHA256}"
+trainer_runtime_sha256 = "${NATIVE_TRAINER_RUNTIME_SHA256}"
+sampler_runtime_sha256 = "${NATIVE_SAMPLER_RUNTIME_SHA256}"
+blas_preference = "cublas"
+sampler_linear = "torch"
+
+[vllm_extra]
+model_impl = "transformers"
+attention_backend = "TRITON_ATTN"
+enable_chunked_prefill = false
+logprobs_mode = "raw_logprobs"
+generation_config = "vllm"
+
+[vllm_extra.override_generation_config]
+eos_token_id = [
+    4,
+]
+
+[deployment]
+type = "single_node"

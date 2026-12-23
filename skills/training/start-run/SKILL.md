@@ -69,6 +69,16 @@ without training. A selected-arm screen measures eligible payloads; only the
 all-arm quota phase proves complete post-filter batches. Use fresh stationary
 filesystem/request_drain servers and keep failed/no-batch attempts. Never relax
 filters or replace tasks after seeing their rewards to obtain admission.
+For a pinned single-node component preparation, use
+`uv run python -m prime_rl.utils.run_cohort PREPARED --cohort groups.json --output NEW --timeout-seconds N`.
+It owns the prepared policy/judge slots, uses separate stationary filesystem
+inputs and leaves the training preparation unchanged. No manual services manifest
+or observation variables are needed. The output must be fresh and outside the
+preparation; the allocation must expose its explicit full device assignment.
+Use `configs/prelude/run3-services/bounded-32k` for the nine-arm, 32K policy/48K
+judge qualification candidate, with actual runtime/provider bindings. Its eight
+updates and batch16/group4 are bounded engineering settings, not a historical
+Run3d optimizer replay or numerical qualification.
 The cohort's declared deadline also reaches the serving HTTP client, including
 legacy environment bridges; a shorter explicit `model.client.request_timeout_s`
 still applies and can poison the engine when a submitted request expires.
@@ -359,7 +369,8 @@ Per-engine request-drain reload and terminal proofs remain mandatory. A failure
 in any service stops the attempt; services shut down intentionally only after
 trainer/orchestrator closure is verified. See
 [`configs/prelude/run3-services`](../../../configs/prelude/run3-services/README.md)
-for the bounded test and separately named proposed full mix. NCCL and resume
-remain unsupported. Multi-turn and truncation token-flow checks require matching per-turn sampler
+for the bounded tests and separately named proposed full mix. Explicit native
+NCCL and sealed fixed-roster recovery use the preparation/recovery contracts
+above. Multi-turn and truncation token-flow checks require matching per-turn sampler
 spans and explicit native trainer preparation receipts. Adding services does not
 qualify renderer behavior, numerical correctness or the historical recipe at a site.

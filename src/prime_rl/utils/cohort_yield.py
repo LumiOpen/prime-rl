@@ -450,10 +450,8 @@ async def close_policy_with_acknowledgements(pool, timeout_s, report):
         acknowledgements.append({"engine_id": engine["engine_id"], "receipt": receipt})
 
 
-async def calibrate(config, cohort, output, report):
-    require_request_consistency_observation()
-    config = with_request_budget(config, cohort)
-    report["policy_request_timeout_s"] = config.model.client.request_timeout_s
+def validate_cohort(config, cohort):
+    """Reject unsupported cohort/config combinations before starting services."""
     if config.batch_size is None or config.token_batch_size is not None:
         raise ValueError("Fixed-cohort calibration currently requires rollout-count batching")
     if config.weight_broadcast.type != "filesystem" or config.model.client.weight_update_consistency != "request_drain":
@@ -466,6 +464,13 @@ async def calibrate(config, cohort, output, report):
     planned = {group.env_name for group in cohort.groups}
     if not planned <= roster or (cohort.required_batches and planned != roster):
         raise ValueError("Unknown cohort arm, or incomplete roster for quota-batch calibration")
+
+
+async def calibrate(config, cohort, output, report):
+    require_request_consistency_observation()
+    config = with_request_budget(config, cohort)
+    report["policy_request_timeout_s"] = config.model.client.request_timeout_s
+    validate_cohort(config, cohort)
     journal = Journal(output / "events.jsonl")
     envs = pool = None
     try:
