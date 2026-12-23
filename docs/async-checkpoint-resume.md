@@ -49,7 +49,9 @@ The request uses schema `prime-rl-stock-async-resume-v1` and supplies:
 - `original_checkpoint`: original trainer directory, every trainer file hash, and
   the original orchestrator Progress path and hash.
 - `runtime`: Python executable, immutable container/dependency file hashes, and
-  exact versions of torch, vLLM, Transformers, Triton and flash-attn.
+  exact versions of torch, vLLM, Transformers, Triton and flash-attn. Its `pythonpath`
+  list supplies read-only runtime dependency directories, such as an installed
+  dependency overlay; these follow the fresh native source and environment paths.
 - `role_environment`: explicit execution placement for each role, including CPU-only
   visibility for the orchestrator. Cluster paths and device assignments belong here.
 - `timeout_seconds` for the run, up to 14,400; `observation_timeout_seconds` for load

@@ -267,12 +267,28 @@ def test_observation_plan_and_pin_reach_every_native_role(tmp_path, monkeypatch)
         ):
             monkeypatch.delenv(key)
     write(tmp_path / "load-plan.json", {"fixture": True})
-    request = {"role_environment": {role: {} for role in resume.ROLES}}
+    monkeypatch.setenv("PYTHONPATH", "/unrelated-old-source/src")
+    request = {
+        "role_environment": {role: {} for role in resume.ROLES},
+        "runtime": {"pythonpath": ["/selected-runtime/deps"]},
+    }
     envs = resume.role_environments(request, tmp_path)
     for role in resume.ROLES:
         assert envs[role][observation.PLAN_ENV] == str(tmp_path / "load-plan.json")
         assert envs[role][observation.PIN_ENV] == resume.pin(tmp_path / "load-plan.json")["sha256"]
         assert envs[role]["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert "/selected-runtime/deps" in envs[role]["PYTHONPATH"].split(os.pathsep)
+        assert str(resume.NATIVE / "envs/language_reward") in envs[role]["PYTHONPATH"].split(os.pathsep)
+        assert "/unrelated-old-source/src" not in envs[role]["PYTHONPATH"]
+
+
+def test_old_load_receipts_fail_before_any_native_role_is_launched(tmp_path):
+    receipts = tmp_path / "load-receipts"
+    receipts.mkdir()
+    resume.require_empty_load_receipts(tmp_path)
+    (receipts / "trainer-rank-0.json").write_text("old receipt")
+    with pytest.raises(ValueError, match="fresh empty"):
+        resume.require_empty_load_receipts(tmp_path)
 
 
 @pytest.fixture

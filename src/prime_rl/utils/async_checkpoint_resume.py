@@ -80,6 +80,17 @@ def verify_native(request):
 def verify_runtime(request):
     runtime = request["runtime"]
     need(
+        type(runtime["pythonpath"]) is list and len(runtime["pythonpath"]) == len(set(runtime["pythonpath"])),
+        "Declare distinct runtime Python search paths",
+    )
+    need(
+        all(
+            type(path) is str and Path(path).is_absolute() and Path(path).is_dir() and readonly(path)
+            for path in runtime["pythonpath"]
+        ),
+        "Runtime Python search paths must be existing read-only directories",
+    )
+    need(
         set(runtime["packages"]) == {"torch", "vllm", "transformers", "triton", "flash-attn"}
         and all(type(value) is str and value for value in runtime["packages"].values()),
         "Pin every training/inference runtime package version",
@@ -375,7 +386,17 @@ def unchanged(prepared, *, pristine):
     pinned_configs(request)
     need(verify_original(request) == plan["original"], "Original checkpoint changed")
     verify_seed(request, pristine=pristine)
+    if pristine:
+        require_empty_load_receipts(prepared)
     return request, plan
+
+
+def require_empty_load_receipts(prepared):
+    receipts = Path(prepared) / "load-receipts"
+    need(
+        receipts.is_dir() and not receipts.is_symlink() and not any(receipts.iterdir()),
+        "A fresh empty loaded-state receipt directory is required before launch",
+    )
 
 
 def accept_loaded_receipts(prepared, processes):
@@ -549,7 +570,7 @@ def role_environments(request, prepared):
         ),
         "Remove inherited diagnostic controls",
     )
-    pythonpath = os.pathsep.join(
+    paths = [
         str(NATIVE / name)
         for name in (
             "src",
@@ -558,7 +579,10 @@ def role_environments(request, prepared):
             "deps/renderers",
             "deps/verifiers",
         )
-    )
+    ]
+    paths.extend(str(path) for path in sorted((NATIVE / "envs").iterdir()) if path.is_dir())
+    paths.extend(request["runtime"]["pythonpath"])
+    pythonpath = os.pathsep.join(paths)
     environments = {}
     for role in ROLES:
         environment = {
