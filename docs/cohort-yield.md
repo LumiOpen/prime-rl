@@ -49,7 +49,8 @@ The controller checks this before loading the tokenizer or starting the cohort.
 Each attempt needs a new `--output` directory (`--bindings` is optional unless `orchestrator.toml` uses placeholders):
 
 ```bash
-uv run python -m prime_rl.utils.cohort_yield \
+uv run --no-project --offline --python "$RUNTIME_PYTHON" \
+  python -m prime_rl.utils.cohort_yield \
   --orchestrator orchestrator.toml \
   --bindings paths.json \
   --cohort groups.json \
@@ -82,7 +83,9 @@ Example single-arm screen:
 
 ## 4. Outcomes and debugging
 
-`timeout_seconds` covers rollouts and draining admitted groups; leave extra time in your job for startup and cleanup.
+The cohort file's `timeout_seconds` covers rollouts and draining admitted groups.
+It is separate from `run_cohort --timeout-seconds`, which must exceed the cohort
+deadline plus the policy closure budget; also allow time for service startup.
 It also supplies the policy HTTP operation timeout, including environments served
 through the legacy verifier bridge. An explicitly shorter
 `model.client.request_timeout_s` remains in force; expiring a submitted request
@@ -116,6 +119,9 @@ ownership, readiness, terminal cleanup and the screen result. Its derived config
 and logs stay beside that file; native cohort outputs below live under `screen/`.
 Initial integrity verification, final checks and process cleanup are outside the
 managed service timeout; keep an enclosing scheduler timeout for the whole job.
+`screen_status` retains the native outcome even when a rejected or inconclusive
+screen makes the managed lifecycle fail. `signals` records cancellation, including
+during final integrity checks and cleanup.
 
 - `inputs.json`: effective config, cohort, source inventory, package versions, local parent hashes, and input file identities.
 - `events.jsonl`: arrivals, finalized groups, rewards/advantages, filter checks, batch selections, and unfinished work (even with zero batches).

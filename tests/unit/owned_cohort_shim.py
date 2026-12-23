@@ -33,6 +33,17 @@ def main():
             with (output / "inference-0.toml").open("a") as stream:
                 stream.write("\n# Changed during screen\n")
         result = {"status": "rejected" if fault == "rejected" else "passed", "cleanup_completed": fault != "closure"}
+        engines = [json.loads(path.read_text()) for path in sorted(output.glob("inference-*.engine.json"))]
+        result["policy_before"] = [{"engine_id": engine} for engine in engines]
+        result["policy_closure_acknowledgements"] = [
+            {"engine_id": engine, "receipt": "CPU simulated closure"} for engine in engines
+        ]
+        if fault == "foreign_closure":
+            result["policy_closure_acknowledgements"][0]["engine_id"] = str(uuid.uuid4())
+        if fault == "missing_closure":
+            result["policy_closure_acknowledgements"].pop()
+        if fault == "foreign_before":
+            result["policy_before"][0]["engine_id"] = str(uuid.uuid4())
         (output / "screen/result.json").write_text(json.dumps(result))
         sys.exit(2 if fault == "rejected" else 0)
     config = tomllib.loads((output / (name + ".toml")).read_text())
@@ -41,6 +52,7 @@ def main():
     engine = str(uuid.uuid4())
     if name != "judge":
         emit("request_consistency_initialized", engine_id=engine)
+        (output / (name + ".engine.json")).write_text(json.dumps(engine))
     (output / (name + ".visible.json")).write_text(json.dumps(visibility()))
 
     class Handler(BaseHTTPRequestHandler):

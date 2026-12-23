@@ -39,6 +39,7 @@ def prepared_cohort(documents, tmp_path):  # noqa: F811
             "quantize_in_weight_transfer": False,
         }
     documents["inference"]["weight_broadcast"] = {"type": "nccl"}
+    documents["inference"]["request_drain_timeout_s"] = 0.5
     parent = tmp_path / "parent"
     parent.mkdir()
     (parent / "config.json").write_text("{}")
@@ -62,6 +63,7 @@ def prepared_cohort(documents, tmp_path):  # noqa: F811
         f"http://127.0.0.1:{port + 1}/v1",
     ]
     documents["orchestrator"]["model"]["client"]["request_drain_replicas"] = 2
+    documents["orchestrator"]["model"]["client"]["request_drain_timeout_s"] = 0.5
     judge_port = port + 2
     documents["judge"] = {
         "model": {"name": str(parent), "max_model_len": 64, "dtype": "bfloat16"},
@@ -122,7 +124,23 @@ def test_stationary_derivation_preserves_training_science(prepared_cohort, tmp_p
     assert before == {p.name: p.read_bytes() for p in prepared.iterdir()}
 
 
-@pytest.mark.parametrize("fault", ["none", "service_exit", "rejected", "closure", "timeout", "signal", "drift"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "service_exit",
+        "rejected",
+        "closure",
+        "timeout",
+        "signal",
+        "drift",
+        "foreign_closure",
+        "missing_closure",
+        "foreign_before",
+        "late_signal",
+        "cleanup_signal",
+    ],
+)
 def test_owned_services_cleanup_and_failure_evidence(prepared_cohort, tmp_path, monkeypatch, fault):
     prepared, cohort = prepared_cohort
     output = tmp_path / "owned"
@@ -137,6 +155,27 @@ def test_owned_services_cleanup_and_failure_evidence(prepared_cohort, tmp_path, 
             name: [python, str(script), str(output), name, fault] for name in native_commands(output, configs, python)
         },
     )
+    if fault == "late_signal":
+        original_prepare = run_cohort.prepare_component_run
+        calls = []
+
+        def late_signal(directory):
+            value = original_prepare(directory)
+            calls.append(directory)
+            if len(calls) == 2:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return value
+
+        monkeypatch.setattr(run_cohort, "prepare_component_run", late_signal)
+    if fault == "cleanup_signal":
+        original_stop = run_cohort.LocalProcesses.stop
+
+        def cleanup_signal(owner, name):
+            original_stop(owner, name)
+            if name == "screen":
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        monkeypatch.setattr(run_cohort.LocalProcesses, "stop", cleanup_signal)
     report = run_cohort.run(prepared, cohort, output, 2 if fault == "timeout" else 15)
     assert report["status"] == ("passed" if fault == "none" else "failed")
     assert report["cleanup_completed"]
@@ -144,6 +183,8 @@ def test_owned_services_cleanup_and_failure_evidence(prepared_cohort, tmp_path, 
     assert not report["qualified"]
     assert json.loads((output / "lifecycle.json").read_text()) == report
     assert before == {p.name: p.read_bytes() for p in prepared.iterdir()}
+    if fault in {"signal", "late_signal", "cleanup_signal"}:
+        assert report["signals"] == [signal.SIGTERM]
     if fault == "none":
         for name, physical in (("inference-0", "3"), ("inference-1", "6"), ("judge", "2")):
             environment = json.loads((output / (name + ".visible.json")).read_text())
@@ -154,6 +195,23 @@ def test_owned_services_cleanup_and_failure_evidence(prepared_cohort, tmp_path, 
         assert environment["ROCR_VISIBLE_DEVICES"] == environment["HIP_VISIBLE_DEVICES"] == ""
     elif fault in {"rejected", "closure"}:
         assert report["screen"]["status"] == ("rejected" if fault == "rejected" else "passed")
+        assert report["screen_status"] == report["screen"]["status"]
+
+
+def test_rejects_insufficient_lifetime_before_gpu_or_process_start(prepared_cohort, tmp_path):
+    prepared, cohort = prepared_cohort
+    report = run_cohort.run(prepared, cohort, tmp_path / "owned", 1.5)
+    assert report["status"] == "failed" and report["components"] == {}
+    assert "deadline plus policy closure" in report["failure"]
+
+
+def test_derivation_rejects_unverified_replica_bytes(prepared_cohort, tmp_path):
+    prepared, _ = prepared_cohort
+    original, configs = prepare_component_run(prepared)
+    replica = prepared / "inference-0.toml"
+    replica.write_text(replica.read_text() + "\n# Changed after initial verification\n")
+    with pytest.raises(ValueError, match="Verified replica config changed"):
+        run_cohort.stationary_configs(prepared, original, configs, tmp_path / "owned")
 
 
 def test_inherited_run_controls_fail_before_launch(prepared_cohort, tmp_path, monkeypatch):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -38,9 +39,13 @@ def stationary_configs(prepared, report, configs, output):
     need(single_node(plan), "Owned cohort currently requires a single_node component preparation")
     result = {"orchestrator": configs["orchestrator"]}
     for policy in policy_services(plan):
-        result[policy["name"]] = InferenceConfig.model_validate(
-            tomllib.loads((prepared / (policy["name"] + ".toml")).read_text())
+        name = policy["name"]
+        raw = (prepared / (name + ".toml")).read_bytes()
+        need(
+            hashlib.sha256(raw).hexdigest() == report["prepared"]["components"][name]["submitted_config"]["sha256"],
+            f"Verified replica config changed: {name}",
         )
+        result[name] = InferenceConfig.model_validate(tomllib.loads(raw.decode()))
     if "judge" in configs:
         result["judge"] = configs["judge"]
     derived = {}
@@ -99,6 +104,7 @@ def run(prepared, cohort_path, output, timeout_seconds):
     }
     stopped = []
     handlers = {}
+    completed = False
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
             handlers[signum] = signal.signal(signum, lambda number, frame: stopped.append(number))
@@ -111,6 +117,10 @@ def run(prepared, cohort_path, output, timeout_seconds):
         cohort = Cohort.model_validate(read_record(cohort_path))
         derived = stationary_configs(prepared, original, configs, output)
         validate_cohort(derived["orchestrator"], cohort)
+        need(
+            timeout_seconds > cohort.timeout_seconds + derived["orchestrator"].model.client.request_drain_timeout_s,
+            "Owned timeout must exceed the cohort deadline plus policy closure; also allow service startup time",
+        )
         rocm, assigned = observe_devices(os.environ, original["plan"])
         selected = selected_devices(original["plan"], 0, assigned)
         report["assigned_devices"] = assigned
@@ -191,14 +201,15 @@ def run(prepared, cohort_path, output, timeout_seconds):
             report["screen"]["status"] == "passed" and report["screen"]["cleanup_completed"] is True,
             "Native cohort did not pass and clean up",
         )
-        need({path.name: pin(path) for path in paths} == report["derived_files"], "Stationary inputs changed")
-        need(pin(cohort_path) == report["cohort_input"], "Authored cohort changed during execution")
-        current, _ = prepare_component_run(prepared)
-        need(
-            all(current[key] == value for key, value in report["preparation"].items()),
-            "Prepared inputs, native source, runtime or parent changed during cohort",
+        engines = sorted(
+            service["readiness"]["engine_id"] for name, service in report["services"].items() if name != "judge"
         )
-        report["status"] = "passed"
+        need(
+            sorted(row["engine_id"] for row in report["screen"]["policy_before"]) == engines
+            and sorted(row["engine_id"] for row in report["screen"]["policy_closure_acknowledgements"]) == engines,
+            "Screen closure does not cover exactly the owned policy engines",
+        )
+        completed = True
     except BaseException:
         report["failure"] = traceback.format_exc()
     finally:
@@ -208,17 +219,36 @@ def run(prepared, cohort_path, output, timeout_seconds):
         report["cleanup_completed"] = all(
             item["owned_processes_stopped"] and item["cleanup_error"] is None for item in report["components"].values()
         )
-        if not report["cleanup_completed"]:
-            report["status"] = "failed"
+        if completed and report["cleanup_completed"] and not stopped:
+            try:
+                need({path.name: pin(path) for path in paths} == report["derived_files"], "Stationary inputs changed")
+                need(pin(cohort_path) == report["cohort_input"], "Authored cohort changed during execution")
+                current, _ = prepare_component_run(prepared)
+                need(
+                    all(current[key] == value for key, value in report["preparation"].items()),
+                    "Prepared inputs, native source, runtime or parent changed during cohort",
+                )
+                need(not stopped, f"Owned cohort received signal {stopped}")
+                report["status"] = "passed"
+            except BaseException:
+                report["failure"] = traceback.format_exc()
         result = output / "screen/result.json"
         if result.exists() and "screen" not in report:
             try:
                 report["screen"] = read_record(result)
             except (OSError, ValueError) as error:
                 report["screen_receipt_failure"] = str(error)
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
-        write_report(output / "lifecycle.json", report)
+        screen = report.get("screen")
+        report["screen_status"] = screen.get("status") if isinstance(screen, dict) else None
+        report["signals"] = list(stopped)
+        if stopped:
+            report["status"] = "failed"
+            report.setdefault("failure", f"Owned cohort received signal {stopped}")
+        try:
+            write_report(output / "lifecycle.json", report)
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
     return report
 
 
