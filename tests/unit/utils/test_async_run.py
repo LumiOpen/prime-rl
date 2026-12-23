@@ -16,7 +16,7 @@ from prime_rl.utils import async_run
 from prime_rl.utils import async_run_artifacts as artifacts
 from prime_rl.utils import async_run_inputs as inputs
 from prime_rl.utils import async_run_snapshot as snapshot
-from prime_rl.utils.async_checkpoint_supervisor import supervise
+from prime_rl.utils.async_checkpoint_supervisor import supervise, verify_ports
 
 FIXTURES = Path(__file__).parent / "fixtures/stock_async"
 
@@ -291,6 +291,25 @@ def test_audit_rejects_changed_completion_even_with_success_receipts():
         artifacts.validate_terminal(report, {"sha256": "frozen"}, {"optimizer_steps": [1, 2, 3]})
 
 
+def test_port_probe_allows_time_wait_but_rejects_a_live_listener():
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with pytest.raises(ValueError, match=f"Port {port} is unavailable"):
+            verify_ports([port])
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            connection, _ = listener.accept()
+            connection.shutdown(socket.SHUT_WR)
+            assert client.recv(1) == b""
+        connection.close()
+    with socket.socket() as bare_probe:
+        with pytest.raises(OSError):
+            bare_probe.bind(("127.0.0.1", port))
+    verify_ports([port])
+
+
 @pytest.mark.parametrize("trainer_exit", [0, 2])
 def test_shared_supervisor_with_real_cpu_shim_processes(tmp_path, monkeypatch, trainer_exit):
     sockets = []
@@ -309,7 +328,7 @@ if role.startswith("policy-"):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             payload = json.dumps({"data": [{"id": "/fixture/model"}]}).encode()
-            self.send_response(200)
+            self.send_response(201)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -378,5 +397,8 @@ else:
         assert result["qualification"] is False
     report = json.loads((output / "result.json").read_text())
     assert report["cleanup_completed"] is True
+    assert all(
+        row["readiness"]["health_status"] == 201 for row in report["processes"] if row["role"].startswith("policy-")
+    )
     assert all(row["owned_processes_stopped"] for row in report["processes"])
     assert report["status"] == ("failed" if trainer_exit else "completed")

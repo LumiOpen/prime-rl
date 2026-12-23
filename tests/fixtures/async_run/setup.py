@@ -70,7 +70,7 @@ def main():
     }
     (recipe / "recipe.json").write_text(json.dumps(recipe_value, indent=2) + "\n")
     sockets = []
-    for _ in range(5):
+    for _ in range(10):
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         sockets.append(sock)
@@ -102,6 +102,7 @@ def main():
     }
     (output / "bindings.json").write_text(json.dumps(bindings, indent=2) + "\n")
     bindings["execution"]["environment"]["ASYNC_CPU_FIXTURE_FAIL_TRAINER"] = "1"
+    bindings["execution"]["ports"] = {"policy": ports[5:7], "rpc": ports[7:9], "broadcast": ports[9]}
     (output / "bindings-fail.json").write_text(json.dumps(bindings, indent=2) + "\n")
     uv = shutil.which("uv")
     assert uv is not None

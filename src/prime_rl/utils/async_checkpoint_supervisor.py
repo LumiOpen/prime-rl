@@ -14,6 +14,19 @@ from prime_rl.utils.async_checkpoint_owned import OwnedProcesses
 from prime_rl.utils.checkpoint_observation import need, pin
 
 
+def verify_ports(ports):
+    need(len(set(ports)) == len(ports), "Role ports collide")
+    for port in ports:
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError as error:
+                raise ValueError(
+                    f"Port {port} is unavailable on {socket.gethostname()}; choose distinct ports for parallel attempts"
+                ) from error
+
+
 def supervise(
     *,
     request,
@@ -33,10 +46,7 @@ def supervise(
     ports = [configs[role]["config"].server.port for role in ("policy-0", "policy-1")]
     ports += [configs[role]["config"].data_parallel_rpc_port for role in ("policy-0", "policy-1")]
     ports += [configs["trainer"]["config"].weight_broadcast.port]
-    need(len(set(ports)) == len(ports), "Role ports collide")
-    for port in ports:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", port))
+    verify_ports(ports)
     output.mkdir()
     receipts, entries = [], []
     report = {
@@ -94,8 +104,8 @@ def supervise(
                 if role in ready or not lifecycle.owns_listener(owner, port):
                     continue
                 try:
-                    with opener.open(f"http://127.0.0.1:{port}/health", timeout=2):
-                        pass
+                    with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+                        health_status = response.status
                     with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=2) as response:
                         models = json.load(response)
                 except (urllib.error.URLError, TimeoutError):
@@ -109,7 +119,7 @@ def supervise(
                     "observed_hostname": socket.gethostname(),
                     "port": port,
                     "owned_listener": True,
-                    "health_status": 200,
+                    "health_status": health_status,
                 }
                 ready.add(role)
             time.sleep(0.2)
