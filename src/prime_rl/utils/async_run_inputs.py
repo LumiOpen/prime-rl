@@ -197,13 +197,14 @@ def capture_runtime(bindings):
 
 
 def verify_runtime(runtime):
-    resume.verify_runtime({"runtime": runtime})
+    packages = resume.verify_runtime({"runtime": runtime})
     need(pin(Path(sys.executable).resolve()) == runtime["python_file"], "Runtime Python binary changed")
     uv = shutil.which("uv")
     need(
         uv is not None and str(Path(uv).resolve()) == runtime["uv"]["path"], "Child uv resolves to a different runtime"
     )
     need(pin(Path(uv).resolve()) == runtime["uv"]["pin"], "Runtime uv binary changed")
+    return packages
 
 
 def derive_configs(recipe_dir, recipe, bindings, output):

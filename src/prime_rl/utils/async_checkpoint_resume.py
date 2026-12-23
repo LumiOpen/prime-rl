@@ -401,7 +401,7 @@ def prepare(request_path):
     return plan
 
 
-def unchanged(prepared, *, pristine):
+def _verified_inputs(prepared, *, pristine, runtime_verifier):
     prepared = Path(prepared)
     plan, request = read_json(prepared / "plan.json"), read_json(prepared / "request.json")
     need(prepared.resolve() == (Path(request["namespace"]) / "prepared").resolve(), "Wrong prepared namespace")
@@ -413,13 +413,20 @@ def unchanged(prepared, *, pristine):
     runtime_identity = read_json(Path(request["namespace"]) / "runtime/identity.json")
     need(pin(Path(sys.executable).resolve()) == runtime_identity["python_file"], "Runtime Python binary changed")
     verify_native(request)
-    verify_runtime(request)
+    runtime_packages = runtime_verifier(request["runtime"])
     verify_assets(request)
     pinned_configs(request)
     need(verify_original(request) == plan["original"], "Original checkpoint changed")
     verify_seed(request, pristine=pristine)
     if pristine:
         require_empty_load_receipts(prepared)
+    return request, plan, runtime_packages
+
+
+def unchanged(prepared, *, pristine):
+    request, plan, _ = _verified_inputs(
+        prepared, pristine=pristine, runtime_verifier=lambda runtime: verify_runtime({"runtime": runtime})
+    )
     return request, plan
 
 
@@ -630,8 +637,12 @@ def role_environments(request, prepared):
 
 
 def run(prepared, *, execution_receipt=None):
+    from prime_rl.utils.async_run_inputs import verify_runtime as verify_launch_runtime
+
     prepared = Path(prepared).resolve()
-    request, plan = unchanged(prepared, pristine=True)
+    request, plan, runtime_packages = _verified_inputs(
+        prepared, pristine=True, runtime_verifier=verify_launch_runtime
+    )
     namespace = validate_request(request)
     output = namespace / "output/operator"
     need(not output.exists(), "Fresh resume supervisor output is required")
@@ -660,7 +671,7 @@ def run(prepared, *, execution_receipt=None):
         output=output,
         schema=SCHEMA,
         prepared_plan=pin(prepared / "plan.json"),
-        runtime_packages=verify_runtime(request),
+        runtime_packages=runtime_packages,
         completion=lambda actual_configs, actual_output, receipts: collect_completion(
             actual_configs, actual_output, prepared, receipts
         ),
