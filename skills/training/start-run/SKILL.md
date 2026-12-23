@@ -69,8 +69,14 @@ without training. A selected-arm screen measures eligible payloads; only the
 all-arm quota phase proves complete post-filter batches. Use fresh stationary
 filesystem/request_drain servers and keep failed/no-batch attempts. Never relax
 filters or replace tasks after seeing their rewards to obtain admission.
-For a pinned single-node component preparation, use
-`uv run python -m prime_rl.utils.run_cohort PREPARED --cohort groups.json --output NEW --timeout-seconds N`.
+For a pinned single-node component preparation, use the provisioned interpreter:
+
+```bash
+uv run --no-project --offline --python "$RUNTIME_PYTHON" \
+  python -m prime_rl.utils.run_cohort PREPARED \
+  --cohort groups.json --output NEW --timeout-seconds N
+```
+
 It owns the prepared policy/judge slots, uses separate stationary filesystem
 inputs and leaves the training preparation unchanged. No manual services manifest
 or observation variables are needed. The output must be fresh and outside the

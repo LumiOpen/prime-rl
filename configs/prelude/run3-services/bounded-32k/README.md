@@ -13,7 +13,7 @@ checkpoint does not restore historical Run 2 optimizer state.
 
 Use a provisioned native runtime with the selected source, dependencies and
 qualified BF16 provider. The provider build and role-pinning instructions are in
-the Hub's [BF16 operator guide](https://github.com/OpenEuroLLM/post-training-hub/blob/main/integrations/prime-rl/OPERATOR_BF16.md).
+the Hub's [BF16 operator guide](https://github.com/OpenEuroLLM/post-training-hub/blob/c339f85/integrations/prime-rl/OPERATOR_BF16.md).
 Rebuilding for another architecture produces new provider/runtime pins. This
 example does not build the site image or promise a portable `uv sync`.
 
@@ -21,7 +21,7 @@ Copy this directory, fill `bindings.example.json` as `paths.json`, and select
 immutable local dataset subsets and reward resources. The bindings contain the
 model, paths, runtime hashes, local endpoints and run tag; cluster allocation
 and container selection stay outside the recipe. Before training, run the
-[native environment preflight](../../../../docs/component-preparation.md) and
+[native environment preflight](../../../../docs/environment-preflight.md) and
 choose cohort tasks and admission targets before inspecting generated rewards.
 
 Set `RUNTIME_PYTHON` to the provisioned runtime's interpreter, then prepare once:

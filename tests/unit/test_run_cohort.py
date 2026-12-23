@@ -5,6 +5,8 @@ import json
 import os
 import signal
 import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -160,6 +162,25 @@ def test_inherited_run_controls_fail_before_launch(prepared_cohort, tmp_path, mo
     report = run_cohort.run(prepared, cohort, tmp_path / "owned", 15)
     assert report["status"] == "failed" and report["components"] == {}
     assert "remove" in report["failure"]
+
+
+def test_module_cli_help_and_rejected_launch(prepared_cohort, tmp_path):
+    prepared, cohort = prepared_cohort
+    command = [sys.executable, "-m", "prime_rl.utils.run_cohort"]
+    help_result = subprocess.run([*command, "--help"], capture_output=True, text=True, timeout=30)
+    assert help_result.returncode == 0 and "--cohort" in help_result.stdout
+    output = tmp_path / "cli-owned"
+    rejected = subprocess.run(
+        [*command, str(prepared), "--cohort", str(cohort), "--output", str(output), "--timeout-seconds", "15"],
+        env={**os.environ, "PRIME_RL_OBSERVATION_ID": "foreign-cli-control"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert rejected.returncode == 2
+    assert json.loads(rejected.stdout) == {"status": "failed", "result": str(output / "lifecycle.json")}
+    report = json.loads((output / "lifecycle.json").read_text())
+    assert report["components"] == {} and "remove" in report["failure"]
 
 
 def test_signal_during_integrity_checks_does_not_launch_services(prepared_cohort, tmp_path, monkeypatch):

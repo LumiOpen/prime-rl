@@ -6,11 +6,13 @@ For a pinned **single-node component preparation**, the native owner starts and
 stops the policy replicas and optional judge for you:
 
 ```bash
-uv run python -m prime_rl.utils.run_cohort prepared \
+uv run --no-project --offline --python "$RUNTIME_PYTHON" \
+  python -m prime_rl.utils.run_cohort prepared \
   --cohort groups.json --output cohort-01 --timeout-seconds 18000
 ```
 
-Run inside the selected environment/allocation with its explicit GPU visibility.
+Set `RUNTIME_PYTHON` to the provisioned runtime's interpreter and run inside its
+allocation with explicit GPU visibility; this command does not install packages.
 The command uses the prepared role slots, starts no trainer, and records separate
 stationary filesystem configs under `cohort-01`; the original training transport,
 sampling, rewards and files remain intact. Choose a new output outside `prepared`.
