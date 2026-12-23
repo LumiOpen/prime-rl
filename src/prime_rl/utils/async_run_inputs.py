@@ -151,6 +151,29 @@ def role_environments(bindings, native, inherited):
     return result
 
 
+def validate_allocation(bindings, inherited):
+    """Bind allocation-local slots before the controller hides its own devices."""
+    validate_bindings(bindings)
+    execution = bindings["execution"]
+    key = "ROCR_VISIBLE_DEVICES" if execution["backend"] == "rocm" else "CUDA_VISIBLE_DEVICES"
+    need(
+        inherited.get(key) == ",".join(execution["visible_devices"]),
+        f"Run allocation {key} differs from declared visible_devices",
+    )
+    if execution["backend"] == "rocm":
+        logical = ",".join(str(index) for index in range(len(execution["visible_devices"])))
+        for alias in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+            need(
+                alias not in inherited or inherited[alias] == logical, f"Conflicting inherited allocation mask: {alias}"
+            )
+    return {
+        "backend": execution["backend"],
+        "visible_devices": execution["visible_devices"],
+        "devices": execution["devices"],
+        "inherited_device_environment": {name: inherited[name] for name in DEVICE_KEYS if name in inherited},
+    }
+
+
 def capture_runtime(bindings):
     declared = bindings["runtime"]
     need(

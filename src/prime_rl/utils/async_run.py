@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import sys
 import traceback
 from pathlib import Path
@@ -66,6 +67,18 @@ def dispatch(attempt, operation):
     snapshot.source_identity(attempt / "source/native")
     bindings = read_json(attempt / "inputs/bindings.json")
     inputs.validate_bindings(bindings)
+    if operation == "_run":
+        allocation = inputs.validate_allocation(bindings, os.environ)
+        write_new(
+            attempt / "launch.json",
+            {
+                "allocation": allocation,
+                "host": socket.gethostname(),
+                "bindings": pin(attempt / "inputs/bindings.json"),
+                "prepared_plan": pin(attempt / "prepared/plan.json"),
+            },
+        )
+        (attempt / "launch.json").chmod(0o444)
     runtime = bindings["runtime"]
     uv = shutil.which("uv")
     need(uv is not None, "uv is required for frozen native dispatch")
@@ -213,7 +226,26 @@ def run_frozen(prepared):
         completion=artifacts.collect_completion,
         validate_inputs=lambda: unchanged(prepared),
         final_inputs=lambda: {"immutable_inputs_verified": bool(unchanged(prepared))},
+        execution_receipt=verify_launch(prepared),
     )
+
+
+def verify_launch(prepared, *, require_current_host=True):
+    prepared = Path(prepared).resolve()
+    path = prepared.parent / "launch.json"
+    launch = read_json(path)
+    bindings = read_json(prepared.parent / "inputs/bindings.json")
+    need(
+        launch["bindings"] == pin(prepared.parent / "inputs/bindings.json")
+        and launch["prepared_plan"] == pin(prepared / "plan.json"),
+        "Allocation receipt belongs to different preparation",
+    )
+    expected = inputs.validate_allocation(bindings, launch["allocation"]["inherited_device_environment"])
+    need(expected == launch["allocation"], "Allocation receipt changed")
+    need(
+        not require_current_host or launch["host"] == socket.gethostname(), "Allocation receipt belongs to another host"
+    )
+    return pin(path)
 
 
 def audit_frozen(prepared):
@@ -231,6 +263,10 @@ def audit_frozen(prepared):
         request, _, _, configs = unchanged(prepared)
     output = prepared.parent / "output/operator"
     report = read_json(output / "result.json")
+    need(
+        report["execution_receipt"] == verify_launch(prepared, require_current_host=False),
+        "Native execution allocation receipt changed",
+    )
     need(set(report["logs"]) == set(inputs.ROLES), "Missing native role log identities")
     for role, expected in report["logs"].items():
         need(pin(output / f"{role}.log") == expected, f"Native role log changed: {role}")
@@ -346,7 +382,7 @@ def prepare_resume_frozen(attempt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{prepare,run,audit,resume}")
     prepare_parser = commands.add_parser("prepare")
     prepare_parser.add_argument("--recipe", type=Path, required=True)
     prepare_parser.add_argument("--bindings", type=Path, required=True)
@@ -406,9 +442,37 @@ def main():
                 result = audit_frozen(args.prepared)
             else:
                 plan = read_json(args.prepared / "plan.json")
+                launch_pin = verify_launch(args.prepared)
                 if plan["schema"] == resume.SCHEMA:
                     inputs.verify_runtime(read_json(args.prepared / "request.json")["runtime"])
-                result = resume.run(args.prepared) if plan["schema"] == resume.SCHEMA else run_frozen(args.prepared)
+                result = (
+                    resume.run(args.prepared, execution_receipt=launch_pin)
+                    if plan["schema"] == resume.SCHEMA
+                    else run_frozen(args.prepared)
+                )
+            if args.command in ("_prepare", "_resume"):
+                derived = read_json(args.prepared / "config-derivation.json")["after"]
+                bindings = read_json(args.prepared.parent / "inputs/bindings.json")
+                placement = bindings["execution"]
+                result = {
+                    "status": "prepared",
+                    "prepared": str(args.prepared),
+                    "parent": derived["trainer"]["model"]["name"],
+                    "context_tokens": derived["trainer"]["model"]["seq_len"],
+                    "updates": result["expected_updates"],
+                    "batch_size": derived["orchestrator"]["batch_size"],
+                    "group_size": derived["orchestrator"]["group_size"],
+                    "transport": derived["trainer"]["weight_broadcast"]["type"],
+                    "site": placement["site"],
+                    "role_devices": {
+                        role: [placement["visible_devices"][slot] for slot in slots]
+                        for role, slots in placement["devices"].items()
+                    },
+                    "qualification": False,
+                }
+            elif args.command == "_run":
+                result = {key: result[key] for key in ("status", "qualification", "cleanup_completed")}
+                result["result"] = str(args.prepared.parent / "output/operator/result.json")
             print(json.dumps(result, indent=2))
         except BaseException:
             if args.command in ("_prepare", "_resume"):

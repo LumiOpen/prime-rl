@@ -7,13 +7,14 @@ adapter supplies a container and allocation; Prime-RL owns the child processes,
 completion checks and cleanup.
 
 ```bash
-uv run python -m prime_rl.utils.async_run prepare \
+uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.utils.async_run prepare \
   --recipe /recipes/prelude-async --bindings /site/bindings.json --output /runs/attempt-a
-uv run python -m prime_rl.utils.async_run run --prepared /runs/attempt-a/prepared
-uv run python -m prime_rl.utils.async_run audit --prepared /runs/attempt-a/prepared
+uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.utils.async_run run --prepared /runs/attempt-a/prepared
+uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.utils.async_run audit --prepared /runs/attempt-a/prepared
 ```
 
-Prepare inside the selected runtime with GPU visibility disabled. The native
+The site environment supplies `RUNTIME_PYTHON` and the active checkout's Python
+search paths. Preparation automatically hides controller GPUs. The native
 checkout must be clean, its submodules initialized, and its commit must match the
 recipe's `native_revision`. Preparation creates a read-only source snapshot and
 checks one representative prompt from each math arm. It records input hashes,
@@ -23,6 +24,9 @@ frozen source even when the developer's checkout has changed.
 
 Run inside the allocation with enough time for input hashing, four optimizer
 updates, checkpoint writing and cleanup. Keep outer scheduler/cgroup containment.
+Keep the allocation's inherited `ROCR_VISIBLE_DEVICES` (ROCm) or
+`CUDA_VISIBLE_DEVICES` (CUDA) visible to the public command. It checks those
+selectors against the bindings, records them, then hides the controller's devices.
 Each attempt needs a new output directory; failed attempts remain available for
 inspection. Audit rechecks the retained evidence without rerunning training.
 
@@ -62,10 +66,10 @@ execution adapter.
 The diagnostic retains step 2 for a bounded recovery through updates 3 and 4:
 
 ```bash
-uv run python -m prime_rl.utils.async_run resume \
+uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.utils.async_run resume \
   --from /runs/attempt-a/prepared --output /runs/attempt-b
-uv run python -m prime_rl.utils.async_run run --prepared /runs/attempt-b/prepared
-uv run python -m prime_rl.utils.async_run audit --prepared /runs/attempt-b/prepared
+uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.utils.async_run run --prepared /runs/attempt-b/prepared
+uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.utils.async_run audit --prepared /runs/attempt-b/prepared
 ```
 
 For recovery preparation, the execution adapter must mount the prior step-2

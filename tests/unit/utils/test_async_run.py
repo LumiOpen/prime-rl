@@ -94,6 +94,20 @@ def test_allocation_slots_are_mapped_once_and_parent_device_masks_replaced(bindi
         assert env["policy-0"]["CUDA_VISIBLE_DEVICES"] == "0"
 
 
+def test_public_run_rejects_stale_or_double_mapped_inherited_allocation(bindings):
+    inherited = {"ROCR_VISIBLE_DEVICES": "6,3,1,5,7,2", "HIP_VISIBLE_DEVICES": "0,1,2,3,4,5"}
+    receipt = inputs.validate_allocation(bindings, inherited)
+    assert receipt["visible_devices"] == ["6", "3", "1", "5", "7", "2"]
+    for wrong in (
+        {},
+        {"ROCR_VISIBLE_DEVICES": "-1"},
+        {"ROCR_VISIBLE_DEVICES": "0,1,2,3,4,5"},
+        {**inherited, "HIP_VISIBLE_DEVICES": "6,3,1,5,7,2"},
+    ):
+        with pytest.raises(ValueError, match="allocation"):
+            inputs.validate_allocation(bindings, wrong)
+
+
 @pytest.mark.parametrize(
     "case",
     [

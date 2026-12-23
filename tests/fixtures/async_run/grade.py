@@ -1,0 +1,54 @@
+"""Grade a completed CPU sandbox through the actual native CLI and receipts."""
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sandbox", type=Path, required=True)
+    sandbox = parser.parse_args().sandbox.resolve()
+    checks = {}
+    for name, expected in (("success", "completed"), ("failed", "failed"), ("resumed", "completed")):
+        report = json.loads((sandbox / name / "output/operator/result.json").read_text())
+        assert report["status"] == expected and report["qualification"] is False
+        assert report["cleanup_completed"] is True
+        audit = subprocess.run(
+            [str(sandbox / "fixture-cli"), "audit", "--prepared", str(sandbox / name / "prepared")],
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        assert (audit.returncode == 0) == (name != "failed")
+        if name != "failed":
+            assert report["completion"]["optimizer_steps"] == ([3, 4] if name == "resumed" else [1, 2, 3, 4])
+        if name == "resumed":
+            assert len(report["completion"]["loaded_state"]) == 5
+        checks[name] = {"status": expected, "audit_exit": audit.returncode, "owned_cleanup": True}
+    refused = sandbox / "unsupported-failed-parent"
+    assert not refused.exists()
+    recovery = subprocess.run(
+        [str(sandbox / "fixture-cli"), "resume", "--from", str(sandbox / "failed/prepared"), "--output", str(refused)],
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    assert recovery.returncode != 0 and not refused.exists()
+    checks["incomplete_parent_recovery"] = {"refused": True, "exit": recovery.returncode}
+    print(
+        json.dumps(
+            {
+                "status": "passed",
+                "qualification": False,
+                "scope": "CPU workflow rehearsal; model/template/transfer work simulated",
+                "checks": checks,
+            },
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

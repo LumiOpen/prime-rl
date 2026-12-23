@@ -626,7 +626,7 @@ def role_environments(request, prepared):
     return environments
 
 
-def run(prepared):
+def run(prepared, *, execution_receipt=None):
     prepared = Path(prepared).resolve()
     request, plan = unchanged(prepared, pristine=True)
     namespace = validate_request(request)
@@ -663,6 +663,7 @@ def run(prepared):
         ),
         validate_inputs=lambda: unchanged(prepared, pristine=False),
         final_inputs=final_inputs,
+        execution_receipt=execution_receipt,
     )
 
 

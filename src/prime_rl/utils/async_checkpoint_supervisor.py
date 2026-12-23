@@ -27,6 +27,7 @@ def supervise(
     validate_inputs,
     final_inputs,
     world_size=4,
+    execution_receipt=None,
 ):
     ports = [configs[role]["config"].server.port for role in ("policy-0", "policy-1")]
     ports += [configs[role]["config"].data_parallel_rpc_port for role in ("policy-0", "policy-1")]
@@ -49,6 +50,7 @@ def supervise(
         "processes": receipts,
         "prepared_plan": prepared_plan,
         "runtime_packages": runtime_packages,
+        "execution_receipt": execution_receipt,
     }
     lifecycle.write(output / "result.json", report)
     signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)
