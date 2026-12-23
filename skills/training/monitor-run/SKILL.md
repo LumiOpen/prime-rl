@@ -285,6 +285,12 @@ journals as rollout evidence. Keep the existing numerical policy. Treat reviewed
 source-derived sampling settings separately from server-observed receipts;
 missing prospective metadata alone does not justify replacing the captured
 population. A numerical pass does not establish reload or learning stability.
+Before scoring, require each policy engine's terminal journal and the cohort
+controller's durable `request_consistency_close_acknowledged` receipt. The native
+cohort cleanup writes these acknowledgements and lists them in
+`policy_closure_acknowledgements`. A retained API response alone cannot replace
+a missing journal acknowledgement. Preserve such a capture's yield evidence;
+do not manufacture an acknowledgement or label it ready for scoring.
 
 For a predeclared diagnostic, use
 [`diagnostic_supervision.supervise`](../../../scripts/parity_diagnostics/SUPERVISION.md)

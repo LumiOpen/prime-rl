@@ -18,6 +18,21 @@ from prime_rl.utils import cohort_yield
 from prime_rl.utils.cohort_yield import Cohort, Journal, fixed_groups, stationary_status
 
 
+@pytest.mark.parametrize(
+    "missing", ["PRIME_RL_OBSERVATION_DIR", "PRIME_RL_OBSERVATION_REQUIRED", "PRIME_RL_OBSERVATION_ID"]
+)
+def test_calibration_requires_observation_identity_before_startup(tmp_path, monkeypatch, missing):
+    from prime_rl.utils.rl_observation import ObservationError
+
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_DIR", str(tmp_path / "observation"))
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_ID", str(uuid.uuid4()))
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
+    monkeypatch.delenv(missing)
+    with pytest.raises(ObservationError):
+        asyncio.run(cohort_yield.calibrate(config(), plan(), tmp_path, {}))
+    assert not list(tmp_path.iterdir())
+
+
 class CpuPool:
     def __init__(self, fail=False):
         self.client = TrainClientConfig(base_url="http://unused-cpu-fixture/v1")
@@ -348,9 +363,27 @@ def test_cli_publishes_only_after_final_checks(tmp_path, monkeypatch, failure, r
         assert report["failure"] == (rollout_failure or report["command_failure"])
 
 
-@pytest.mark.parametrize("mode", ["success", "deadline", "remote_deadline", "cancelled", "poisoned", "close_timeout"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "success",
+        "deadline",
+        "remote_deadline",
+        "cancelled",
+        "poisoned",
+        "close_timeout",
+        "ack_disabled",
+        "ack_write_failure",
+    ],
+)
 def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(tmp_path, monkeypatch, mode):
     from prime_rl.utils import client as client_module
+    from prime_rl.utils import rl_observation as obs
+
+    observation = tmp_path / "observation"
+    monkeypatch.setenv(obs.ENV, str(observation))
+    monkeypatch.setenv(obs.ID_ENV, str(uuid.uuid4()))
+    monkeypatch.setenv("PRIME_RL_OBSERVATION_REQUIRED", "1")
 
     events, active, counts = [], set(), Counter()
     remote_tasks = []
@@ -397,6 +430,12 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
             return httpx.Response(503, json={"error": "deliberately poisoned engine"})
         if mode == "close_timeout" and host == "policy-a":
             await asyncio.sleep(60)
+        if mode == "ack_disabled":
+            monkeypatch.delenv(obs.ENV, raising=False)
+        elif mode == "ack_write_failure":
+            blocked = tmp_path / "blocked-journal"
+            blocked.write_text("CPU fixture")
+            monkeypatch.setenv(obs.ENV, str(blocked))
         return httpx.Response(
             200,
             json={
@@ -479,9 +518,9 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
     async def run():
         task = asyncio.create_task(cohort_yield.calibrate(cfg, cohort, tmp_path, report))
         if mode == "cancelled":
-            await started.wait()
+            await asyncio.wait_for(started.wait(), timeout=5)
             task.cancel()
-        if mode in {"cancelled", "poisoned", "close_timeout", "remote_deadline"}:
+        if mode in {"cancelled", "poisoned", "close_timeout", "remote_deadline", "ack_disabled", "ack_write_failure"}:
             with pytest.raises((asyncio.CancelledError, BaseExceptionGroup)):
                 await task
         else:
@@ -497,7 +536,12 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
     assert report["policy_request_timeout_s"] == cohort.timeout_seconds
     assert report["policy_closure_timeout_s"] == 0.05
     assert all(task.done() for task in remote_tasks)
-    if mode in {"poisoned", "close_timeout", "remote_deadline"}:
+    if mode in {"ack_disabled", "ack_write_failure"}:
+        assert report["status"] == "failed" and not report["cleanup_completed"]
+        assert "policy_closure_failure" in report
+        assert len(report["policy_closure"]["engines"]) == 2
+        assert report["policy_closure_acknowledgements"] == []
+    elif mode in {"poisoned", "close_timeout", "remote_deadline"}:
         assert report["status"] == "failed" and not report["cleanup_completed"]
         assert "policy_closure_failure" in report and "policy_closure" not in report
         if mode == "poisoned":
@@ -508,6 +552,19 @@ def test_calibration_settles_rollouts_then_closes_all_replicas_before_teardown(t
         assert report["cleanup_completed"]
         assert len(report["policy_closure"]["engines"]) == 2
         assert {receipt["engine_id"] for receipt in report["policy_closure"]["engines"]} == set(identities.values())
+        acknowledgements = obs.read_journals(observation)
+        assert len(acknowledgements) == len(report["policy_closure_acknowledgements"]) == 2
+        expected = {
+            closure["engine_id"]: {
+                key: closure[key] for key in ("engine_id", "close_id", "generation", "closure_receipt")
+            }
+            for closure in report["policy_closure"]["engines"]
+        }
+        assert all(row["event"] == "request_consistency_close_acknowledged" for row in acknowledgements)
+        assert {row["payload"]["engine_id"]: row["payload"] for row in acknowledgements} == expected
+        assert {row["receipt"] for row in acknowledgements} == {
+            row["receipt"] for row in report["policy_closure_acknowledgements"]
+        }
         assert report["status"] == {"success": "passed", "deadline": "inconclusive", "cancelled": "failed"}[mode]
         if mode != "cancelled":
             assert all(state["state"] == "open" for state in report["policy_after"])

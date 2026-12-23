@@ -4,6 +4,8 @@ import asyncio
 import copy
 import json
 import os
+import subprocess
+import sys
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -496,7 +498,7 @@ def test_existing_numeric_checker_scores_raw_probabilities_and_keeps_tolerances(
     assert {row["group"] for row in failed["failures"]} == {"all", "case", "trainer-0 / sampler-0"}
 
 
-def stationary_fixture(tmp_path, monkeypatch):
+def stationary_fixture(tmp_path, monkeypatch, *, acknowledge=True):
     from prime_rl.inference.request_consistency import VllmReloadPort, bind_worker
     from prime_rl.utils.native_bf16 import emit_native, native_request_completed, native_request_started
     from prime_rl.utils.request_consistency import RequestConsistency
@@ -595,26 +597,110 @@ def stationary_fixture(tmp_path, monkeypatch):
         close_id = str(uuid.uuid4())
         closed = await gate.close(close_id, 0)
         pid = os.getpid()
-        with monkeypatch.context() as other:
-            other.setattr(obs.os, "getpid", lambda: pid + 1)
-            obs.emit(
-                "request_consistency_close_acknowledged",
-                engine_id=owner,
-                close_id=close_id,
-                generation=0,
-                closure_receipt=closed["closure_receipt"],
-            )
+        if acknowledge:
+            with monkeypatch.context() as other:
+                other.setattr(obs.os, "getpid", lambda: pid + 1)
+                obs.emit(
+                    "request_consistency_close_acknowledged",
+                    engine_id=owner,
+                    close_id=close_id,
+                    generation=0,
+                    closure_receipt=closed["closure_receipt"],
+                )
+        return {**closed, "engine_id": owner}
 
-    asyncio.run(run())
+    closure = asyncio.run(run())
     inputs.update(parent=obs.checkpoint_manifest(parent), source=source_inventory())
     (screen / "inputs.json").write_text(json.dumps(inputs))
     (screen / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
     (screen / "result.json").write_text(
         json.dumps(
-            {"status": "rejected", "cleanup_completed": True, "events": obs.file_identity(screen / "events.jsonl")}
+            {
+                "status": "rejected",
+                "cleanup_completed": True,
+                "events": obs.file_identity(screen / "events.jsonl"),
+                "policy_closure": closure,
+            }
         )
     )
     return screen, journals, inputs
+
+
+@pytest.mark.parametrize("wrapped,fault", [(False, None), (True, None), (True, "disabled"), (True, "write_failure")])
+def test_cohort_cleanup_writes_durable_ack_from_retained_response_for_actual_reader(
+    tmp_path, monkeypatch, wrapped, fault
+):
+    screen, journals, _ = stationary_fixture(tmp_path, monkeypatch, acknowledge=False)
+    original = {path: path.read_bytes() for path in journals.glob("*.jsonl")}
+    result = json.loads((screen / "result.json").read_text())
+    with pytest.raises(ValueError, match="exact native orchestrator acknowledgement"):
+        load_capture(screen, journals)
+    response = tmp_path / "closure-response.json"
+    closure = result["policy_closure"]
+    response.write_text(json.dumps({"engines": [closure]} if wrapped else closure))
+    receipt = tmp_path / "cleanup-report.json"
+    environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    if fault == "disabled":
+        environment.pop(obs.ENV)
+    elif fault == "write_failure":
+        blocked = tmp_path / "not-a-journal-directory"
+        blocked.write_text("CPU fixture")
+        environment[obs.ENV] = str(blocked)
+    child = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--offline",
+            "--python",
+            sys.executable,
+            "python",
+            "-B",
+            "-c",
+            "import asyncio,json,sys\n"
+            "from pathlib import Path\n"
+            "from prime_rl.utils.cohort_yield import close_policy_with_acknowledgements\n"
+            "class Pool:\n"
+            "    async def close_policy_requests(self, timeout):\n"
+            "        assert timeout == 2\n"
+            "        return json.loads(Path(sys.argv[1]).read_text())\n"
+            "report={}\n"
+            "try:\n"
+            "    asyncio.run(close_policy_with_acknowledgements(Pool(), 2, report))\n"
+            "finally:\n"
+            "    Path(sys.argv[2]).write_text(json.dumps(report))\n",
+            str(response),
+            str(receipt),
+        ],
+        env=environment,
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    report = json.loads(receipt.read_text())
+    assert report["policy_closure"] == json.loads(response.read_text())
+    assert all(path.read_bytes() == data for path, data in original.items())
+    if fault:
+        assert child.returncode != 0
+        assert report["policy_closure_acknowledgements"] == []
+        with pytest.raises(ValueError, match="exact native orchestrator acknowledgement"):
+            load_capture(screen, journals)
+    else:
+        assert child.returncode == 0, child.stderr
+        rows = obs.read_journals(journals)
+        ack = next(row for row in rows if row["event"] == "request_consistency_close_acknowledged")
+        assert ack["pid"] != os.getpid()
+        assert ack["payload"] == {
+            key: closure[key] for key in ("engine_id", "close_id", "generation", "closure_receipt")
+        }
+        assert report["policy_closure_acknowledgements"] == [
+            {"engine_id": closure["engine_id"], "receipt": ack["receipt"]}
+        ]
+        retained = load_capture(screen, journals)
+        assert len(retained["groups"][0]["cases"]) == 4
+        assert (
+            retained["engines"][closure["engine_id"]]["terminal"]["terminal_acknowledgement_receipt"] == ack["receipt"]
+        )
 
 
 def test_closed_native_cohort_joins_exact_population_and_relocated_evidence(tmp_path, monkeypatch):

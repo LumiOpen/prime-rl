@@ -26,7 +26,14 @@ from prime_rl.orchestrator.types import Policy
 from prime_rl.orchestrator.utils import setup_policy_inference_pool
 from prime_rl.trainer.tokenizer import setup_tokenizer
 from prime_rl.utils.prepare_components import _unique_object, bind
-from prime_rl.utils.rl_observation import checkpoint_manifest, file_identity, unchanged_manifest
+from prime_rl.utils.rl_observation import (
+    audit,
+    checkpoint_manifest,
+    emit,
+    file_identity,
+    require_request_consistency_observation,
+    unchanged_manifest,
+)
 from prime_rl.utils.run_prepared import source_inventory
 
 
@@ -426,7 +433,25 @@ async def stationary_status(pool, previous=None):
     return result
 
 
+async def close_policy_with_acknowledgements(pool, timeout_s, report):
+    """Retain the native close response and durably acknowledge every policy engine."""
+    closure = report["policy_closure"] = await pool.close_policy_requests(timeout_s)
+    acknowledgements = report["policy_closure_acknowledgements"] = []
+    for engine in closure.get("engines", [closure]):
+        receipt = audit(
+            lambda: emit(
+                "request_consistency_close_acknowledged",
+                _durable=True,
+                **{key: engine[key] for key in ("engine_id", "close_id", "generation", "closure_receipt")},
+            )
+        )
+        if not isinstance(receipt, str):
+            raise RuntimeError("Request-consistent closure lacks its durable cohort acknowledgement")
+        acknowledgements.append({"engine_id": engine["engine_id"], "receipt": receipt})
+
+
 async def calibrate(config, cohort, output, report):
+    require_request_consistency_observation()
     config = with_request_budget(config, cohort)
     report["policy_request_timeout_s"] = config.model.client.request_timeout_s
     if config.batch_size is None or config.token_batch_size is not None:
@@ -477,9 +502,7 @@ async def calibrate(config, cohort, output, report):
             if pool is not None:
                 report["policy_closure_timeout_s"] = config.model.client.request_drain_timeout_s
                 try:
-                    report["policy_closure"] = await pool.close_policy_requests(
-                        config.model.client.request_drain_timeout_s
-                    )
+                    await close_policy_with_acknowledgements(pool, config.model.client.request_drain_timeout_s, report)
                 except BaseException as error:
                     errors.append(error)
                     report["policy_closure_failure"] = traceback.format_exc()

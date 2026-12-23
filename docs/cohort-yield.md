@@ -12,6 +12,10 @@ Use your proposed renderer, sampling, rewards, filters, and group sizes, plus:
 - Policy-sampled GRPO environments
 - Explicit filesystem `request_drain` (`weight_broadcast.type = "filesystem"`, `model.client.weight_update_consistency = "request_drain"`). No weight broadcasts or NCCL run here.
 
+Give the controller and policy servers the same `PRIME_RL_OBSERVATION_DIR` and
+fresh UUID in `PRIME_RL_OBSERVATION_ID`, with `PRIME_RL_OBSERVATION_REQUIRED=1`.
+The controller checks this before loading the tokenizer or starting the cohort.
+
 ## 2. Run the check
 
 Each attempt needs a new `--output` directory (`--bindings` is optional unless `orchestrator.toml` uses placeholders):
@@ -61,6 +65,10 @@ Before client teardown, the screen closes every policy replica through
 `/consistent/close`. When every replica succeeds, `policy_closure` records their
 acknowledged receipts; partial successes remain in the native server journals.
 This uses `model.client.request_drain_timeout_s`, separate from the rollout budget.
+The controller durably journals each response as
+`request_consistency_close_acknowledged` and retains the resulting receipt in
+`policy_closure_acknowledgements`. A missing or unwritable acknowledgement fails
+cleanup; the observed API response remains in the report.
 A failed or poisoned closure cannot produce a passing screen or qualify captured scoring.
 The cohort deadline stops orchestrator work; requests already running in an
 environment server can continue until closure drains them or environment shutdown
