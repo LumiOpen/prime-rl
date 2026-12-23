@@ -1,0 +1,36 @@
+# Poro-source Prelude transfer: four updates, unchanged Poro loss/optimizer.
+max_steps = 4
+matmul_precision = "highest"
+enable_token_export = true
+[model]
+name = "${POLICY_MODEL}"
+seq_len = 32768
+impl = "hf"
+attn = "flash_attention_2"
+ep = 1
+compile = "None"
+optim_cpu_offload = false
+[model.ac]
+freq = 1
+[ckpt]
+interval = 2
+keep_last = 2
+weights_only = false
+resume_step = "None"
+[loss]
+type = "default"
+kl_tau = 0.0
+dppo_mask_low = 0.2
+dppo_mask_high = 0.2
+adv_tau = 1.0
+[optim]
+lr = 1e-6
+max_norm = 1.0
+[scheduler]
+type = "constant"
+[weight_broadcast]
+type = "nccl"
+host = "0.0.0.0"
+port = 29531
+inference_world_size = 2
+

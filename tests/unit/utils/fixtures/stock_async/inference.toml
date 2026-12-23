@@ -1,0 +1,20 @@
+# Stock Poro vLLM arithmetic; no shared-FA2/native_bf16 interventions.
+enable_fp32_lm_head = false
+gpu_memory_utilization = 0.85
+[model]
+name = "${POLICY_MODEL}"
+dtype = "bfloat16"
+max_model_len = 32768
+[parallel]
+tp = 1
+dp = 1
+[server]
+host = "127.0.0.1"
+port = 8230
+[weight_broadcast]
+type = "nccl"
+[vllm_extra]
+generation_config = "vllm"
+[vllm_extra.override_generation_config]
+eos_token_id = [4]
+

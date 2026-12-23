@@ -52,6 +52,13 @@ Resume into independent checkpoint copies, disable copy retention cleanup, propa
 both observer variables to every role, and require the terminal load/transfer/artifact
 evidence before accepting the diagnostic.
 
+For the public frozen four-update recipe workflow, use
+[`docs/async-run.md`](../../../docs/async-run.md): `async_run prepare`, `run`,
+`audit`, and `resume` own the native lifecycle. Prepare from a clean, initialized
+checkout in the selected runtime; site bindings supply allocation selectors,
+ports and runtime artifacts. Do not substitute a private supervisor or claim
+numerical qualification from completion receipts.
+
 ## `sft` — SFT training
 
 Launches torchrun internally — never call torchrun directly.
