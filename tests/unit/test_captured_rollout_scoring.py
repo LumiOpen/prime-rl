@@ -249,6 +249,11 @@ def test_settings_are_observed_or_explicitly_source_derived(tmp_path, checker):
     convention.write_text(json.dumps(derived))
     result = conventions({"sampling_convention": str(convention)}, cases, checker)
     assert {item["evidence"]["provenance"] for item in result.values()} == {"derived_from_pinned_source"}
+    retained_sampling = cases[0]["calls"][0]["sampling"]
+    cases[0]["calls"][0]["sampling"] = None
+    with pytest.raises(ValueError, match="Source-derived conventions require retained client"):
+        conventions({"sampling_convention": str(convention)}, cases, checker)
+    cases[0]["calls"][0]["sampling"] = retained_sampling
     evidence = resolved_sampling(SimpleNamespace(**settings()), "raw_logprobs", __file__)
     for case in cases:
         case["request"]["start"]["payload"]["sampling_evidence"] = evidence
@@ -258,6 +263,107 @@ def test_settings_are_observed_or_explicitly_source_derived(tmp_path, checker):
     cases[0]["calls"][0]["sampling"]["temperature"] = 0.7
     with pytest.raises(ValueError, match="temperature"):
         conventions({}, cases, checker)
+
+
+@pytest.fixture
+def legacy_sampling_case():
+    from verifiers.v1.legacy import rollout_output_to_trace
+
+    raw = rollout_output_to_trace(
+        {
+            "trajectory": [
+                {
+                    "prompt": [{"role": "user", "content": "CPU fixture"}],
+                    "response": {"message": {"content": "fixture", "finish_reason": "stop"}},
+                    "tokens": {"prompt_ids": [1, 2], "completion_ids": [3], "completion_logprobs": [-1.0]},
+                }
+            ]
+        },
+        task_idx=0,
+    ).model_dump(mode="json")
+    sample = trace_sample(raw)
+    assert len(raw["calls"]) == 1 and raw["calls"][0]["sampling"] is None
+    return {
+        "case_id": raw["id"],
+        "token_ids": sample.token_ids,
+        "calls": raw["calls"],
+        "request": {
+            "start": {
+                "receipt": "f" * 64,
+                "payload": {
+                    "sampling_evidence": resolved_sampling(SimpleNamespace(**settings()), "raw_logprobs", __file__)
+                },
+            }
+        },
+    }
+
+
+def test_server_observation_supports_legacy_call_without_inventing_client_settings(legacy_sampling_case, checker):
+    case = legacy_sampling_case
+    original = copy.deepcopy(case)
+    observed = conventions({}, [case], checker)[case["case_id"]]
+    assert observed["client_sampling_observation"] == "absent"
+    assert observed["evidence"] == case["request"]["start"]["payload"]["sampling_evidence"]
+    assert case == original
+    case["calls"][0]["sampling"] = {"temperature": 1.0, "max_tokens": 32768}
+    cross_checked = conventions({}, [case], checker)[case["case_id"]]
+    assert cross_checked["client_sampling_observation"] == "retained"
+    assert all(observed[key] == cross_checked[key] for key in ("scoring", "generation", "evidence"))
+    case["calls"][0]["sampling"]["max_tokens"] = 16384
+    with pytest.raises(ValueError, match="Retained client setting differs"):
+        conventions({}, [case], checker)
+
+
+@pytest.mark.parametrize(
+    "fault,match",
+    [
+        ("no_evidence", "not server-observed"),
+        ("missing_parameter", "complete resolved sampling field roster"),
+        ("unknown_parameter", "complete resolved sampling field roster"),
+        ("unsupported", "unknown fields"),
+        ("derived", "unknown fields"),
+        ("schema", "unknown fields"),
+        ("processed_logprobs", "raw full-vocabulary"),
+        ("temperature", "temperature 1"),
+        ("top_p", "warped"),
+        ("min_tokens", "warped"),
+        ("logit_bias", "custom processors"),
+        ("no_calls", "exactly one"),
+        ("multiple_calls", "exactly one"),
+    ],
+)
+def test_absent_client_sampling_never_bypasses_resolved_controls(legacy_sampling_case, checker, fault, match):
+    case = legacy_sampling_case
+    payload = case["request"]["start"]["payload"]
+    evidence = payload["sampling_evidence"]
+    if fault == "no_evidence":
+        payload.pop("sampling_evidence")
+    elif fault == "missing_parameter":
+        evidence["parameters"].pop("min_p")
+    elif fault == "unknown_parameter":
+        evidence["parameters"]["future_processor"] = None
+    elif fault == "unsupported":
+        evidence["unsupported_fields"] = ["extra_args"]
+    elif fault == "derived":
+        evidence["provenance"] = "derived_from_pinned_source"
+    elif fault == "schema":
+        evidence["schema_version"] = 2
+    elif fault == "processed_logprobs":
+        evidence["logprobs_mode"] = "processed_logprobs"
+    elif fault == "temperature":
+        evidence["parameters"]["temperature"] = 0.7
+    elif fault == "top_p":
+        evidence["parameters"]["top_p"] = 0.9
+    elif fault == "min_tokens":
+        evidence["parameters"]["min_tokens"] = 1
+    elif fault == "logit_bias":
+        evidence["parameters"]["logit_bias"] = {3: 0.5}
+    elif fault == "no_calls":
+        case["calls"] = []
+    else:
+        case["calls"] *= 2
+    with pytest.raises(ValueError, match=match):
+        conventions({}, [case], checker)
 
 
 def native_scored_fixture(tmp_path, checker, monkeypatch):

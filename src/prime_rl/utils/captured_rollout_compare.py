@@ -10,6 +10,7 @@ from prime_rl.utils import parity_capture as capture
 from prime_rl.utils.captured_rollout_data import checkpoint_identity, read_json, same_file
 from prime_rl.utils.parity_smoke import write_json
 from prime_rl.utils.rl_observation import file_identity, read_journals, sample_identity
+from prime_rl.utils.sampling_evidence import SAMPLING_FIELDS
 
 
 def load_checker(request):
@@ -82,16 +83,22 @@ def conventions(request, cases, checker):
                 and not evidence["unsupported_fields"],
                 "Resolved sampling evidence contains unknown fields; inspect it before interpreting mismatch",
             )
+            capture.require(
+                set(evidence["parameters"]) == set(SAMPLING_FIELDS),
+                "Require the complete resolved sampling field roster",
+            )
         capture.require(
             evidence["logprobs_mode"] == "raw_logprobs",
             "Captured comparison needs raw full-vocabulary sampling log probabilities",
         )
         calls = case["calls"]
+        capture.require(len(calls) == 1, "Require exactly one retained sampled call")
+        client_sampling = calls[0]["sampling"]
         capture.require(
-            len(calls) == 1 and calls[0]["sampling"] is not None,
-            "Require retained client-side sampling settings for the one sampled call",
+            client_sampling is not None or evidence["provenance"] == "observed_server_resolved",
+            "Source-derived conventions require retained client-side sampling settings",
         )
-        wire = dict(calls[0]["sampling"])
+        wire = dict(client_sampling) if client_sampling is not None else {}
         extra = wire.pop("extra_body", None) or {}
         capture.require(isinstance(extra, dict), "Client sampling extra_body must be an object")
         wire = {**extra, **{key: value for key, value in wire.items() if value is not None}}
@@ -100,9 +107,10 @@ def conventions(request, cases, checker):
             all(key in evidence["parameters"] or value is None for key, value in wire.items()),
             "Unknown retained client sampling control; review its source before scoring",
         )
-        capture.require(
-            wire.get("temperature") == 1.0, "Client sampling temperature differs from native score temperature 1"
-        )
+        if client_sampling is not None:
+            capture.require(
+                wire.get("temperature") == 1.0, "Client sampling temperature differs from native score temperature 1"
+            )
         if evidence["provenance"] == "derived_from_pinned_source":
             evidence = copy.deepcopy(evidence)
             for key, value in wire.items():
@@ -130,6 +138,7 @@ def conventions(request, cases, checker):
                 "request_receipt": "sha256:" + case["request"]["start"]["receipt"],
             },
             "evidence": evidence,
+            "client_sampling_observation": "absent" if client_sampling is None else "retained",
         }
     return result
 
@@ -418,6 +427,7 @@ def collect(root):
     result["qualification"] = {
         "scope": "stationary_numeric_investigation",
         "sampling_settings": result["settings_evidence"],
+        "client_sampling": sorted({item["client_sampling_observation"] for item in semantics.values()}),
         "request_attribution": "ambiguous" if cohort["ambiguous_request_attribution"] else "unique",
     }
     result["ambiguous_request_attribution"] = cohort["ambiguous_request_attribution"]
@@ -426,7 +436,7 @@ def collect(root):
     result["scoring_evidence"] = pins
     result["capture_scope"] = plan["scope"]
     result["settings_limitations"] = (
-        "Server-observed settings and reviewed source-derived settings are distinct evidence. Exact retained tokens are never regenerated or text-reencoded. Tokenizer/template assets are pinned for scoring; original text rendering is not requalified. Identical token/probability repetitions retain multiplicity; ambiguous request attribution limits per-engine conclusions. This stationary check does not qualify reloads, nonzero-LR updates or later learning stability."
+        "Server-observed settings and reviewed source-derived settings are distinct evidence. Absent client sampling observations are reported separately; server-resolved settings do not reconstruct the client request. Exact retained tokens are never regenerated or text-reencoded. Tokenizer/template assets are pinned for scoring; original text rendering is not requalified. Identical token/probability repetitions retain multiplicity; ambiguous request attribution limits per-engine conclusions. This stationary check does not qualify reloads, nonzero-LR updates or later learning stability."
     )
     capture.require(
         all(same_file(file_identity(path), pin) for path, pin in pins.items()),

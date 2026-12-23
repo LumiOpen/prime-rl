@@ -284,7 +284,12 @@ replace missing sampled probabilities with zero, or reuse fixed-score/reload
 journals as rollout evidence. Keep the existing numerical policy. Treat reviewed
 source-derived sampling settings separately from server-observed receipts;
 missing prospective metadata alone does not justify replacing the captured
-population. A numerical pass does not establish reload or learning stability.
+population. Absent client sampling settings are acceptable only for one retained
+call with a complete, source-bound server-resolved receipt that passes the
+unwarped temperature-1 checks. Keep the absent client observation explicit in the
+result; source-derived conventions still require retained client settings, and
+retained client fields must agree with the resolved controls. A numerical pass
+does not establish reload or learning stability.
 Before scoring, require each policy engine's terminal journal and the cohort
 controller's durable `request_consistency_close_acknowledged` receipt. The native
 cohort cleanup writes these acknowledgements and lists them in

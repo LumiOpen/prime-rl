@@ -61,6 +61,14 @@ never a pass.
 Read `qualification` alongside `status`. Its `sampling_settings` and
 `request_attribution` fields report independent evidence limits. Server-observed
 sampling settings support stronger interpretation than a source reconstruction.
+`qualification.client_sampling` and each case's `client_sampling_observation`
+in `sampling-evidence.json` separately report whether client settings were
+retained. A single call with absent client settings can be scored only when its
+source-bound server receipt contains the complete resolved sampling controls,
+raw log probabilities and an unwarped temperature-1 distribution. This does not
+reconstruct or attest the absent client request. Retained client settings are
+always cross-checked against the server receipt; source-derived conventions
+require retained client settings.
 Identical repeated outputs retain their multiplicity; ambiguous request
 attribution is reported and limits conclusions about individual engines.
 
