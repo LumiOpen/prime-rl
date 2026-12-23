@@ -72,8 +72,8 @@ uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.util
 uv run --no-project --offline --python "$RUNTIME_PYTHON" python -m prime_rl.utils.async_run audit --prepared /runs/attempt-b/prepared
 ```
 
-For recovery preparation, the execution adapter must mount the prior step-2
-trainer directory and orchestrator Progress directory read-only. Input model and
+From `resume` through the resumed `audit`, the execution adapter must keep the
+prior step-2 trainer directory and orchestrator Progress directory mounted read-only. Input model and
 dataset snapshots also need read-only mounts. The command never changes the old
 attempt. It makes independent checkpoint copies, disables cleanup of the copied
 seed, and uses the observed-load contract described in

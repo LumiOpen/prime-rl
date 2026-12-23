@@ -402,3 +402,83 @@ else:
     )
     assert all(row["owned_processes_stopped"] for row in report["processes"])
     assert report["status"] == ("failed" if trainer_exit else "completed")
+
+
+@pytest.fixture(params=[False, True])
+def audit_provenance(tmp_path, monkeypatch, request):
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    output = tmp_path / "output/operator"
+    output.mkdir(parents=True)
+    plan = {"schema": resume.SCHEMA if request.param else async_run.SCHEMA, "simulation": True}
+    source_request = {
+        "simulation": True,
+        "runtime": {"packages": {"torch": "cpu", "vllm": None}},
+        "source_revision": "frozen",
+        "launch_id": "attempt",
+    }
+    launch = {
+        "host": "compute-node",
+        "simulation": True,
+        "scheduler_environment": {"SLURM_JOB_ID": "42", "SLURM_STEP_ID": "0", "SLURM_JOB_NODELIST": "compute-node"},
+    }
+    report = {
+        "status": "completed",
+        "cleanup_completed": True,
+        "simulation": True,
+        "execution_receipt": {"pinned": True},
+        "runtime_packages": source_request["runtime"]["packages"],
+        "execution_context": {
+            "observed_hostname": launch["host"],
+            "scheduler_environment": launch["scheduler_environment"],
+        },
+        "processes": [
+            {"role": role, "readiness": {"observed_hostname": launch["host"]}} for role in ("policy-0", "policy-1")
+        ],
+        "logs": {},
+        "source_revision": "frozen",
+        "launch_id": "attempt",
+    }
+    for role in inputs.ROLES:
+        path = output / f"{role}.log"
+        path.write_text("fixture\n")
+        report["logs"][role] = resume.pin(path)
+    (prepared / "plan.json").write_text(json.dumps(plan))
+    (tmp_path / "launch.json").write_text(json.dumps(launch))
+    monkeypatch.setattr(async_run, "unchanged", lambda _: (source_request, None, None, {}))
+    monkeypatch.setattr(resume, "unchanged", lambda *a, **kw: (source_request, None))
+    monkeypatch.setattr(inputs, "verify_runtime", lambda _: None)
+    monkeypatch.setattr(resume, "derive_configs", lambda _: (None, {}))
+    monkeypatch.setattr(async_run, "verify_launch", lambda *a, **kw: {"pinned": True})
+    for owner in (resume, artifacts):
+        monkeypatch.setattr(owner, "collect_completion", lambda *a: {"optimizer_steps": [3, 4]})
+    monkeypatch.setattr(artifacts, "validate_terminal", lambda *a: [])
+    return prepared, source_request, report, output / "result.json"
+
+
+def test_cold_audit_binds_observations_to_launch_not_current_host(audit_provenance, monkeypatch):
+    prepared, _, report, result_path = audit_provenance
+    monkeypatch.setattr(socket, "gethostname", lambda: "different-auditor-host")
+    result_path.write_text(json.dumps(report))
+    audited = async_run.audit_frozen(prepared)
+    assert audited["status"] == "matched" and audited["simulation"] is True
+
+
+@pytest.mark.parametrize("field", ["simulation", "packages", "host", "scheduler", "readiness", "request_simulation"])
+def test_audit_rejects_relabelled_simulation_runtime_or_execution_host(audit_provenance, field):
+    prepared, request, report, result_path = audit_provenance
+    if field == "simulation":
+        report["simulation"] = False
+    elif field == "packages":
+        report["runtime_packages"] = {"torch": "gpu", "vllm": "fake"}
+    elif field == "host":
+        report["execution_context"]["observed_hostname"] = "login-vm"
+    elif field == "scheduler":
+        report["execution_context"]["scheduler_environment"] = {"SLURM_JOB_ID": "99"}
+    elif field == "readiness":
+        report["processes"][1]["readiness"]["observed_hostname"] = "login-vm"
+    else:
+        request["simulation"] = False
+    result_path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="identity differs|packages changed|host differs|environment differs"):
+        async_run.audit_frozen(prepared)

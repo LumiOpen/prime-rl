@@ -278,6 +278,30 @@ def audit_frozen(prepared):
         report["execution_receipt"] == verify_launch(prepared, require_current_host=False),
         "Native execution allocation receipt changed",
     )
+    launch = read_json(prepared.parent / "launch.json")
+    simulation = plan.get("simulation", False)
+    need(
+        type(simulation) is bool
+        and report.get("simulation") is simulation
+        and request.get("simulation", False) is simulation
+        and launch.get("simulation") is simulation,
+        "Simulation identity differs between preparation, launch and result",
+    )
+    need(report["runtime_packages"] == request["runtime"]["packages"], "Reported runtime packages changed")
+    context = report["execution_context"]
+    need(context["observed_hostname"] == launch["host"], "Execution observation host differs from launch")
+    need(
+        context["scheduler_environment"] == launch["scheduler_environment"],
+        "Execution scheduler environment differs from launch",
+    )
+    need(
+        all(
+            process["readiness"]["observed_hostname"] == launch["host"]
+            for process in report["processes"]
+            if process["role"].startswith("policy-")
+        ),
+        "Policy readiness observation host differs from launch",
+    )
     need(set(report["logs"]) == set(inputs.ROLES), "Missing native role log identities")
     for role, expected in report["logs"].items():
         need(pin(output / f"{role}.log") == expected, f"Native role log changed: {role}")
@@ -295,7 +319,7 @@ def audit_frozen(prepared):
         "schema": "prime-rl-stock-async-audit-v1",
         "status": "matched",
         "qualification": False,
-        "simulation": report.get("simulation", False),
+        "simulation": simulation,
         "prepared": str(prepared),
         "result": pin(output / "result.json"),
         "accepted_exit_receipts": exits,
