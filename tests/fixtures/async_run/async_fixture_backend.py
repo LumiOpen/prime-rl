@@ -90,7 +90,7 @@ def trainer(config):
         scheduler.load_state_dict(app["scheduler"])
         progress = SavedProgress(**app["progress"])
         observation.observe_trainer_load(model, optimizer, scheduler, progress, checkpoint, selected, output)
-        print("Broadcasting startup policy weights (v2) ...", flush=True)
+        os.write(1, b"Broadcasting startup policy weights (v2) ...\n")
     if os.environ.get("ASYNC_CPU_FIXTURE_FAIL_TRAINER") == "1":
         raise RuntimeError("Intentional CPU fixture trainer failure; no GPU work")
     for step in range(1 if selected is None else selected + 1, 5):

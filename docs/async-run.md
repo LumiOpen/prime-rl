@@ -97,3 +97,30 @@ completion do not establish training/inference numerical agreement, HF export
 equivalence, RNG/source-cursor restoration or exact asynchronous trajectory replay.
 The scientific baseline retains stock Poro arithmetic and monitoring behavior.
 Separate qualification evidence is needed before a serious training campaign.
+
+## Runtime import setup
+
+The site template normally supplies this setup once. For a clean initialized
+checkout used directly inside an existing runtime, the equivalent bootstrap is:
+
+```bash
+export NATIVE_SOURCE=/path/to/prime-rl
+export RUNTIME_PYTHON=/path/to/runtime/bin/python
+export RUNTIME_DEPENDENCIES=/opt/prime-deps
+export PYTHONPATH="$NATIVE_SOURCE/src:$NATIVE_SOURCE/packages/prime-rl-configs/src:$NATIVE_SOURCE/deps/pydantic-config/src:$NATIVE_SOURCE/deps/renderers:$NATIVE_SOURCE/deps/verifiers"
+for source_env in "$NATIVE_SOURCE"/envs/*; do
+  if [ -d "$source_env" ]; then PYTHONPATH="$PYTHONPATH:$source_env"; fi
+done
+export PYTHONPATH="$PYTHONPATH:$RUNTIME_DEPENDENCIES" PYTHONDONTWRITEBYTECODE=1
+```
+
+Use the same read-only dependency directories in `runtime.pythonpath`; separate
+multiple directories with colons in `RUNTIME_DEPENDENCIES` and with list entries
+in the bindings. This selects imports without installing into or syncing a project
+virtual environment. After preparation, native dispatch replaces the checkout
+paths with the attempt's frozen source paths.
+
+Live listener and process observations belong to the host recorded in the run's
+execution context, with scheduler job/step environment when present. Audit checks
+those retained receipts and artifacts; it does not use a caller's local `/proc`
+or network ports to infer that processes on another machine have stopped.

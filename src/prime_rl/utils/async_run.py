@@ -74,6 +74,11 @@ def dispatch(attempt, operation):
             {
                 "allocation": allocation,
                 "host": socket.gethostname(),
+                "simulation": read_json(attempt / "prepared/plan.json").get("simulation", False),
+                "scheduler_environment": {
+                    key: os.environ.get(key) for key in ("SLURM_JOB_ID", "SLURM_STEP_ID", "SLURM_JOB_NODELIST")
+                },
+                "scope": "Incoming allocation selector environment; executor owns hardware/cgroup qualification. CPU-fixture selectors are synthetic when simulation is true.",
                 "bindings": pin(attempt / "inputs/bindings.json"),
                 "prepared_plan": pin(attempt / "prepared/plan.json"),
             },
@@ -266,6 +271,10 @@ def audit_frozen(prepared):
     output = prepared.parent / "output/operator"
     report = read_json(output / "result.json")
     need(
+        report["status"] == "completed" and report["cleanup_completed"] is True,
+        "Run has not completed with owned cleanup; audit cannot accept it",
+    )
+    need(
         report["execution_receipt"] == verify_launch(prepared, require_current_host=False),
         "Native execution allocation receipt changed",
     )
@@ -300,6 +309,13 @@ def resume_frozen(original_prepared, output):
     need(
         read_json(original_prepared / "plan.json")["schema"] == SCHEMA,
         "Recovery starts from a completed fresh four-update attempt",
+    )
+    terminal = original_prepared.parent / "output/operator/result.json"
+    need(
+        terminal.is_file()
+        and read_json(terminal).get("status") == "completed"
+        and read_json(terminal).get("cleanup_completed") is True,
+        "Recovery requires a completed fresh run with owned cleanup. For an incomplete run, prepare a new attempt; interrupted-checkpoint recovery is not supported.",
     )
     audit_frozen(original_prepared)
     need(

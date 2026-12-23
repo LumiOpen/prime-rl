@@ -1,6 +1,7 @@
 """Shared native ownership for bounded stock-async fresh and resumed runs."""
 
 import json
+import os
 import signal
 import socket
 import time
@@ -52,6 +53,12 @@ def supervise(
         "prepared_plan": prepared_plan,
         "runtime_packages": runtime_packages,
         "execution_receipt": execution_receipt,
+        "execution_context": {
+            "observed_hostname": socket.gethostname(),
+            "scheduler_environment": {
+                key: os.environ.get(key) for key in ("SLURM_JOB_ID", "SLURM_STEP_ID", "SLURM_JOB_NODELIST")
+            },
+        },
     }
     lifecycle.write(output / "result.json", report)
     signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)
@@ -98,6 +105,12 @@ def supervise(
                     "Owned policy advertises wrong parent",
                 )
                 receipt["ready_unix"] = time.time()
+                receipt["readiness"] = {
+                    "observed_hostname": socket.gethostname(),
+                    "port": port,
+                    "owned_listener": True,
+                    "health_status": 200,
+                }
                 ready.add(role)
             time.sleep(0.2)
         for role in ("trainer", "orchestrator"):

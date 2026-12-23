@@ -1,6 +1,7 @@
 """Grade a completed CPU sandbox through the actual native CLI and receipts."""
 
 import argparse
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -38,9 +39,17 @@ def main():
         if name == "resumed":
             loaded = report["completion"]["loaded_state"]
             require(
-                len(loaded) == 5 and all(row["simulation"] is True for row in loaded.values()),
-                "Five simulation-context loaded receipts required",
+                set(loaded["files"]) == {"orchestrator", *(f"trainer-rank-{rank}" for rank in range(4))},
+                "Five loaded-state receipt files required",
             )
+            for role, expected_pin in loaded["files"].items():
+                path = sandbox / "resumed/prepared/load-receipts" / f"{role}.json"
+                data = path.read_bytes()
+                require(
+                    {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()} == expected_pin,
+                    "Loaded-state receipt pin changed",
+                )
+                require(json.loads(data)["simulation"] is True, "Loaded-state simulation identity missing")
         checks[name] = {"status": expected, "audit_exit": audit.returncode, "owned_cleanup": True}
     refused = sandbox / "unsupported-failed-parent"
     require(not refused.exists(), "Unsupported recovery attempt already exists")
