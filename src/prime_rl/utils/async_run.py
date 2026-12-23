@@ -488,7 +488,9 @@ def main():
                 plan = read_json(args.prepared / "plan.json")
                 launch_pin = verify_launch(args.prepared)
                 result = (
-                    resume.run(args.prepared, execution_receipt=launch_pin)
+                    resume._run_verified(
+                        args.prepared, runtime_verifier=inputs.verify_runtime, execution_receipt=launch_pin
+                    )
                     if plan["schema"] == resume.SCHEMA
                     else run_frozen(args.prepared)
                 )

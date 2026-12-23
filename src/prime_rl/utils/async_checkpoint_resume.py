@@ -636,12 +636,10 @@ def role_environments(request, prepared):
     return environments
 
 
-def run(prepared, *, execution_receipt=None):
-    from prime_rl.utils.async_run_inputs import verify_runtime as verify_launch_runtime
-
+def _run_verified(prepared, *, runtime_verifier, execution_receipt=None):
     prepared = Path(prepared).resolve()
     request, plan, runtime_packages = _verified_inputs(
-        prepared, pristine=True, runtime_verifier=verify_launch_runtime
+        prepared, pristine=True, runtime_verifier=runtime_verifier
     )
     namespace = validate_request(request)
     output = namespace / "output/operator"
@@ -677,6 +675,14 @@ def run(prepared, *, execution_receipt=None):
         ),
         validate_inputs=lambda: unchanged(prepared, pristine=False),
         final_inputs=final_inputs,
+        execution_receipt=execution_receipt,
+    )
+
+
+def run(prepared, *, execution_receipt=None):
+    return _run_verified(
+        prepared,
+        runtime_verifier=lambda runtime: verify_runtime({"runtime": runtime}),
         execution_receipt=execution_receipt,
     )
 

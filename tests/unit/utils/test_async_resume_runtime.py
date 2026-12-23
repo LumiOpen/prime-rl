@@ -26,6 +26,10 @@ def sealed_file(path, content):
     path.parent.chmod(0o555)
 
 
+def public_run(prepared):
+    return resume._run_verified(prepared, runtime_verifier=inputs.verify_runtime)
+
+
 @pytest.fixture
 def runtime_attempt(bindings, tmp_path, monkeypatch):  # noqa: F811
     python = tmp_path / "python"
@@ -127,9 +131,9 @@ def test_resumed_launch_hashes_runtime_once_and_reuses_actual_packages(runtime_a
         return {"fixture": "no native roles launched"}
 
     monkeypatch.setattr(supervisor, "supervise", observe_launch)
-    resume.run(value["prepared"])
+    public_run(value["prepared"])
     value["counted"].clear()
-    resume.run(value["prepared"])  # A separate invocation performs a new complete entry check.
+    public_run(value["prepared"])  # A separate invocation performs a new complete entry check.
 
 
 def test_public_unchanged_contract_and_independent_audit_checks_remain(runtime_attempt):
@@ -150,14 +154,14 @@ def test_runtime_mutation_is_rejected_at_each_retained_boundary(runtime_attempt,
     callbacks = {}
     monkeypatch.setattr(supervisor, "supervise", lambda **arguments: callbacks.update(arguments))
     if boundary != "entry":
-        resume.run(prepared)
+        public_run(prepared)
     image = Path(next(iter(runtime["files"])))
     image.write_bytes(b"changed" * 500)
     action = {
-        "entry": lambda: resume.run(prepared),
+        "entry": lambda: public_run(prepared),
         "terminal": lambda: callbacks["validate_inputs"](),
         "audit": lambda: resume.unchanged(prepared, pristine=False),
-        "new_invocation": lambda: resume.run(prepared),
+        "new_invocation": lambda: public_run(prepared),
     }[boundary]
     with pytest.raises(ValueError, match="Runtime input changed"):
         action()
@@ -182,7 +186,7 @@ def test_complete_entry_and_audit_runtime_checks_reject_drift(runtime_attempt, m
     else:
         value["versions"]["torch"] = "changed-version"
     with pytest.raises(ValueError):
-        resume.run(value["prepared"])
+        public_run(value["prepared"])
     with pytest.raises(ValueError):
         inputs.verify_runtime(runtime)
 
@@ -194,7 +198,26 @@ def test_public_dispatch_leaves_complete_entry_verification_to_resume(tmp_path, 
     monkeypatch.setattr(async_run, "verify_launch", lambda path: {"launch": "checked"})
     seen = []
     result = {"status": "completed", "qualification": False, "simulation": True, "cleanup_completed": True}
-    monkeypatch.setattr(resume, "run", lambda path, **kwargs: seen.append((path, kwargs)) or result)
+    monkeypatch.setattr(resume, "_run_verified", lambda path, **kwargs: seen.append((path, kwargs)) or result)
     monkeypatch.setattr(inputs, "verify_runtime", lambda runtime: pytest.fail("Redundant wrapper runtime check"))
     async_run.main()
-    assert seen == [(prepared, {"execution_receipt": {"launch": "checked"}})]
+    assert seen == [(prepared, {"runtime_verifier": inputs.verify_runtime, "execution_receipt": {"launch": "checked"}})]
+
+
+def test_standalone_resume_preserves_narrow_runtime_schema(runtime_attempt, monkeypatch):
+    value = runtime_attempt
+    prepared = value["prepared"]
+    request = value["request"]
+    request["runtime"].pop("python_file")
+    request["runtime"].pop("uv")
+    write_json(prepared / "request.json", request)
+    plan = json.loads((prepared / "plan.json").read_text())
+    plan["files"]["request.json"] = resume.pin(prepared / "request.json")
+    write_json(prepared / "plan.json", plan)
+    observed = []
+    monkeypatch.setattr(supervisor, "supervise", lambda **kwargs: observed.append(kwargs) or {"fixture": True})
+    assert resume.run(prepared) == {"fixture": True}
+    assert observed[0]["runtime_packages"] == value["versions"]
+    assert len(value["counted"]) == 2
+    observed[0]["validate_inputs"]()
+    assert len(value["counted"]) == 4
