@@ -5,6 +5,8 @@ checkpoint. It uses the original scientific configuration, observes actual loade
 state, performs updates 3 and 4, and retains final checkpoints, exports and cleanup
 evidence. It uses the stock async/NCCL path with the opt-in checkpoint observer;
 record its source as `instrumented-stock-499`.
+Preparation verifies that every written TOML reloads to the validated configuration
+and rejects derived paths that still point into the prior run's output directories.
 
 A campaign or execution adapter supplies a pinned JSON request. The native operator
 provides two commands:

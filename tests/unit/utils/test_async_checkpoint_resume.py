@@ -397,3 +397,52 @@ def test_changed_baseline_config_does_not_silently_change_resume(baseline_reques
     path.write_text(path.read_text() + "\n# accidental edit\n")
     with pytest.raises(ValueError, match="Baseline config changed"):
         resume.derive_configs(baseline_request)
+
+
+def test_all_native_role_configs_roundtrip_without_changing_explicit_none(baseline_request, tmp_path):
+    from prime_rl.configs.trainer import TrainerConfig
+
+    _, derived = resume.derive_configs(baseline_request)
+    assert type(derived["trainer"].model).model_fields["compile"].default is not None
+    raw = derived["trainer"].model_dump(mode="json")
+    raw["model"]["compile"] = None
+    derived["trainer"] = TrainerConfig.model_validate(raw)
+    for role, config in derived.items():
+        path = tmp_path / f"derived-{role}.toml"
+        assert resume.write_config(path, config)["roundtrip_equal"] is True
+        assert resume.read_validated_config(path, config).model_dump(mode="json") == config.model_dump(mode="json")
+    assert resume.read_validated_config(tmp_path / "derived-trainer.toml", derived["trainer"]).model.compile is None
+    path = tmp_path / "derived-trainer.toml"
+    path.write_text(path.read_text().replace('compile = "None"\n', ""))
+    with pytest.raises(ValueError, match="Serialized role config differs"):
+        resume.read_validated_config(path, derived["trainer"])
+
+
+def test_serialized_science_drift_is_rejected(baseline_request, tmp_path):
+    _, derived = resume.derive_configs(baseline_request)
+    path = tmp_path / "derived.toml"
+    resume.write_config(path, derived["trainer"])
+    path.write_text(path.read_text().replace("max_steps = 4", "max_steps = 5"))
+    with pytest.raises(ValueError, match="Serialized role config differs"):
+        resume.read_validated_config(path, derived["trainer"])
+
+
+def test_derived_trace_path_under_prior_output_is_rejected(baseline_request):
+    from prime_rl.configs.trainer import TrainerConfig
+
+    config = resume.pinned_configs(baseline_request)["trainer"]
+    raw = config.model_dump(mode="json")
+    raw["trace_path"] = str(config.output_dir / "traces")
+    source = baseline_request["baseline_configs"]["trainer"]
+    path = Path(source["path"])
+    path.unlink()
+    resume.write_config(path, TrainerConfig.model_validate(raw))
+    source["pin"] = resume.pin(path)
+    with pytest.raises(ValueError, match="prior output path at trainer.trace_path"):
+        resume.derive_configs(baseline_request)
+
+
+def test_prior_output_guard_keeps_external_assets_and_prefix_siblings_valid():
+    resume.reject_prior_output_paths({"model": "/released/model", "data": "/old/trainer-data"}, ["/old/trainer"])
+    with pytest.raises(ValueError, match="prior output path"):
+        resume.reject_prior_output_paths({"args": ["--trace=/old/trainer/logs"]}, ["/old/trainer"])

@@ -178,6 +178,39 @@ def pinned_configs(request):
     return configs
 
 
+def reject_prior_output_paths(value, roots, location="config"):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            reject_prior_output_paths(child, roots, f"{location}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            reject_prior_output_paths(child, roots, f"{location}[{index}]")
+    elif isinstance(value, str):
+        for root in roots:
+            pattern = re.escape(str(root).rstrip("/")) + r"""(?=$|[/\s'":;])"""
+            need(not re.search(pattern, value), f"Derived config retains prior output path at {location}")
+
+
+def read_validated_config(path, expected):
+    parsed = type(expected).model_validate(tomllib.loads(Path(path).read_text()))
+    need(
+        parsed.model_dump(mode="json") == expected.model_dump(mode="json"),
+        f"Serialized role config differs from validated configuration: {path}",
+    )
+    return parsed
+
+
+def write_config(path, config):
+    import tomli_w
+
+    from prime_rl.utils.config import to_toml_dict
+
+    with Path(path).open("x") as stream:
+        stream.write(tomli_w.dumps(to_toml_dict(config)))
+    read_validated_config(path, config)
+    return {"pin": pin(path), "roundtrip_equal": True}
+
+
 def derive_configs(request):
     configs = pinned_configs(request)
     trainer, orchestrator = configs["trainer"], configs["orchestrator"]
@@ -255,6 +288,9 @@ def derive_configs(request):
             else:
                 raw["log"]["level"] = "debug"
         derived[role] = type(config).model_validate(raw)
+    prior_roots = [trainer.output_dir, orchestrator.output_dir]
+    for role in ("trainer", "orchestrator"):
+        reject_prior_output_paths(derived[role].model_dump(mode="json"), prior_roots, role)
     return configs, derived
 
 
@@ -313,18 +349,13 @@ def prepare(request_path):
     prepared.mkdir()
     runtime.mkdir()
     write_new(prepared / "request.json", request)
-    import tomli_w
-
-    from prime_rl.utils.config import to_toml_dict
-
-    for role, config in configs.items():
-        with (prepared / f"{role}.toml").open("x") as stream:
-            stream.write(tomli_w.dumps(to_toml_dict(config)))
+    serialized = {role: write_config(prepared / f"{role}.toml", config) for role, config in configs.items()}
     write_new(
         prepared / "config-derivation.json",
         {
             "before": {role: config.model_dump(mode="json") for role, config in baseline.items()},
             "after": {role: config.model_dump(mode="json") for role, config in configs.items()},
+            "serialized": serialized,
             "scope": "Fresh outputs, resume step, disabled copy retention cleanup and observation logging; scientific settings retained.",
         },
     )
@@ -605,7 +636,11 @@ def run(prepared):
     need(not output.exists(), "Fresh resume supervisor output is required")
     _, derived = derive_configs(request)
     configs = {
-        role: {"config": config, "path": prepared / f"{role}.toml", "derived_pin": pin(prepared / f"{role}.toml")}
+        role: {
+            "config": read_validated_config(prepared / f"{role}.toml", config),
+            "path": prepared / f"{role}.toml",
+            "derived_pin": pin(prepared / f"{role}.toml"),
+        }
         for role, config in derived.items()
     }
     environments = role_environments(request, prepared)
