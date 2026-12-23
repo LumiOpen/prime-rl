@@ -6,9 +6,13 @@ mask and sampled probability, including zero-reward and filtered rollouts.
 It does not generate replacement answers or require long prompts.
 
 ```bash
-uv run python -m prime_rl.utils.captured_rollout_scoring \
+uv run --no-project --offline --python "$RUNTIME_PYTHON" \
+  python -m prime_rl.utils.captured_rollout_scoring \
   --request scoring.json --output scoring-attempt-01
 ```
+
+Set `RUNTIME_PYTHON` to your provisioned runtime's interpreter, as for the cohort
+check. This command uses that environment without installing packages.
 
 Add `--prepare-only` to validate and seal inputs without starting GPU processes.
 It exits `0` with `status: prepared` and writes `plan.json`; it does not write a
