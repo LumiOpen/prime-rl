@@ -175,7 +175,10 @@ def active_plan(checkpoint, step):
 
 
 def receipt_identity(plan, role):
-    return {"schema": SCHEMA, "launch_id": plan["launch_id"], "plan_sha256": plan["plan_sha256"], "role": role}
+    identity = {"schema": SCHEMA, "launch_id": plan["launch_id"], "plan_sha256": plan["plan_sha256"], "role": role}
+    if plan.get("simulation") is True:
+        identity["simulation"] = True
+    return identity
 
 
 def write_receipt(plan, role, result):
@@ -310,6 +313,8 @@ def build_plan(
     timeout_seconds,
     trainer_output,
     orchestrator_output,
+    *,
+    simulation=False,
 ):
     checkpoint, orchestrator_checkpoint = Path(checkpoint).resolve(), Path(orchestrator_checkpoint).resolve()
     output, receipts = Path(output).resolve(), Path(receipts).resolve()
@@ -317,6 +322,7 @@ def build_plan(
     need(type(world_size) is int and world_size > 0 and type(step) is int and step > 0, "Invalid topology/resume step")
     need(0 < timeout_seconds <= 1800, "Observation gate timeout must be 1–1800 seconds")
     need(type(launch_id) is str and bool(launch_id), "A fresh launch ID is required")
+    need(type(simulation) is bool, "Simulation identity must be a boolean")
     inputs = sorted(path for path in checkpoint.iterdir() if path.is_file())
     need(
         {path.name for path in inputs} == {".metadata"} | {path.name for path in inputs if path.suffix == ".distcp"},
@@ -367,6 +373,7 @@ def build_plan(
     )
     plan = {
         "schema": SCHEMA,
+        "simulation": simulation,
         "checkpoint_kind": "single-run-interval",
         "launch_id": launch_id,
         "world_size": world_size,

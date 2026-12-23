@@ -369,6 +369,7 @@ def prepare(request_path):
         request["observation_timeout_seconds"],
         trainer_output,
         orchestrator_output,
+        simulation=request.get("simulation", False),
     )
     write_new(
         runtime / "identity.json",
@@ -378,6 +379,7 @@ def prepare(request_path):
             "files": request["runtime"]["files"],
             "packages": verify_runtime(request),
             "source_revision": request["source_revision"],
+            "simulation": request.get("simulation", False),
         },
     )
     need(verify_original(request) == original, "Original checkpoint changed during preparation")
@@ -385,6 +387,7 @@ def prepare(request_path):
     plan = {
         "schema": SCHEMA,
         "qualification": False,
+        "simulation": request.get("simulation", False),
         "launch_id": request["launch_id"],
         "original": original,
         "source": verify_native(request),

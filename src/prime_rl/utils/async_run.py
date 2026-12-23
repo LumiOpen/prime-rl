@@ -159,6 +159,7 @@ def prepare_frozen(attempt):
         "parent_model": bindings["paths"]["POLICY_MODEL"],
         "assets": assets,
         "runtime": runtime,
+        "simulation": runtime.get("simulation", False),
         "timeout_seconds": bindings["execution"]["timeout_seconds"],
     }
     write_new(prepared / "request.json", request)
@@ -166,6 +167,7 @@ def prepare_frozen(attempt):
     plan = {
         "schema": SCHEMA,
         "qualification": False,
+        "simulation": request.get("simulation", False),
         "source": source,
         "inputs": inputs.tree_pin(attempt / "inputs"),
         "files": {path.name: pin(path) for path in prepared.iterdir() if path.is_file()},
@@ -284,6 +286,7 @@ def audit_frozen(prepared):
         "schema": "prime-rl-stock-async-audit-v1",
         "status": "matched",
         "qualification": False,
+        "simulation": report.get("simulation", False),
         "prepared": str(prepared),
         "result": pin(output / "result.json"),
         "accepted_exit_receipts": exits,
@@ -372,6 +375,7 @@ def prepare_resume_frozen(attempt):
             "orchestrator_pin": pin(progress),
         },
         "runtime": runtime,
+        "simulation": previous.get("simulation", False),
         "role_environment": placement,
         "timeout_seconds": bindings["execution"]["timeout_seconds"],
         "observation_timeout_seconds": bindings["execution"]["observation_timeout_seconds"],
@@ -469,9 +473,10 @@ def main():
                         for role, slots in placement["devices"].items()
                     },
                     "qualification": False,
+                    "simulation": read_json(args.prepared / "request.json").get("simulation", False),
                 }
             elif args.command == "_run":
-                result = {key: result[key] for key in ("status", "qualification", "cleanup_completed")}
+                result = {key: result[key] for key in ("status", "qualification", "simulation", "cleanup_completed")}
                 result["result"] = str(args.prepared.parent / "output/operator/result.json")
             print(json.dumps(result, indent=2))
         except BaseException:

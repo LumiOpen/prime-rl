@@ -42,7 +42,7 @@ def main():
     for name, path in paths.items():
         path.mkdir()
         (path / ("model.safetensors" if name == "POLICY_MODEL" else "train.jsonl")).write_text(
-            '{"simulated":true,"problem":"1+1","translated_problem":"1+1","answer":"2"}\n'
+            '{"simulation":true,"problem":"1+1","translated_problem":"1+1","answer":"2"}\n'
         )
         for file in path.iterdir():
             file.chmod(0o444)

@@ -28,7 +28,7 @@ def freeze(directory):
 def policy(config):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = json.dumps({"data": [{"id": config["model"]["name"]}], "simulated": True}).encode()
+            body = json.dumps({"data": [{"id": config["model"]["name"]}], "simulation": True}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -101,7 +101,7 @@ def trainer(config):
         exports = output / f"run_default/token_exports/step_{step}"
         exports.mkdir(parents=True, exist_ok=True)
         (exports / f"rank_{dist.get_rank()}.jsonl").write_text(
-            json.dumps({"simulated": True, "token_ids": [1, 2]}) + "\n"
+            json.dumps({"simulation": True, "token_ids": [1, 2]}) + "\n"
         )
         dist.barrier()
         if dist.get_rank() == 0:
@@ -116,7 +116,7 @@ def trainer(config):
     if dist.get_rank() == 0:
         weights = output / "weights/step_4"
         weights.mkdir(parents=True)
-        (weights / "config.json").write_text('{"simulated": true}\n')
+        (weights / "config.json").write_text('{"simulation": true}\n')
         (weights / "model.safetensors").write_bytes(b"SIMULATED MODEL WORK: artifact-presence fixture only")
         (weights / "STABLE").touch()
         print("RL trainer finished!", flush=True)
@@ -160,7 +160,7 @@ def orchestrator(config):
     for step in range(1 if selected is None else selected + 1, 5):
         trace = output / f"rollouts/step_{step}/train/all/traces.jsonl"
         trace.parent.mkdir(parents=True)
-        trace.write_text(json.dumps({"simulated": True, "id": f"cpu-fixture-{step}"}) + "\n")
+        trace.write_text(json.dumps({"simulation": True, "id": f"cpu-fixture-{step}"}) + "\n")
         if step in (2, 4):
             checkpoint = output / f"checkpoints/step_{step}/orchestrator"
             checkpoint.mkdir(parents=True)

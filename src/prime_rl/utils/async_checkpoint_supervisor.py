@@ -42,6 +42,7 @@ def supervise(
         "schema": schema,
         "status": "running",
         "qualification": False,
+        "simulation": request.get("simulation", False),
         "cleanup_completed": False,
         "source_label": request["source_label"],
         "source_revision": request["source_revision"],
@@ -64,7 +65,7 @@ def supervise(
     signal.setitimer(signal.ITIMER_REAL, request["timeout_seconds"])
     try:
         for role in ("policy-0", "policy-1"):
-            lifecycle.start_owned(
+            entry = lifecycle.start_owned(
                 role,
                 lifecycle.launch_args("-m", "prime_rl.entrypoints.inference", "@", str(configs[role]["path"])),
                 environments[role],
@@ -74,6 +75,7 @@ def supervise(
                 entries,
                 OwnedProcesses,
             )
+            entry[1]["simulation"] = report["simulation"]
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         ready, deadline = set(), time.monotonic() + 900
         while len(ready) != 2:
@@ -112,7 +114,7 @@ def supervise(
                 if role == "trainer"
                 else ("-m", "prime_rl.entrypoints.orchestrator")
             )
-            lifecycle.start_owned(
+            entry = lifecycle.start_owned(
                 role,
                 lifecycle.launch_args(*arguments, "@", str(configs[role]["path"])),
                 environments[role],
@@ -122,6 +124,7 @@ def supervise(
                 entries,
                 OwnedProcesses,
             )
+            entry[1]["simulation"] = report["simulation"]
         while lifecycle.check_entries(entries, {"trainer", "orchestrator"}, output, lifecycle.stop) != {
             "trainer",
             "orchestrator",

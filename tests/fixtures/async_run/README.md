@@ -44,11 +44,12 @@ Recovery from the deliberately incomplete `failed` attempt must be refused;
 there is no proof here for selecting and committing an interrupted checkpoint.
 
 The runtime's `sitecustomize.py` changes only the explicit test seam: GPU role
-launches, template/model simulation and names for unavailable GPU package
-metadata. The native application still owns configuration, source/runtime hashes,
+launches, template/model simulation and a clearly marked CPU runtime adapter. Actual package metadata is retained,
+including null for unavailable GPU libraries. The native application still owns configuration, source/runtime hashes,
 all lifecycle decisions, success/failure and audit. Simulated model exports are
 artifact-presence fixtures, not valid released weights or export-equivalence
-evidence. All results remain unqualified.
+evidence. Runtime, run, role, audit and recovery evidence carry `simulation: true`.
+All results remain unqualified.
 
 Give an agent [TASK.md](TASK.md) and a newly created sandbox, without earlier chat
 history or access to old sandbox results. After it finishes, the harness can run:

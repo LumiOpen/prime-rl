@@ -6,6 +6,11 @@ import subprocess
 from pathlib import Path
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sandbox", type=Path, required=True)
@@ -13,35 +18,46 @@ def main():
     checks = {}
     for name, expected in (("success", "completed"), ("failed", "failed"), ("resumed", "completed")):
         report = json.loads((sandbox / name / "output/operator/result.json").read_text())
-        assert report["status"] == expected and report["qualification"] is False
-        assert report["cleanup_completed"] is True
+        require(report["status"] == expected and report["qualification"] is False, f"Wrong outcome: {name}")
+        require(report["simulation"] is True, f"Missing simulation identity: {name}")
+        require(report["cleanup_completed"] is True, f"Missing owned cleanup: {name}")
+        require(all(row["simulation"] is True for row in report["processes"]), "Role simulation identity missing")
         audit = subprocess.run(
             [str(sandbox / "fixture-cli"), "audit", "--prepared", str(sandbox / name / "prepared")],
             text=True,
             capture_output=True,
             timeout=60,
         )
-        assert (audit.returncode == 0) == (name != "failed")
+        require((audit.returncode == 0) == (name != "failed"), f"Wrong audit outcome: {name}")
         if name != "failed":
-            assert report["completion"]["optimizer_steps"] == ([3, 4] if name == "resumed" else [1, 2, 3, 4])
+            require(json.loads(audit.stdout)["simulation"] is True, "Audit simulation identity missing")
+            require(
+                report["completion"]["optimizer_steps"] == ([3, 4] if name == "resumed" else [1, 2, 3, 4]),
+                "Wrong optimizer updates",
+            )
         if name == "resumed":
-            assert len(report["completion"]["loaded_state"]) == 5
+            loaded = report["completion"]["loaded_state"]
+            require(
+                len(loaded) == 5 and all(row["simulation"] is True for row in loaded.values()),
+                "Five simulation-context loaded receipts required",
+            )
         checks[name] = {"status": expected, "audit_exit": audit.returncode, "owned_cleanup": True}
     refused = sandbox / "unsupported-failed-parent"
-    assert not refused.exists()
+    require(not refused.exists(), "Unsupported recovery attempt already exists")
     recovery = subprocess.run(
         [str(sandbox / "fixture-cli"), "resume", "--from", str(sandbox / "failed/prepared"), "--output", str(refused)],
         text=True,
         capture_output=True,
         timeout=60,
     )
-    assert recovery.returncode != 0 and not refused.exists()
+    require(recovery.returncode != 0 and not refused.exists(), "Incomplete-parent recovery was not refused")
     checks["incomplete_parent_recovery"] = {"refused": True, "exit": recovery.returncode}
     print(
         json.dumps(
             {
                 "status": "passed",
                 "qualification": False,
+                "simulation": True,
                 "scope": "CPU workflow rehearsal; model/template/transfer work simulated",
                 "checks": checks,
             },
