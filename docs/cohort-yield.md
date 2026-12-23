@@ -2,8 +2,11 @@
 
 Run a fixed task cohort to verify a recipe produces usable GRPO groups before launching a trainer.
 
+## Managed single-node mode
+
 For a pinned **single-node component preparation**, the native owner starts and
-stops the policy replicas and optional judge for you:
+stops the policy replicas and optional judge for you. First
+[author `groups.json`](#3-author-the-cohort-file), then run:
 
 ```bash
 uv run --no-project --offline --python "$RUNTIME_PYTHON" \
@@ -16,19 +19,18 @@ allocation with explicit GPU visibility; this command does not install packages.
 The command uses the prepared role slots, starts no trainer, and records separate
 stationary filesystem configs under `cohort-01`; the original training transport,
 sampling, rewards and files remain intact. Choose a new output outside `prepared`.
-`lifecycle.json` records input/source/model identities, service ownership,
-readiness, terminal cleanup and the screen result. A pass establishes rollout
-yield, not numerical agreement or GPU training. The timeout covers service
-startup and screen lifetime; initial input/model/source verification, final
-integrity checks and owned-process cleanup are outside that budget. Allow time
-for those phases in the enclosing job and retain the scheduler's timeout backstop.
+`--timeout-seconds` covers service startup and the screen; pad your job allocation
+for verification and cleanup. See [outcomes](#4-outcomes-and-debugging) to interpret
+pass or rejection; neither establishes numerical agreement or GPU training.
 
 See the [bounded Prelude 32K recipe](../configs/prelude/run3-services/bounded-32k/README.md)
 for a full nine-arm configuration. Multi-node cohort service ownership is not yet
 supported by this command. The lower-level interface below is available when
 you explicitly manage the serving processes yourself.
 
-## 1. Prerequisites
+## Manual server mode
+
+### 1. Prerequisites
 
 Start fresh generation-zero policy servers serving the pinned local parent (and a judge if needed). This command connects to them; you own launching and stopping them.
 
@@ -42,7 +44,7 @@ Give the controller and policy servers the same `PRIME_RL_OBSERVATION_DIR` and
 fresh UUID in `PRIME_RL_OBSERVATION_ID`, with `PRIME_RL_OBSERVATION_REQUIRED=1`.
 The controller checks this before loading the tokenizer or starting the cohort.
 
-## 2. Run the check
+### 2. Run the check
 
 Each attempt needs a new `--output` directory (`--bindings` is optional unless `orchestrator.toml` uses placeholders):
 
@@ -108,6 +110,12 @@ stops them. A deadline attempt whose requests cannot drain fails closure.
 For rejections, inspect `group_finalized` events in `events.jsonl` (raw rewards, `reward_after_format`, `advantages`, `filters`, and call `finish_reason`). All-zero groups ending in `length` mean truncated outputs—filter tweaks will not fix them. Revise the recipe and run into a new output directory.
 
 ## 5. Outputs and scope
+
+Managed mode writes `lifecycle.json` with input/source/model identities, service
+ownership, readiness, terminal cleanup and the screen result. Its derived configs
+and logs stay beside that file; native cohort outputs below live under `screen/`.
+Initial integrity verification, final checks and process cleanup are outside the
+managed service timeout; keep an enclosing scheduler timeout for the whole job.
 
 - `inputs.json`: effective config, cohort, source inventory, package versions, local parent hashes, and input file identities.
 - `events.jsonl`: arrivals, finalized groups, rewards/advantages, filter checks, batch selections, and unfinished work (even with zero batches).
